@@ -250,8 +250,9 @@ static void decode(dm_watch_dev_t *d, const txn_t *t)
     default:
         if (t->wn) {
             int n = snprintf(d->value, sizeof d->value, "reg %02X:", reg);
-            for (size_t i = 0; i < t->rn && i < 6 && n > 0 && (size_t)n < sizeof d->value; i++) {
-                n += snprintf(d->value + n, sizeof d->value - (size_t)n, " %02X", r[i]);
+            for (size_t i = 0; i < t->rn && i < 6 && n > 0 && (size_t)n < sizeof d->value - 1; i++) {
+                int w = snprintf(d->value + n, sizeof d->value - (size_t)n, " %02X", r[i]);
+                n += w < 0 ? 0 : w < (int)sizeof d->value - n ? w : (int)sizeof d->value - n - 1;
             }
         }
         break;

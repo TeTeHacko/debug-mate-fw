@@ -1204,9 +1204,11 @@ static void update_menu_icons(void)
     };
     buf[0] = 0;
     for (size_t i = 0; i < sizeof ic / sizeof ic[0]; i++) {
-        if (ic[i].on && n < (int)sizeof buf - 24) {
-            n += snprintf(buf + n, sizeof buf - (size_t)n, "%s#%06lx %s#", n ? "  " : "", (unsigned long)ic[i].color,
-                          ic[i].sym);
+        if (ic[i].on && n < (int)sizeof buf - 1) {
+            int w = snprintf(buf + n, sizeof buf - (size_t)n, "%s#%06lx %s#", n ? "  " : "", (unsigned long)ic[i].color,
+                             ic[i].sym);
+            /* a piece that did not fit is cut: n never passes the buffer */
+            n += w < 0 ? 0 : w < (int)sizeof buf - n ? w : (int)sizeof buf - n - 1;
         }
     }
     if (strcmp(buf, lv_label_get_text(s_w.menu_icons)) != 0) {

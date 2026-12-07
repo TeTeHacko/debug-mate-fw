@@ -549,8 +549,9 @@ static void io_ultrasonic(void)
     } else {
         snprintf(s_io_short, sizeof s_io_short, "no echo");
         int w = snprintf(txt, sizeof txt, "no echo:");
-        for (size_t i = 0; i < n && i < 6 && w > 0 && (size_t)w < sizeof txt; i++) {
-            w += snprintf(txt + w, sizeof txt - (size_t)w, " %c%lu", p[i].level ? 'H' : 'L', (unsigned long)p[i].us);
+        for (size_t i = 0; i < n && i < 6 && w > 0 && (size_t)w < sizeof txt - 1; i++) {
+            int k = snprintf(txt + w, sizeof txt - (size_t)w, " %c%lu", p[i].level ? 'H' : 'L', (unsigned long)p[i].us);
+            w += k < 0 ? 0 : k < (int)sizeof txt - w ? k : (int)sizeof txt - w - 1;
         }
     }
     xSemaphoreTake(s_lock, portMAX_DELAY);
