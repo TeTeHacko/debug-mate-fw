@@ -77,7 +77,8 @@ emulated) — `tools/xiao-console/run.sh` powers it down.
 
 Before a release: `TARGET_DEVICEID="…" tools/bench_test.py --soak 30 --rollback <older release>.zip` on the bench
 (the test XIAO in the socket running the console): every port mode, the simulator, OTA and rollback, a soak.
-After a release the bench runs the released builds of both: `dmctl update` (the Mate, from GitHub) and
+`--flash-console release` installs the latest release's console instead of a build (and checks it identifies with that
+version). After a release the bench runs the released builds of both: `dmctl update` (the Mate, from GitHub) and
 `TARGET_DEVICEID="…" tools/xiao-console/run.sh --release` (the test XIAO's console, the release's `.hex`) — each then
 identifies itself with the release's version, not a local build's.
 

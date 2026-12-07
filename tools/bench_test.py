@@ -8,7 +8,8 @@
     TARGET_DEVICEID="<word0> <word1>" tools/bench_test.py [--soak 30] [--rollback OLD.zip]
 
 What it needs: the Mate with this firmware on USB and, in its XIAO socket, a XIAO nRF52840 that may
-be overwritten and reset — it runs tools/xiao-console (the script flashes it with --flash-console).
+be overwritten and reset — it runs tools/xiao-console (--flash-console installs it first: built
+from this tree, or `--flash-console release` the latest release's, as after a release).
 TARGET_DEVICEID is that board's FICR DEVICEID (OpenOCD `mdw 0x10000060 2`): a guard against
 resetting someone else's board. Nothing else is touched: the Mate's settings stay (it restores the
 port mode it found), the target is reset over SWD between parts. No hands needed.
@@ -78,25 +79,14 @@ def check(cond: bool, what: str) -> None:
 # ── the target over SWD (OpenOCD from ESP-IDF) ────────────────────────────────
 
 
+SERIAL = ""  # --serial: the Mate (and its probe) this run uses
+
+
 def openocd(*cmds: str) -> str:
-    dirs = sorted(Path.home().glob(".espressif/tools/openocd-esp32/*/openocd-esp32"))
-    check(bool(dirs), "OpenOCD from ESP-IDF not found")
-    o = dirs[-1]
-    argv = [str(o / "bin/openocd"), "-s", str(o / "share/openocd/scripts")]
-    argv += [
-        "-f",
-        str(ROOT / "tools/openocd/debug-mate.cfg"),
-        "-f",
-        "target/nordic/nrf52.cfg",
-    ]
-    argv += ["-c", "adapter speed 4000", "-c", "init"]
-    for c in (
-        *cmds,
-        "nrf52.dap dpreg 4 0",
-        "shutdown",
-    ):  # debug domain off again (+1 mA)
-        argv += ["-c", c]
-    r = subprocess.run(argv, capture_output=True, text=True, timeout=60, check=False)
+    """OpenOCD commands on the target through `dmctl swd` (the Mate's config, the debug domain
+    powered down afterwards, under this run's lease) — the path the skill tells agents to use."""
+    argv = DMCTL + (["--serial", SERIAL] if SERIAL else []) + ["swd", *cmds]
+    r = subprocess.run(argv, capture_output=True, text=True, timeout=120, check=False)
     return r.stdout + r.stderr
 
 
@@ -220,7 +210,12 @@ def t_identify(b: Bench, a: argparse.Namespace) -> str:
     check(
         info.get("swd") == "1" and "nRF52840" in info.get("chip", ""), f"probe: {info}"
     )
-    return f"{b.version()}, target {info.get('chip')}"
+    fw = info.get("firmware", "")
+    if (
+        a.console_version
+    ):  # the console just installed must identify itself with its version
+        check(fw == f"xiao-console {a.console_version}", f"target firmware: {fw!r}")
+    return f"{b.version()}, target {info.get('chip')}, {fw or 'firmware ?'}"
 
 
 def t_uart(b: Bench, a: argparse.Namespace) -> str:
@@ -389,6 +384,7 @@ def t_simulator(b: Bench, a: argparse.Namespace) -> str:
 
 
 def t_probe(b: Bench, a: argparse.Namespace) -> str:
+    b.exerciser()  # on its own too (--only probe), not only after the simulator part
     b.emulate("bmp280", 0, temp=12.3, press=1000)
     expect_decode(b, r"data -> 12\.3 C  1000\.0 hPa")
     t0 = time.monotonic()
@@ -722,7 +718,12 @@ def main() -> int:
     ap.add_argument("--soak", type=float, default=0, help="soak: minutes (0 = skip)")
     ap.add_argument("--sniff", type=int, default=60, help="sniff: seconds")
     ap.add_argument(
-        "--flash-console", action="store_true", help="flash tools/xiao-console first"
+        "--flash-console",
+        nargs="?",
+        const="build",
+        metavar="build|release|TAG",
+        help="install tools/xiao-console first: built from this tree (default), the latest "
+        "release's, or a release's by tag (run.sh --release); identify checks its version",
     )
     a = ap.parse_args()
 
@@ -737,8 +738,13 @@ def main() -> int:
         print(dm.lock_held_message(e.args[0]), file=sys.stderr)
         return dm.LOCK_EXIT
     os.environ["DMCTL_LOCK"] = token  # the dmctl / run.sh it starts
+    global SERIAL
+    SERIAL = a.serial or ""
     try:
-        return run_parts(a)
+        with dm.lock_heartbeat(
+            lock, token, (dm.lock_state(lock) or {}).get("ttl_min", dm.LOCK_TTL_MIN)
+        ):
+            return run_parts(a)  # a soak outlasts the lease: kept alive while it runs
     finally:
         if not mine:
             dm.lock_release(lock, token)
@@ -753,8 +759,19 @@ def run_parts(a: argparse.Namespace) -> int:
             file=sys.stderr,
         )
         return 100
+    a.console_version = ""
     if a.flash_console:
-        subprocess.run([str(ROOT / "tools/xiao-console/run.sh")], check=True)
+        run_sh = [str(ROOT / "tools/xiao-console/run.sh")]
+        if a.flash_console == "build":
+            a.console_version = subprocess.run(
+                ["git", "-C", str(ROOT), "describe", "--tags", "--always", "--dirty"],
+                capture_output=True, text=True, check=True,
+            ).stdout.strip()  # fmt: skip
+        else:
+            tag = "" if a.flash_console == "release" else a.flash_console
+            a.console_version = tag or dm.latest_release()["tag"]
+            run_sh += ["--release", a.console_version]
+        subprocess.run(run_sh, check=True)
 
     b = Bench(a.serial)
     port0 = dm.port_info(b.dev)
