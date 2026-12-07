@@ -1582,6 +1582,21 @@ def lock_heartbeat(path: Path, token: str, ttl_min: float):  # type: ignore[no-u
         t.join()
 
 
+def child_env(env: os._Environ[str] | dict[str, str]) -> dict[str, str]:
+    """The environment for a command run under the lease: without the virtualenv uv runs dmctl in
+    (its python first on the PATH would shadow the one the command expects, e.g. ESP-IDF's with
+    pyserial for tools/flash.sh)."""
+    out = dict(env)
+    venv = out.pop("VIRTUAL_ENV", None)
+    if venv:
+        out.pop("VIRTUAL_ENV_PROMPT", None)
+        drop = {str(Path(venv) / "bin"), str(Path(venv) / "Scripts")}
+        out["PATH"] = os.pathsep.join(
+            p for p in out.get("PATH", "").split(os.pathsep) if p not in drop
+        )
+    return out
+
+
 def run_locked(
     path: Path, who: str, ttl_min: float | None, token: str | None, cmd: list[str]
 ) -> int:
@@ -1593,7 +1608,7 @@ def run_locked(
     try:
         with lock_heartbeat(path, tok, ttl):
             return subprocess.run(
-                cmd, env=os.environ | {"DMCTL_LOCK": tok}, check=False
+                cmd, env=child_env(os.environ) | {"DMCTL_LOCK": tok}, check=False
             ).returncode
     finally:
         if not mine:  # taken for this command only
@@ -1679,8 +1694,26 @@ def lock_serial(args: argparse.Namespace) -> str:
     try:
         devs = find_all(None)
     except (usb.core.NoBackendError, usb.core.USBError):
-        return ""  # no libusb / no access: the lock of "any" Mate (`tui`, `web` start without one)
-    return (devs[0].serial_number or "") if len(devs) == 1 else ""
+        devs = []  # no libusb / no access (`tui`, `web` start without one)
+    if len(devs) == 1:
+        return devs[0].serial_number or ""
+    if not devs:
+        # The Mate is off the bus for a moment (a restart, an update, the host re-enumerating):
+        # the lease of the one Mate somebody holds, not a separate "any" lock beside it.
+        held = lock_held_serials()
+        if len(held) == 1:
+            return held[0]
+    return ""
+
+
+def lock_held_serials() -> list[str]:
+    """The Mates (USB serials) whose lease someone holds now, from the lock directory."""
+    out = []
+    for f in sorted(lock_dir().glob("debug-mate-*.lock")):
+        serial = f.name.removeprefix("debug-mate-").removesuffix(".lock")
+        if serial != "ANY" and lock_state(f):
+            out.append(serial)
+    return out
 
 
 def web_status(dev: usb.core.Device) -> dict:

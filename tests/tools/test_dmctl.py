@@ -367,6 +367,14 @@ class Update(unittest.TestCase):
         self.assertIn("task watchdog", t)
         self.assertIn("breadcrumb: 0x000000b7", t)
 
+    def test_child_env(self) -> None:
+        env = {"VIRTUAL_ENV": "/v", "PATH": f"/v/bin{os.pathsep}/usr/bin", "X": "1"}
+        out = dmctl.child_env(env)
+        self.assertNotIn("VIRTUAL_ENV", out)
+        self.assertEqual(out["PATH"], "/usr/bin")
+        self.assertEqual(out["X"], "1")
+        self.assertEqual(dmctl.child_env({"PATH": "/a"}), {"PATH": "/a"})
+
     def test_swd_argv(self) -> None:
         ocd = Path("/o")
         argv = dmctl.swd_argv(
@@ -404,6 +412,19 @@ class Update(unittest.TestCase):
             side_effect=usb.core.NoBackendError("No backend available"),
         ):
             self.assertEqual(dmctl.lock_serial(args), "")
+        # the Mate off the bus for a moment: the lease somebody holds, not "any"
+        with (
+            tempfile.TemporaryDirectory() as d,
+            unittest.mock.patch.dict(os.environ, {"XDG_RUNTIME_DIR": d}),
+            unittest.mock.patch.object(dmctl, "find_all", return_value=[]),
+        ):
+            self.assertEqual(dmctl.lock_serial(args), "")
+            dmctl.lock_take(dmctl.lock_path("0a1b2c3d4e5f"), "a session", 1)
+            self.assertEqual(dmctl.lock_serial(args), "0A1B2C3D4E5F")
+            dmctl.lock_take(dmctl.lock_path("ffeeddccbbaa"), "another", 1)
+            self.assertEqual(
+                dmctl.lock_serial(args), "", "two held: which one is not known"
+            )
         args = dmctl.build_parser().parse_args(["--serial", "0a:1b:2c:3d:4e:5f", "tui"])
         self.assertEqual(dmctl.lock_serial(args), "0A1B2C3D4E5F")
 
