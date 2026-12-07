@@ -357,6 +357,16 @@ class Update(unittest.TestCase):
                 dmctl.lock_state(path)["ttl_min"], 0.05, "its lease time kept"
             )
 
+    def test_diag_text(self) -> None:
+        now = time.mktime((2026, 12, 7, 17, 23, 0, 0, 0, -1))
+        t = dmctl.diag_text(3, 0xB7, 1393, now)
+        self.assertIn("software (restarted on purpose", t)
+        self.assertIn("running since 2026-12-07 16:59:47 (uptime 1393 s)", t)
+        self.assertNotIn("breadcrumb", t, "after an intended restart it means nothing")
+        t = dmctl.diag_text(6, 0xB7, 5, now)
+        self.assertIn("task watchdog", t)
+        self.assertIn("breadcrumb: 0x000000b7", t)
+
     def test_swd_argv(self) -> None:
         ocd = Path("/o")
         argv = dmctl.swd_argv(

@@ -196,6 +196,18 @@ RESET_REASONS = {  # esp_reset_reason_t
     9: "brownout",
     12: "USB",
 }
+RESET_WHY = {  # what each reason means on the Mate
+    1: "plugged in",
+    3: "restarted on purpose: an update, the ROM bootloader (1200 Bd touch) or a crash test",
+    12: "reset through USB",
+}
+CRASH_REASONS = {
+    4,
+    5,
+    6,
+    7,
+    9,
+}  # the breadcrumb tells where the I2C sniffer was only after these
 EOL = {"none": b"", "cr": b"\r", "lf": b"\n", "crlf": b"\r\n"}
 EVENTS = {"cw": 0, "ccw": 1, "click": 2, "long": 3}
 STATUS_FMT = "<BBBBIfffffIIII"  # 44 B, see dm_remote.h
@@ -375,6 +387,21 @@ def stream(dev: usb.core.Device, args: argparse.Namespace) -> int:
         file=sys.stderr,
     )
     return 1 if lost else 0
+
+
+def diag_text(reason: int, crumb: int, uptime_s: int, now: float) -> str:
+    """The last reset — when the Mate started (so a USB re-enumeration without a reset is told
+    apart from one) and why; the breadcrumb only where it means something."""
+    boot = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(now - uptime_s))
+    name = RESET_REASONS.get(reason, str(reason))
+    why = RESET_WHY.get(reason, "")
+    lines = [
+        f"last reset: {name}{f' ({why})' if why else ''}",
+        f"running since {boot} (uptime {uptime_s} s)",
+    ]
+    if reason in CRASH_REASONS:
+        lines.append(f"breadcrumb: 0x{crumb:08x} (where the I2C sniffer was)")
+    return "\n".join(lines)
 
 
 def status(dev: usb.core.Device) -> str:
@@ -2475,9 +2502,10 @@ def main() -> int:
         reason, crumb = struct.unpack(
             "<II", bytes(dev.ctrl_transfer(REQ_IN, DIAG, 0, 0, 8))
         )
-        print(
-            f"last reset: {RESET_REASONS.get(reason, reason)}  breadcrumb: 0x{crumb:08x}"
-        )
+        up_ms = struct.unpack(
+            STATUS_FMT, bytes(dev.ctrl_transfer(REQ_IN, GET_STATUS, 0, 0, 64))
+        )[-1]
+        print(diag_text(reason, crumb, up_ms // 1000, time.time()))
         if coredump_info(dev).get("state") in ("ok", "corrupt"):
             print("a crash core dump is stored: dmctl coredump")
     elif cmd == "io":
