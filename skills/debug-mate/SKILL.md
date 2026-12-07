@@ -32,13 +32,17 @@ dmctl version            # the Mate answers? (prints e.g. v0.3.0)
 
   ```bash
   dmctl lock                     # free?  else: who holds it — wait, or ask the person
-  T=$(dmctl lock take --who "<agent> <project>: <what>")   # e.g. "claude MeshCore-fw: repeater current"
-  dmctl --lock "$T" …            # pass the token with EVERY command (or DMCTL_LOCK=$T …)
-  dmctl --lock "$T" lock release # when done
+  F=<this session's scratch dir>/mate.lock
+  dmctl lock take --who "<agent> <project>: <what>" > "$F"   # e.g. "claude MeshCore: repeater current"
+  export DMCTL_LOCK=$(cat "$F")  # in EVERY shell command that uses the Mate
+  dmctl …; dmctl swd …           # each command renews the lease (30 min)
+  dmctl lock release             # when done
   ```
 
-  Exit code 75 = someone else holds it: do not work around it (no `--force`) unless the person says
-  so. OpenOCD and other tools that use the Mate: `dmctl --lock "$T" lock run -- openocd …`. Reading
+  Each shell call is a new shell: read the token from the file each time (or `--lock "$T"`). Exit
+  code 75 = someone else holds it: do not work around it (no `--force`) unless the person says so.
+  `dmctl swd` (OpenOCD) and `dmctl lock run -- <command>` (anything else that drives the Mate or
+  the target) keep the lease alive however long they run. Reading
   (`status`, `log`, `version`, `diag`, `screenshot`) needs no lock. When the person says the Mate is
   busy or "I'll tell you when it is free", do not touch it at all until they do.
 
@@ -84,17 +88,22 @@ dmctl board --probe --json   # chip, firmware (MeshCore, FW-ID, …), bootloader
 dmctl pins --json            # XIAO nRF52840: owner peripheral, direction, pull, level of D0–D10
 ```
 
-**SWD (flash / debug)** — the Mate is a CMSIS-DAP v2 probe; OpenOCD from ESP-IDF:
+**SWD (flash / debug)** — the Mate is a CMSIS-DAP v2 probe; `dmctl swd` runs ESP-IDF's OpenOCD
+with its config, under the lease:
 
 ```bash
-ocd=(~/.espressif/tools/openocd-esp32/*/openocd-esp32); O="${ocd[-1]}"
-"$O/bin/openocd" -s "$O/share/openocd/scripts" -f <repo>/tools/openocd/debug-mate.cfg \
-  -f target/nordic/nrf52.cfg -c "adapter speed 4000" -c init -c "mdw 0x10000060 2" -c shutdown
-# flash: -c "program fw.hex verify reset exit"; GDB: target extended-remote :3333
+dmctl swd "mdw 0x10000060 2"                    # FICR DEVICEID: which board this is
+dmctl swd "dump_image backup/x.bin 0x0 0x100000"  # back up before writing
+dmctl swd "reset halt" "program fw.hex verify" "reset run"
+dmctl swd                                       # GDB server: target extended-remote :3333
 ```
 
-Several probes: `-c "adapter serial <MAC>"`. Afterwards `-c "nrf52.dap dpreg 4 0"` powers the
-nRF52's debug domain down again (else ~1 mA more).
+Each argument is one OpenOCD command (no `exit` / `shutdown`: dmctl adds them). On an nRF52 it
+powers the debug domain down afterwards (else ~1 mA more; `--keep-debug`). Other targets:
+`--target rp2040` (`target/<name>.cfg`). Several Mates: `dmctl --serial <MAC> swd …`.
+
+**The test target** — `TARGET_DEVICEID="<FICR>" <repo>/tools/xiao-console/run.sh --release` puts the
+latest release's xiao-console on a XIAO nRF52840 that may be overwritten (no build needed).
 
 **I2C**
 
@@ -126,4 +135,5 @@ dmctl web                            # Web UI for a human: http://localhost:8080
 ```
 
 A test target for experiments: the release asset `xiao-console-<tag>.uf2` on a XIAO nRF52840 (UART
-console with `help`, current patterns `busy` / `sleep` / `pulse` / `off`, `i2c` bus exerciser).
+console with `help`, current patterns `busy` / `sleep` / `pulse` / `off`, `i2c` bus exerciser,
+`i2cs` I2C slave at 0x42).

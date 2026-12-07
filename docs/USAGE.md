@@ -98,16 +98,27 @@ the target's UART — on the XIAO socket (target TX on D6, RX on D7) or on the G
 
 The Mate is a CMSIS-DAP v2 probe (~140 KiB/s) for the SWD targets in the XIAO socket (XIAO
 nRF52840, SAMD21, RP2040 / RP2350, RA4M1, MG24 — not the ESP32 XIAOs, they have their own USB-JTAG).
-With the OpenOCD shipped with ESP-IDF:
+`dmctl swd` runs the OpenOCD shipped with ESP-IDF
+with the Mate's config, under the [lease](#sharing-the-mate-between-sessions) for its whole run:
+
+```bash
+dmctl swd "mdw 0x10000060 2"                        # commands: init, these, shutdown
+dmctl swd "reset halt" "program fw.hex verify" "reset run"
+dmctl swd                                           # a server: GDB on :3333, telnet on :4444
+# then: arm-none-eabi-gdb firmware.elf -ex "target extended-remote :3333"
+dmctl swd --target rp2040 "…"                       # another target (target/<name>.cfg)
+```
+
+On an nRF52 it powers the debug domain down again at the end (otherwise the target draws ~1 mA more
+until it is power-cycled; `--keep-debug` leaves it). By hand it is
 
 ```bash
 ocd=(~/.espressif/tools/openocd-esp32/*/openocd-esp32); O="${ocd[-1]}"
 "$O/bin/openocd" -s "$O/share/openocd/scripts" -f tools/openocd/debug-mate.cfg \
   -f target/nordic/nrf52.cfg -c "adapter speed 4000"
-# then: arm-none-eabi-gdb firmware.elf -ex "target extended-remote :3333"
 ```
 
-Several probes connected: add `-c "adapter serial <MAC>"`. `adapter speed` goes after the target's
+Several probes connected: `dmctl --serial <MAC> swd …` (by hand `-c "adapter serial <MAC>"`). `adapter speed` goes after the target's
 cfg (it sets its own); 4 MHz is the fastest. A hardware reset through nRESET: `-c "reset_config
 srst_only srst_nogate"` (the target must enable pin reset). While OpenOCD has the probe, the Mate's
 own board identification waits.
@@ -235,6 +246,11 @@ dmctl --lock "$T" lock release          # done
 dmctl lock run --who "openocd flash" -- openocd …   # or: take, run one command, release
 dmctl lock                              # who holds it, since when, until when
 ```
+
+An agent's shell commands do not share variables: keep the token in a file of the session
+(`dmctl lock take … > "$F"`, then `DMCTL_LOCK=$(cat "$F") dmctl …` in each command).
+`dmctl lock run` and `dmctl swd` keep the lease alive while their command runs (an OpenOCD or GDB
+session, a test loop), however long.
 
 While someone else holds it, every command that changes the Mate or drives the target refuses
 (exit 75, saying who holds it); reading (`status`, `log`, `version`, `diag`, `screenshot`) always

@@ -2,6 +2,7 @@
 # tools/xiao-console/run.sh — the XIAO nRF52840 test console: build it, install it over the Mate's SWD.
 #
 #   TARGET_DEVICEID="<word0> <word1>" tools/xiao-console/run.sh             # build + install over SWD
+#   TARGET_DEVICEID="<word0> <word1>" tools/xiao-console/run.sh --release [TAG]  # a release's console
 #   TARGET_DEVICEID="<word0> <word1>" tools/xiao-console/run.sh --restore F  # put a backup image back
 #   tools/xiao-console/run.sh --build DIR                                     # only build: .elf .hex .uf2
 #
@@ -44,6 +45,43 @@ with open(sys.argv[2], "wb") as f:
                             0xADA52840) + b.ljust(476, b"\0") + struct.pack("<I", 0x0AB16F30))
 PY
   echo "$out/$name"
+}
+
+# The console of a published release (default the latest): its .hex, checked against SHA256SUMS.
+fetch_release() { # → $WORK/xiao-console-<tag>.hex
+  python3 -I - "${1:-}" "$WORK" <<'PY'
+import hashlib, json, sys, urllib.request
+tag, work = sys.argv[1], sys.argv[2]
+api = "https://api.github.com/repos/TeTeHacko/debug-mate-fw/releases/"
+get = lambda u: urllib.request.urlopen(urllib.request.Request(u, headers={"User-Agent": "run.sh"}), timeout=60).read()
+rel = json.loads(get(api + (f"tags/{tag}" if tag else "latest")))
+tag = rel["tag_name"]
+assets = {a["name"]: a["browser_download_url"] for a in rel["assets"]}
+name = f"xiao-console-{tag}.hex"
+if name not in assets:
+    sys.exit(f"ERROR: release {tag} has no {name}")
+data = get(assets[name])
+sums = dict(l.split()[::-1] for l in get(assets["SHA256SUMS"]).decode().splitlines() if l.strip())
+if sums.get(name) != hashlib.sha256(data).hexdigest():
+    sys.exit(f"ERROR: {name} does not match the release's SHA256SUMS")
+open(f"{work}/{name}", "wb").write(data)
+print(f"{work}/{name}")
+PY
+}
+
+# The application's size in an Intel HEX file (for the bootloader settings page).
+hex_size() {
+  python3 -I - "$1" <<'PY'
+import sys
+base = end = 0
+for line in open(sys.argv[1]):
+    n, addr, kind = int(line[1:3], 16), int(line[3:7], 16), int(line[7:9], 16)
+    if kind in (2, 4):  # extended segment / linear address
+        base = int(line[9:13], 16) << (4 if kind == 2 else 16)
+    elif kind == 0:
+        end = max(end, base + addr + n)
+print(end - 0x27000)
+PY
 }
 
 if [ "${1:-}" = "--build" ]; then
@@ -91,8 +129,13 @@ if [ "$words" != "20000400 000f4000" ]; then
   echo "       or install a bootloader first; the console runs as the application the bootloader starts" >&2
   exit 1
 fi
-base=$(build "$WORK/out")
-size=$(stat -c %s "$WORK/app.bin")
+if [ "${1:-}" = "--release" ]; then
+  image=$(fetch_release "${2:-}")
+  size=$(hex_size "$image")
+else
+  image="$(build "$WORK/out").elf"
+  size=$(stat -c %s "$WORK/app.bin")
+fi
 # Bootloader settings (SDK11 bootloader_settings_t): bank_0 = 0x0001 valid, bank_0_crc = 0 (not
 # checked), bank_1 = 0x00FE erased, bank_0_size; the rest of the page erased.
 python3 -I - "$size" "$WORK/settings.bin" <<'PY'
@@ -100,8 +143,8 @@ import struct, sys
 page = struct.pack("<HHHxxI", 0x0001, 0x0000, 0x00FE, int(sys.argv[1])) + bytes(16)
 open(sys.argv[2], "wb").write(page.ljust(4096, b"\xff"))
 PY
-"${OCD[@]}" -c init -c "reset halt" -c "flash write_image erase $base.elf" -c "verify_image $base.elf" \
+"${OCD[@]}" -c init -c "reset halt" -c "flash write_image erase $image" -c "verify_image $image" \
   -c "flash write_image erase $WORK/settings.bin 0xFF000" -c "verify_image $WORK/settings.bin 0xFF000" \
   -c "reset run" -c shutdown
 debug_off
-echo "OK: xiao-console $VERSION installed (115200 Bd on the XIAO target pins)"
+echo "OK: $(basename "${image%.*}") installed (115200 Bd on the XIAO target pins)"

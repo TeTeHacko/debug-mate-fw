@@ -34,12 +34,13 @@ The guide to what each feature is for: [`USAGE.md`](USAGE.md).
 | [`io`](#io) | IO mode: levels, DHT, ultrasonic, output |
 | [`la`](#la) | logic analyzer on the port's two pins (any mode) |
 
-**The board in the XIAO socket**
+**The board in the XIAO socket, SWD**
 
 | Command | What |
 |---|---|
 | [`board`](#board) | the board in the XIAO socket: chip and firmware |
 | [`pins`](#pins) | XIAO nRF52840 pin state over SWD |
+| [`swd`](#swd) | OpenOCD through the Mate (under the lease): run commands on the target, or a GDB server |
 
 **User interfaces and the display**
 
@@ -318,6 +319,26 @@ options:
   -h, --help  show this help message and exit
   --watch     refresh every second
   --json      the pins as JSON (age_ms, pins)
+```
+
+## swd
+
+```
+usage: dmctl swd [-h] [--target TARGET] [--speed SPEED] [--keep-debug] [commands ...]
+
+positional arguments:
+  commands         OpenOCD commands, each one argument ("reset halt" "mdw 0x10000060 2"); none: a
+                   server
+
+options:
+  -h, --help       show this help message and exit
+  --target TARGET  OpenOCD target config (default nordic/nrf52)
+  --speed SPEED    SWD clock in kHz (default 4000)
+  --keep-debug     leave the nRF52 debug domain powered (by default it is powered down: ~1 mA
+                   less)
+
+dmctl swd "mdw 0x10000060 2" · dmctl swd "program fw.hex verify reset" · dmctl swd (then gdb:
+target extended-remote :3333)
 ```
 
 ## web

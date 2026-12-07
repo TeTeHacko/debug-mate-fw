@@ -42,6 +42,7 @@ tools/dmctl.py tui                             # terminal UI (tools/dmtui.py, Te
 tools/dmctl.py web [--port 8080]               # Web UI (tools/web/index.html), its API mapped to vendor requests
 tools/dmctl.py update [--check] [FILE]         # firmware update over USB (main/ota.c): latest release, a zip or an app .bin
 tools/dmctl.py coredump [-o F] [--erase]       # the last crash's core dump (main/coredump.c): reason + backtrace
+tools/dmctl.py swd ["OpenOCD command" …]       # OpenOCD through the Mate under the lease; none = GDB server :3333
 ```
 
 **The Mate is shared between sessions:** `dmctl lock take --who …` before changing anything on it, the token with
@@ -76,6 +77,9 @@ emulated) — `tools/xiao-console/run.sh` powers it down.
 
 Before a release: `TARGET_DEVICEID="…" tools/bench_test.py --soak 30 --rollback <older release>.zip` on the bench
 (the test XIAO in the socket running the console): every port mode, the simulator, OTA and rollback, a soak.
+After a release the bench runs the released builds of both: `dmctl update` (the Mate, from GitHub) and
+`TARGET_DEVICEID="…" tools/xiao-console/run.sh --release` (the test XIAO's console, the release's `.hex`) — each then
+identifies itself with the release's version, not a local build's.
 
 The firmware identifies itself as `XIAO Debug Mate` (`/dev/serial/by-id/usb-*_XIAO_Debug_Mate_<MAC>-if00`, CDC = UART
 bridge to the target); the ROM bootloader as `usb-Espressif_USB_JTAG_serial_debug_unit_<MAC with colons>-if00`.

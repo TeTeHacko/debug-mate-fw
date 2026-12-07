@@ -1525,16 +1525,7 @@ def lock_main(args: argparse.Namespace, serial: str) -> int:
         elif args.op == "run":
             if not args.command:
                 sys.exit("usage: dmctl lock run --who TEXT -- COMMAND …")
-            mine = token is not None and (lock_state(path) or {}).get("token") == token
-            tok = lock_take(path, args.who, args.ttl, token)
-            try:
-                cmd = args.command
-                return subprocess.run(
-                    cmd, env=os.environ | {"DMCTL_LOCK": tok}, check=False
-                ).returncode
-            finally:
-                if not mine:  # taken for this command only
-                    lock_release(path, tok)
+            return run_locked(path, args.who, args.ttl, token, args.command)
         else:  # show
             now = lock_state(path)
             print(f"held by {lock_describe(now)}" if now else "free")
@@ -1542,6 +1533,116 @@ def lock_main(args: argparse.Namespace, serial: str) -> int:
         print(lock_held_message(e.args[0]), file=sys.stderr)
         return LOCK_EXIT
     return 0
+
+
+@contextlib.contextmanager
+def lock_heartbeat(path: Path, token: str, ttl_min: float):  # type: ignore[no-untyped-def]
+    """Renews the lease while a long command runs (an OpenOCD / GDB session, a test loop): it
+    must not expire under it and let another session in."""
+    stop = threading.Event()
+
+    def beat() -> None:
+        while not stop.wait(max(0.5, min(ttl_min * 60 / 3, 300.0))):
+            with contextlib.suppress(LockHeld, OSError):
+                lock_guard(path, token)
+
+    t = threading.Thread(target=beat, daemon=True)
+    t.start()
+    try:
+        yield
+    finally:
+        stop.set()
+        t.join()
+
+
+def run_locked(
+    path: Path, who: str, ttl_min: float | None, token: str | None, cmd: list[str]
+) -> int:
+    """`cmd` under the lease: this session's (token), else one taken for the command only; renewed
+    while it runs. Raises LockHeld when someone else holds it."""
+    mine = token is not None and (lock_state(path) or {}).get("token") == token
+    tok = lock_take(path, who, ttl_min, token)
+    ttl = float((lock_state(path) or {}).get("ttl_min", LOCK_TTL_MIN))
+    try:
+        with lock_heartbeat(path, tok, ttl):
+            return subprocess.run(
+                cmd, env=os.environ | {"DMCTL_LOCK": tok}, check=False
+            ).returncode
+    finally:
+        if not mine:  # taken for this command only
+            lock_release(path, tok)
+
+
+# ── SWD through the Mate: the OpenOCD shipped with ESP-IDF, under the lease ─────────────────────
+OPENOCD_GLOB = ".espressif/tools/openocd-esp32/*/openocd-esp32"
+
+
+def openocd_dir() -> Path:
+    """$OPENOCD (its install directory), else the newest OpenOCD of ESP-IDF in ~/.espressif."""
+    if os.environ.get("OPENOCD"):
+        return Path(os.environ["OPENOCD"])
+    found = sorted(Path.home().glob(OPENOCD_GLOB))
+    if not found:
+        raise SystemExit(
+            f"ERROR: no OpenOCD in ~/{OPENOCD_GLOB} (install ESP-IDF, or set OPENOCD)"
+        )
+    return found[-1]
+
+
+def swd_argv(
+    ocd: Path,
+    target: str,
+    speed: int,
+    commands: list[str],
+    serial: str = "",
+    keep_debug: bool = False,
+) -> list[str]:
+    """The OpenOCD command line: the Mate as a CMSIS-DAP probe, `target/<target>.cfg`; with
+    commands init → commands → shutdown (an nRF52's debug domain powered down again, else it
+    draws ~1 mA more), without them a server for GDB (:3333) / telnet (:4444)."""
+    cfg = Path(__file__).resolve().parent / "openocd" / "debug-mate.cfg"
+    argv = [
+        str(ocd / "bin" / "openocd"),
+        "-s",
+        str(ocd / "share" / "openocd" / "scripts"),
+        "-f",
+        str(cfg),
+    ]
+    if serial:
+        argv += ["-c", f"adapter serial {serial}"]
+    argv += ["-f", f"target/{target}.cfg", "-c", f"adapter speed {speed}"]
+    if not commands:
+        return argv
+    argv += ["-c", "init"]
+    for c in commands:
+        argv += ["-c", c]
+    if target.endswith("nrf52") and not keep_debug:
+        argv += ["-c", "nrf52.dap dpreg 4 0"]
+    return argv + ["-c", "shutdown"]
+
+
+def swd(args: argparse.Namespace, serial: str) -> int:
+    commands = list(args.commands) + list(args.command)
+    argv = swd_argv(
+        openocd_dir(),
+        args.target,
+        args.speed,
+        commands,
+        args.serial or "",
+        args.keep_debug,
+    )
+    who = f"dmctl swd ({os.environ.get('USER', '?')} pid {os.getpid()})"
+    try:
+        return run_locked(
+            lock_path(serial),
+            who,
+            None,
+            args.lock or os.environ.get("DMCTL_LOCK"),
+            argv,
+        )
+    except LockHeld as e:
+        print(lock_held_message(e.args[0]), file=sys.stderr)
+        return LOCK_EXIT
 
 
 def lock_serial(args: argparse.Namespace) -> str:
@@ -2188,6 +2289,32 @@ def build_parser() -> argparse.ArgumentParser:
     pi.add_argument(
         "--json", action="store_true", help="the pins as JSON (age_ms, pins)"
     )
+    sw = sub.add_parser(
+        "swd",
+        help="OpenOCD through the Mate (under the lease): run commands on the target, or a GDB server",
+    )
+    sw.add_argument(
+        "commands",
+        nargs="*",
+        help='OpenOCD commands, each one argument ("reset halt" "mdw 0x10000060 2"); none: a server',
+    )
+    sw.add_argument(
+        "--target",
+        default="nordic/nrf52",
+        help="OpenOCD target config (default nordic/nrf52)",
+    )
+    sw.add_argument(
+        "--speed", type=int, default=4000, help="SWD clock in kHz (default 4000)"
+    )
+    sw.add_argument(
+        "--keep-debug",
+        action="store_true",
+        help="leave the nRF52 debug domain powered (by default it is powered down: ~1 mA less)",
+    )
+    sw.epilog = (
+        'dmctl swd "mdw 0x10000060 2"  ·  dmctl swd "program fw.hex verify reset"  ·  '
+        "dmctl swd  (then gdb: target extended-remote :3333)"
+    )
     sd = sub.add_parser("send", help="send a line to the target UART (console)")
     sd.add_argument("text", help="text to send")
     sd.add_argument(
@@ -2255,7 +2382,7 @@ def cli_markdown(ap: argparse.ArgumentParser) -> str:
         "Power": ["status", "stream", "plot", "reset-stats", "comp", "ina-read"],
         "UART bridge": ["target", "baud", "log", "send", "monitor", "loopback"],
         "Port modes, I2C, IO, logic analyzer": ["port", "i2c", "io", "la"],
-        "The board in the XIAO socket": ["board", "pins"],
+        "The board in the XIAO socket, SWD": ["board", "pins", "swd"],
         "User interfaces and the display": [
             "web",
             "tui",
@@ -2316,6 +2443,10 @@ def main() -> int:
         except LockHeld as e:
             print(lock_held_message(e.args[0]), file=sys.stderr)
             return LOCK_EXIT
+    if (
+        cmd == "swd"
+    ):  # OpenOCD finds the probe itself; under the lease for its whole run
+        return swd(args, lock_serial(args))
     if cmd == "web":
         return web(args)  # finds (and re-finds) the Mate itself
     if cmd == "tui":  # likewise: starts without a Mate and waits for it

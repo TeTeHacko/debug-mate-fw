@@ -26,6 +26,10 @@ assert _spec and _spec.loader
 dmctl = importlib.util.module_from_spec(_spec)
 sys.modules["dmctl"] = dmctl
 _spec.loader.exec_module(dmctl)
+# Leases in a directory of the tests' own: a real Mate's lock (another session on this machine
+# may hold it) must not decide the tests.
+_RUNTIME = tempfile.TemporaryDirectory(prefix="dmctl-test-")
+os.environ["XDG_RUNTIME_DIR"] = _RUNTIME.name
 
 
 class FakeMate:
@@ -315,6 +319,71 @@ class Update(unittest.TestCase):
             self.assertEqual(
                 dmctl.lock_release(path, None, force=True)["who"], "agent D"
             )
+
+    def test_run_locked(self) -> None:
+        """A command under the lease: taken for it and released after; renewed while it runs;
+        refused while another session holds it; a session's own lease stays."""
+        with (
+            tempfile.TemporaryDirectory() as d,
+            unittest.mock.patch.dict(os.environ, {"XDG_RUNTIME_DIR": d}),
+        ):
+            path = dmctl.lock_path("0a1b2c3d4e5f")
+            seen = Path(d) / "seen"
+            cmd = [
+                sys.executable,
+                "-c",
+                f"import os; open({str(seen)!r}, 'w').write(os.environ['DMCTL_LOCK'])",
+            ]
+            self.assertEqual(dmctl.run_locked(path, "t", 1, None, cmd), 0)
+            self.assertTrue(seen.read_text(), "the command got the token")
+            self.assertIsNone(dmctl.lock_state(path), "taken for the command only")
+            tok = dmctl.lock_take(path, "session", 1)
+            self.assertEqual(dmctl.run_locked(path, "t", 1, tok, cmd), 0)
+            self.assertEqual(seen.read_text(), tok)
+            self.assertEqual(
+                dmctl.lock_state(path)["who"], "session", "the session keeps it"
+            )
+            with self.assertRaises(dmctl.LockHeld):
+                dmctl.run_locked(path, "t", 1, "other", cmd)
+            # the heartbeat renews it while a long command runs (beats every 1 s at a 3 s lease)
+            dmctl.lock_release(path, tok)
+            tok = dmctl.lock_take(path, "session", 0.05)
+            sleep = [sys.executable, "-c", "import time; time.sleep(4.5)"]
+            self.assertEqual(dmctl.run_locked(path, "t", None, tok, sleep), 0)
+            self.assertIsNotNone(
+                dmctl.lock_state(path), "still held after 1.5 lease times"
+            )
+            self.assertEqual(
+                dmctl.lock_state(path)["ttl_min"], 0.05, "its lease time kept"
+            )
+
+    def test_swd_argv(self) -> None:
+        ocd = Path("/o")
+        argv = dmctl.swd_argv(
+            ocd, "nordic/nrf52", 4000, ["reset halt", "mdw 0x0 1"], "0A1B2C3D4E5F"
+        )
+        self.assertEqual(argv[0], "/o/bin/openocd")
+        self.assertTrue(
+            argv[argv.index("-f") + 1].endswith("tools/openocd/debug-mate.cfg")
+        )
+        cmds = [argv[i + 1] for i, a in enumerate(argv) if a == "-c"]
+        self.assertEqual(
+            cmds,
+            [
+                "adapter serial 0A1B2C3D4E5F",
+                "adapter speed 4000",
+                "init",
+                "reset halt",
+                "mdw 0x0 1",
+                "nrf52.dap dpreg 4 0",
+                "shutdown",
+            ],
+        )
+        keep = dmctl.swd_argv(ocd, "nordic/nrf52", 1000, ["halt"], keep_debug=True)
+        self.assertNotIn("nrf52.dap dpreg 4 0", keep)
+        server = dmctl.swd_argv(ocd, "nordic/nrf52", 4000, [])
+        self.assertNotIn("init", server, "no commands: OpenOCD stays as a server")
+        self.assertNotIn("shutdown", server)
 
     def test_lock_serial_without_libusb(self) -> None:
         """No USB backend (CI) or no Mate: the lock of "any" Mate, not a crash."""
