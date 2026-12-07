@@ -255,6 +255,21 @@ class DemoTest(unittest.TestCase):
         self.assertEqual(demo.held, set())
 
 
+class MeasureTest(unittest.TestCase):
+    def test_measure_the_demo(self) -> None:
+        demo = dd.Demo()
+        r = dd.measure(demo.read, 0.5)
+        self.assertEqual((r["mode"], r["lost"], r["errors"]), ("320x200", 0, 0))
+        self.assertGreater(r["frames"], 5)
+        self.assertGreater(r["fps"], 10)
+
+    def test_command(self) -> None:
+        self.assertEqual(dd.command("baud 2000000"), b"\0baud 2000000\r\n\0")
+        ((kind, text),) = dd.Decoder().feed(b"\0" + dd.command("mode rows"))
+        self.assertIsNone(kind)
+        self.assertEqual(text.strip(), b"mode rows")
+
+
 @unittest.skipUnless(sys.platform.startswith("linux"), "needs a Linux pty")
 class InTerminal(unittest.TestCase):
     def test_demo_in_a_pty(self) -> None:

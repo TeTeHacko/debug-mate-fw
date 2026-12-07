@@ -642,15 +642,16 @@ def measure(read: Callable[[], bytes], seconds: float) -> dict:
     texts: list[str] = []
     rx = 0
     t0 = time.monotonic()
-    while (now := time.monotonic()) - t0 < seconds:
+    first = 0.0  # the first complete frame (the frame rate counts from there, not from the wait
+    while (now := time.monotonic()) - t0 < seconds:  # for the next HELLO)
         data = read()
         rx += len(data)
         for kind, p in dec.feed(data):
             if kind is None:
                 if t := clean(p):
                     texts.append(t)
-            else:
-                scr.apply(kind, p)
+            elif scr.apply(kind, p) and scr.frames == 1:
+                first = time.monotonic()
         if not data:
             time.sleep(0.002)
     dt = max(now - t0, 1e-9)
@@ -658,7 +659,7 @@ def measure(read: Callable[[], bytes], seconds: float) -> dict:
         "seconds": round(dt, 2),
         "mode": f"{scr.w}x{scr.h}" if scr.w else "",
         "frames": scr.frames,
-        "fps": round(scr.frames / dt, 2),
+        "fps": round((scr.frames - 1) / (now - first), 2) if scr.frames > 1 else 0.0,
         "lost": scr.lost,
         "errors": dec.errors + scr.bad,
         "KiB/s": round(rx / dt / 1024, 1),
@@ -670,9 +671,12 @@ def measure_main(args: argparse.Namespace) -> int:
     """--measure / --sweep: the link's numbers, no terminal needed (tools/display-sender)."""
     port = args.port or mate_port(args.serial)
     ser = open_port(port, args.baud)
-    ser.write(
-        command("")
-    )  # "a receiver listens" (a sender on its own USB starts writing there)
+    time.sleep(
+        0.1
+    )  # the Mate takes the port's rate when it opens: drop what came before
+    ser.reset_input_buffer()
+    # "a receiver listens": a sender on its own USB starts writing there
+    ser.write(command(""))
     bauds = [int(b) for b in args.sweep.split(",")] if args.sweep else [args.baud]
     worst = 0
     try:
@@ -713,9 +717,12 @@ def run(args: argparse.Namespace) -> int:
     else:
         port = args.port or mate_port(args.serial)
         ser = open_port(port, args.baud)
-        ser.write(
-            command("")
-        )  # "a receiver listens" (a sender on its own USB starts writing there)
+        time.sleep(
+            0.1
+        )  # the Mate takes the port's rate when it opens: drop what came before
+        ser.reset_input_buffer()
+        # "a receiver listens": a sender on its own USB starts writing there
+        ser.write(command(""))
         src = None
         label = f"{os.path.basename(port)} {args.baud} Bd"
     fd_in, fd_out = sys.stdin.fileno(), sys.stdout.fileno()

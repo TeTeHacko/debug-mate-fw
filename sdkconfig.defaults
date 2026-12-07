@@ -52,3 +52,7 @@ CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE=y
 # dmctl coredump fetches it over USB and decodes the backtrace (main/coredump.c).
 CONFIG_ESP_COREDUMP_ENABLE_TO_FLASH=y
 CONFIG_APP_RETRIEVE_LEN_ELF_SHA=16
+
+# The UART bridge's interrupt runs while the cache is off (flash writes: NVS, OTA) instead of waiting
+# for it — at 5 Mbaud its 128-byte RX FIFO fills in 256 µs
+CONFIG_UART_ISR_IN_IRAM=y

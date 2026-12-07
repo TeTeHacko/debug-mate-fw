@@ -249,8 +249,9 @@ SPIM, PWM, SAADC, GPIOTE, GPIO), direction, pull and level: the pins view, `dmct
 
 A ready-made test target: `xiao-console-<tag>.uf2` from each release for a XIAO nRF52840 (double-tap
 RESET, copy it to the `XIAO-SENSE` drive) — a UART console (`help`), known current patterns (`busy`,
-`sleep`, `pulse`, `off`), UART bursts and baud switching, and `i2c`: an I2C bus exerciser on D6 / D7
-that reads the usual sensors — e.g. the Mate's simulated ones.
+`sleep`, `pulse`, `off`), UART bursts and baud switching, `i2c` (an I2C bus exerciser on D6 / D7
+that reads the usual sensors — e.g. the Mate's simulated ones) and `i2cs` (an I2C slave at `0x42`
+for testing the Mate's XIAO-port master).
 
 ## Sharing the Mate between sessions
 

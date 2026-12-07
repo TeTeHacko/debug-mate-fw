@@ -2513,6 +2513,10 @@ def display_argv(args: argparse.Namespace) -> list[str]:
     """dmdisplay.py's command line for `dmctl display`'s options."""
     argv = ["--baud", str(args.baud), "--colors", args.colors, "--keys", args.keys]
     argv += ["--hold", f"{args.hold:g}", "--fps", f"{args.fps:g}"]
+    if args.measure:
+        argv += ["--measure", f"{args.measure:g}"]
+    if args.sweep:
+        argv += ["--sweep", args.sweep]
     if args.demo:
         return argv + ["--demo"]
     if args.port:

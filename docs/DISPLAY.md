@@ -55,10 +55,21 @@ the game's actions to letter keys there.
 
 ## Throughput
 
-UART at 921600 Bd moves ~90 KB/s (the Mate's bridge is verified lossless up to that rate; faster
-rates are to be measured). A 320×200 frame is 64 000 pixels: send only the rows that changed, or a
-smaller frame (160×100 with aspect 4:3). Packets of a few rows keep the loss of one damaged packet
-small; resend the whole frame now and then.
+Measured through the Mate's bridge (`dmctl display --measure`, `tools/display-sender` in the XIAO
+socket, whole 64 KB frames):
+
+| UART | KiB/s | frames/s (320×200, every row) | lost / damaged |
+|---|---|---|---|
+| 921600 Bd | 90 | 1.4 | 0 |
+| 2 Mbaud | 195 | 3.1 | 0 |
+| 3 Mbaud | 293 | 4.6 | 0 |
+| 4 Mbaud | 390 | 6.2 | 0 |
+| 5 Mbaud | 488 | 7.7 | 0 in 30 s |
+
+Up to 5 Mbaud the bridge passes everything (its UART interrupt fires at 64 of the FIFO's 128 bytes).
+More frames per second come from sending less: only the rows that changed, or a smaller frame
+(160×100 with aspect 4:3). Packets of a few rows keep the loss of one damaged packet small; the
+sender repeats HELLO and the palette now and then so that a receiver can join.
 
 ## Sending it
 

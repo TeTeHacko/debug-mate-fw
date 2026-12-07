@@ -36,7 +36,19 @@ The path is direct: ESP32-S3 pin → **0R resistor** → net → pogo/pad connec
 | IO45 | not connected (NC cross on the pin); this firmware: the port sampler's VSYNC (kept low — a strapping pin, VDD_SPI) | — | yes | p. 5 U4 |
 | IO46 | not connected (NC cross); this firmware: the port sampler's 4 MHz PCLK loop (LEDC out → LCD_CAM in) | — | yes | p. 5 U4 |
 
-Target connectors: J21 (6-pin): 1 SWDIO, 2 RST/EN (IO47), 3 BOOT/MTMS (IO42), 4 `XIAO_3V3/MTCK` (IO41), 5 GND (routed to net XIAO_5V−), 6 SWDCLK. The same is brought out on J2 pins 5–7 (SWDIO, RST/EN, BOOT/MTMS) and J5 pins 5–7 (GND, SWDCLK, MTCK). The mapping to specific XIAO pads (D-pins/bottom pads) is **unverified** from the schematic.
+Target connectors: J21 (6-pin, `CA62-POGO-6PIN`, top view: pins 1–3 on the D0..D6 side from USB-C down, pins 6–4 on the 5V..D7 side from USB-C down): 1 SWDIO, 2 RST/EN (IO47), 3 BOOT/MTMS (IO42), 4 `XIAO_3V3/MTCK` (IO41), 5 GND (routed to net XIAO_5V−), 6 SWDCLK. The same is brought out on J2 pins 5–7 (SWDIO, RST/EN, BOOT/MTMS) and J5 pins 5–7 (GND, SWDCLK, MTCK). The two 4-pin pogo rows J19/J20 (XIAO Plus D11–D18) go only to the external expansion headers J2/J5 pins 1–4, not to the Mate's MCU.
+
+**Verified J21 ↔ XIAO ESP32-S3 bottom pads** (from `XIAO_ESP32S3_V1.3_SCH_260115.pdf` and `XIAO_ESP32-S3_Sense_back_pinout.png`, flipped to top view): all 6 pogo pins align 1:1 with TP1–TP6, with crossed GPIO numbers:
+
+| Mate ESP32-S3 | Mate J21 | XIAO ESP32-S3 pad | XIAO GPIO | Sense expansion board (B2B J3) |
+|---|---|---|---|---|
+| IO40 | pin 1 (`XIAO_SWDIO`) | `MTDI` (TP3) | GPIO41 | `PDM_DATA` (mic output) |
+| IO47 | pin 2 (`XIAO_RST/EN`) | `EN` (TP6) | EN | — |
+| IO42 | pin 3 (`XIAO_BOOT/MTMS`) | `MTMS` (TP2) | GPIO42 | `PDM_CLK` (mic clock) |
+| IO41 | pin 4 (`XIAO_3V3/MTCK`) | `MTCK` (TP5) | GPIO39 | `CAM_SCL` (I2C pull-up) |
+| GND (`XIAO_5V−`) | pin 5 | `GND` (TP1) | GND | — |
+| IO39 | pin 6 (`XIAO_SWDCLK`) | `MTDO` (TP4) | GPIO40 | `CAM_SDA` (I2C pull-up) |
+
 Note: the signals are named JTAG vs SWD (ESP32-S3 pins MTDO/MTCK/MTDI/MTMS); for an SWD target the ones actually used are SWDIO (IO40), SWCLK (IO39), nRESET (IO47). TDI/TDO for a JTAG target: TDI=IO41, TMS=IO42 according to the ESP32 labels; **TDO does not exist as a separate net** (IO40 is either SWDIO or TDO, not both).
 
 ## 3. INA228 (p. 7, U6 INA228AQDGSRQ1)

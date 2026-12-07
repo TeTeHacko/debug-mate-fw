@@ -436,6 +436,10 @@ void bridge_start(uint32_t baud, bool grove)
     ESP_ERROR_CHECK(uart_driver_install(BRIDGE_UART, UART_BUF, UART_BUF, 0, NULL, 0));
     ESP_ERROR_CHECK(uart_param_config(BRIDGE_UART, &ucfg));
     ESP_ERROR_CHECK(uart_set_pin(BRIDGE_UART, PIN_UART_TX, PIN_UART_RX, UART_PIN_NO_CHANGE, UART_PIN_NO_CHANGE));
+    /* The RX interrupt at 64 bytes, not the driver's 120: 120 leaves 8 bytes of the 128-byte FIFO,
+     * 16 µs at 5 Mbaud, and a late interrupt lost bytes from 3 Mbaud up (measured with
+     * tools/display-sender); 64 leaves ~130 µs at 5 Mbaud. */
+    ESP_ERROR_CHECK(uart_set_rx_full_threshold(BRIDGE_UART, 64));
     s_baud = baud;
 
     /* TinyUSB is installed by usb_init() (CDC + CMSIS-DAP composite). */
