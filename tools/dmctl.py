@@ -574,6 +574,12 @@ def pins(dev: usb.core.Device, args: argparse.Namespace) -> int:
                 file=sys.stderr,
             )
             return 1
+        if args.json:
+            print(json.dumps({"age_ms": age, "pins": rows}), flush=True)
+            if not args.watch:
+                return 0
+            time.sleep(0.5)
+            continue
         if args.watch:
             print("\x1b[H\x1b[2J", end="")
         print(pins_table(rows))
@@ -614,6 +620,9 @@ def board(dev: usb.core.Device, args: argparse.Namespace) -> int:
             b = board_info(dev)
             if b.get("state") != "probing":
                 break
+    if args.json:
+        print(json.dumps(b | {"summary": board_text(b)}))
+        return 0
     print(board_text(b))
     if args.verbose:
         for k, v in b.items():
@@ -1794,21 +1803,26 @@ def plot(dev: usb.core.Device, args: argparse.Namespace) -> int:
         )
         rc = stream(dev, rec)
         out = args.out or time.strftime("mate-%Y%m%d-%H%M%S.png")
-        cmd = [str(Path(__file__).with_name("dmplot.py")), csv, "-o", out]
+        cmd = [str(Path(__file__).resolve().with_name("dmplot.py")), csv, "-o", out]
         if args.title:
             cmd += ["--title", args.title]
         return subprocess.run(cmd, check=False).returncode or rc
 
 
-def main() -> int:
+def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
     ap.add_argument("--serial", help="USB serial number (MAC) of a specific Mate")
     sub = ap.add_subparsers(dest="cmd")
-    st = sub.add_parser("status")
+    st = sub.add_parser(
+        "status", help="measurement, UART and sampler state (default command)"
+    )
     st.add_argument("--watch", type=float, metavar="S", help="repeat every S seconds")
-    sub.add_parser("version")
+    st.add_argument(
+        "--json", action="store_true", help="everything the Web UI shows, as JSON"
+    )
+    sub.add_parser("version", help="the firmware version")
     sub.add_parser("diag", help="reason of the last reset + a firmware breadcrumb")
     lap = sub.add_parser("la", help="logic analyzer on the port's two pins (any mode)")
     lap.add_argument("--trigger", default="edge", choices=LA_TRIGGERS)
@@ -1824,7 +1838,9 @@ def main() -> int:
     iop.add_argument("type", nargs="?", default="levels", choices=IO_TYPES)
     iop.add_argument("--set", type=int, choices=(0, 1), help="output: pin 1 low / high")
     iop.add_argument("--watch", action="store_true", help="refresh continuously")
-    ic = sub.add_parser("i2c", help="Grove I2C: scan / raw read / write")
+    ic = sub.add_parser(
+        "i2c", help="I2C: tester (scan, read, write), sniffer, simulated device"
+    )
     ic.add_argument("op", choices=("scan", "read", "write", "sniff", "device"))
     ic.add_argument("addr", nargs="?", default="0", help="7-bit address (read / write)")
     ic.add_argument("bytes", nargs="*", help="read: [REG…] N; write: bytes")
@@ -1843,7 +1859,9 @@ def main() -> int:
         ("inputs", "PCF8574 input levels 0-255"),
     ):
         ic.add_argument(f"--{key}", type=number, help=f"device: {what}")
-    po = sub.add_parser("port", help="mode of the bridge pins: UART, I2C (Grove), IO")
+    po = sub.add_parser(
+        "port", help="what the bridge pins do: UART, I2C (role), IO (type); pull-ups"
+    )
     po.add_argument("mode", nargs="?", choices=PORT_MODES)
     po.add_argument("--type", default="levels", choices=IO_TYPES, help="IO mode")
     po.add_argument("--role", default="master", choices=I2C_ROLES, help="I2C mode")
@@ -1852,9 +1870,11 @@ def main() -> int:
         choices=("on", "off"),
         help="XIAO port, I2C / IO: the Mate's internal pull-ups on D6 / D7 (~45 kΩ)",
     )
-    tg = sub.add_parser("target")
+    tg = sub.add_parser("target", help="the bridge port: XIAO socket (D6/D7) or Grove")
     tg.add_argument("which", choices=["grove", "xiao"])
-    bd = sub.add_parser("baud")
+    bd = sub.add_parser(
+        "baud", help="UART bridge baud rate, or measure the target's (auto)"
+    )
     bd.add_argument("rate", help='Bd or "auto"')
     cp = sub.add_parser(
         "comp", help="current conversion: stock compensation or raw INA228"
@@ -1877,10 +1897,16 @@ def main() -> int:
     lg.add_argument(
         "-f", "--follow", action="store_true", help="keep printing new lines"
     )
-    sub.add_parser("reset-stats")
-    sub.add_parser("monitor")
-    sub.add_parser("bootloader")
-    pt = sub.add_parser("pattern")
+    sub.add_parser(
+        "reset-stats", help="start a new statistics session (charge, energy, min/max)"
+    )
+    sub.add_parser("monitor", help="the last ≤ 512 characters the target sent")
+    sub.add_parser(
+        "bootloader", help="reboot the Mate into its ROM bootloader (esptool)"
+    )
+    pt = sub.add_parser(
+        "pattern", help="display calibration frame of a corner radius (0 = hide)"
+    )
     pt.add_argument("radius", type=int)
     pt.add_argument("inset", type=int, nargs="?", default=0)
     ir = sub.add_parser("ina-read", help="raw INA228 register (diagnostics, read-only)")
@@ -1905,11 +1931,16 @@ def main() -> int:
     pl.add_argument("--csv", metavar="FILE", help="also keep the samples as CSV")
     pl.add_argument("--title", help="plot title")
     sub.add_parser("tui", help="full-screen terminal UI (tools/dmtui.py)")
+    sub.add_parser("docs", help="print docs/CLI.md (this reference, generated)")
     bo = sub.add_parser("board", help="the board in the XIAO socket: chip and firmware")
     bo.add_argument("--probe", action="store_true", help="probe it now over SWD")
     bo.add_argument("-v", "--verbose", action="store_true", help="all fields")
+    bo.add_argument("--json", action="store_true", help="all fields as JSON")
     pi = sub.add_parser("pins", help="XIAO nRF52840 pin state over SWD")
     pi.add_argument("--watch", action="store_true", help="refresh every second")
+    pi.add_argument(
+        "--json", action="store_true", help="the pins as JSON (age_ms, pins)"
+    )
     sd = sub.add_parser("send", help="send a line to the target UART (console)")
     sd.add_argument("text", help="text to send")
     sd.add_argument(
@@ -1939,7 +1970,9 @@ def main() -> int:
     up.add_argument(
         "--force", action="store_true", help="install even the same version"
     )
-    bl = sub.add_parser("backlight", help="display backlight in %% (saved in the Mate)")
+    bl = sub.add_parser(
+        "backlight", help="display backlight in percent (saved in the Mate)"
+    )
     bl.add_argument("percent", type=int, nargs="?", help="5-100; no value = print")
     vw = sub.add_parser(
         "view", help="show a Power page view, the board page or the menu"
@@ -1948,16 +1981,82 @@ def main() -> int:
     vw.add_argument(
         "timebase", type=int, nargs="?", help="graph: 0=2.4 s 1=12 s 2=60 s 3=5 min"
     )
-    cr = sub.add_parser("corner")
+    cr = sub.add_parser(
+        "corner", help="the display's rounded-corner mask radius (saved)"
+    )
     cr.add_argument(
         "radius", type=int, nargs="?", help="no value = print the current one"
     )
+    return ap
+
+
+def cli_markdown(ap: argparse.ArgumentParser) -> str:
+    """docs/CLI.md: every command's --help, generated (tests/tools keep it in step)."""
+    os.environ["COLUMNS"] = (
+        "100"  # argparse wraps at the terminal's width: the same file everywhere
+    )
+    out = [
+        "# dmctl command reference",
+        "",
+        "Generated from `tools/dmctl.py` by `tools/dmctl.py docs > docs/CLI.md` — do not edit by hand.",
+        "The guide to what each feature is for: [`USAGE.md`](USAGE.md).",
+        "",
+    ]
+    sub = next(a for a in ap._actions if isinstance(a, argparse._SubParsersAction))
+    helps = {c.dest: c.help or "" for c in sub._choices_actions}
+    groups = {
+        "Power": ["status", "stream", "plot", "reset-stats", "comp", "ina-read"],
+        "UART bridge": ["target", "baud", "log", "send", "monitor", "loopback"],
+        "Port modes, I2C, IO, logic analyzer": ["port", "i2c", "io", "la"],
+        "The board in the XIAO socket": ["board", "pins"],
+        "User interfaces and the display": [
+            "web",
+            "tui",
+            "press",
+            "view",
+            "screenshot",
+            "backlight",
+        ],
+        "Firmware, crashes, recovery": [
+            "version",
+            "update",
+            "coredump",
+            "diag",
+            "bootloader",
+        ],
+        "Display calibration": ["pattern", "corner"],
+    }
+    listed = {n for g in groups.values() for n in g}
+    missing = [n for n in sub.choices if n not in listed and n != "docs"]
+    if missing:
+        raise ValueError(f"commands without a group in cli_markdown: {missing}")
+    for title, names in groups.items():
+        out += [f"**{title}**", "", "| Command | What |", "|---|---|"]
+        out += [f"| [`{n}`](#{n}) | {helps.get(n, '')} |" for n in names]
+        out += [""]
+    out += [
+        "Global options: `--serial MAC` picks one Mate when several are connected.",
+        "",
+    ]
+    for name in [n for g in groups.values() for n in g]:
+        p = sub.choices[name]
+        p.prog = f"dmctl {name}"
+        text = re.sub(r"[ \t]+$", "", p.format_help(), flags=re.MULTILINE).rstrip()
+        out += [f"## {name}", "", "```", text, "```", ""]
+    return "\n".join(out)
+
+
+def main() -> int:
+    ap = build_parser()
     args = ap.parse_args()
     cmd = args.cmd or "status"
+    if cmd == "docs":
+        print(cli_markdown(ap))
+        return 0
     if cmd == "web":
         return web(args)  # finds (and re-finds) the Mate itself
     if cmd == "tui":  # likewise: starts without a Mate and waits for it
-        tui = [str(Path(__file__).with_name("dmtui.py"))]
+        tui = [str(Path(__file__).resolve().with_name("dmtui.py"))]
         return subprocess.run(
             tui + (["--serial", args.serial] if args.serial else []), check=False
         ).returncode
@@ -1965,7 +2064,10 @@ def main() -> int:
 
     if cmd == "status":
         while True:
-            print(status(dev) + sampler(dev), flush=True)
+            if args.json:
+                print(json.dumps(web_status(dev)), flush=True)
+            else:
+                print(status(dev) + sampler(dev), flush=True)
             if not args.watch:
                 break
             time.sleep(args.watch)

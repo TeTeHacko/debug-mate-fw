@@ -44,6 +44,12 @@ tools/dmctl.py update [--check] [FILE]         # firmware update over USB (main/
 tools/dmctl.py coredump [-o F] [--erase]       # the last crash's core dump (main/coredump.c): reason + backtrace
 ```
 
+Documentation: `docs/USAGE.md` is the guide by task, `docs/CLI.md` every `dmctl` command — **generated**
+(`tools/dmctl.py docs > docs/CLI.md` after changing a command; a test checks it), `README.md` the overview with
+its "What it does" table (a new feature gets a row there and a section in USAGE). `skills/debug-mate/SKILL.md`
+is the skill for coding agents (keep its recipes working); `tools/install-agent.sh` links it and `dmctl` into
+the user's PATH / agent skill directories.
+
 Host tools are [uv](https://docs.astral.sh/uv/) scripts with exact PEP 723 pins; CI runs their tests with exactly
 those pins (`uv run --with-requirements tools/dmctl.py …`). The Web UI page is checked against `dmctl web`'s
 API by `tests/tools/test_dmctl.py`; headless check: `chromium --headless=new --screenshot=… http://127.0.0.1:8080/`.

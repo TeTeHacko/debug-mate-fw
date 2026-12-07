@@ -1,171 +1,217 @@
 # Using the Debug Mate with this firmware
 
-What the device does page by page, how to wire things to it and how to drive it from the PC.
-Screens: see the README. Hardware details: `docs/HARDWARE.md`.
+A guide by task: what the Mate can do for you, where to find it on the device, in the Web UI and in
+`dmctl`. Every command with all its options: [`CLI.md`](CLI.md). The hardware: [`HARDWARE.md`](HARDWARE.md).
 
-## Controls
+- [Getting around](#getting-around) — the wheel, the pages, driving it from the PC
+- [Measuring power](#measuring-power) — current, voltage, statistics, graphs, the sample stream
+- [Talking to the target: the UART bridge](#talking-to-the-target-the-uart-bridge)
+- [Flashing and debugging: SWD](#flashing-and-debugging-swd)
+- [The two ports and their modes](#the-two-ports-and-their-modes) — I2C tester, sniffer, simulated
+  sensors, IO, the logic analyzer
+- [The board in the XIAO socket](#the-board-in-the-xiao-socket) — chip, firmware, pin state
+- [Updates, crashes and troubleshooting](#updates-crashes-and-troubleshooting)
+
+`dmctl` below is `tools/dmctl.py` (or `dmctl` on the PATH after `tools/install-agent.sh`).
+
+## Getting around
 
 One grammar on every page:
 
 | Input | Meaning |
 |---|---|
-| wheel | browse at the current level: pages, views, history, rows, values (a right turn is next / down / higher) — never leaves the page |
+| wheel | browse at the current level: pages, views, history, rows, values (right = next / down / higher) — never leaves the page |
 | click | act on what is shown or go one level deeper: enter, change, confirm, probe again |
 | long press | one level up: back / cancel (in the menu: calibrate the display's rounded corners) |
 
-Everything is also remote: `tools/dmctl.py press cw|ccw|click|long`, `dmctl.py view …`,
-`dmctl.py screenshot F.png`, the Web UI (`dmctl.py web`) and the TUI (`dmctl.py tui`).
-
-## Pages
+The pages:
 
 - **Menu:** the port tile (its title is the port's mode), POWER, and the board in the XIAO socket.
-- **Port:** the live view; click opens its settings: port (XIAO / Grove), mode (UART / I2C / IO),
-  what the mode needs (baud and timestamps, I2C role and device, IO type) and **View** — what the
-  live view shows:
-  - the mode's own view: the UART log, the **I2C devices** (sniff / device: every device on the
-    bus with its values decoded from the traffic — SHT4x / SHT3x, AHT20, BMP280 / BME280 and
-    BMP388 (with the calibration the master reads at start-up), INA219 / INA226, DS3231,
-    MAX17048; others with their last register), the I2C tester's results, the IO values;
-  - **log**: the raw I2C transactions (sniff / device);
-  - **logic**: the logic analyzer of the two pins, re-captured on every edge (like a scope's AUTO
-    trigger: after a second without an edge it shows the pins as they are); the wheel picks the
-    time base (100 µs … 20 ms); under the traces the newest log lines (the sniffer's transactions
-    with their meaning, or the UART text).
-- **Power:** U / I / P, low power, statistics, graph (click: time base; in the other views click
-  starts a new statistics session).
-- **Board:** chip, core, memories, firmware, bootloader, SWD IDCODE, device id; the wheel switches
-  to the **pins** view (a XIAO nRF52840 drawn as it sits in the Mate, USB to the left).
+- **Port:** the live view of the port's mode; a click opens its settings — port (XIAO / Grove), mode
+  (UART / I2C / IO), what the mode needs (baud, I2C role and device, IO type) and **View**: the
+  mode's own view, the raw **log**, or **logic** (both pins live with the newest transactions).
+- **Power:** U / I / P, low power, statistics, graph.
+- **Board:** chip, firmware, bootloader; the wheel switches to the **pins** view.
 
-## The two ports
+From the PC everything works without touching the Mate:
+
+| | |
+|---|---|
+| `dmctl web` | the Web UI on http://localhost:8080/: power, graph, UART log + console, port modes, the simulated sensors, the logic analyzer, the board and its pins, a display snapshot, settings, firmware update |
+| `dmctl tui` | a full-screen terminal UI: power, a current sparkline, the UART log and a console (Mate commands start with `/`, `/help`) |
+| `dmctl status [--json]` | one line of everything; `--json` is what the Web UI gets |
+| `dmctl press cw\|ccw\|click\|long`, `view …`, `screenshot F.png` | the wheel, the pages and the screen remotely |
+
+All of them go through USB vendor requests, so they work beside a terminal on the UART port and
+change no baud rate. Several Mates: `--serial <MAC>`.
+
+## Measuring power
+
+The Mate measures the current into the target and its supply voltage with an INA228 and three
+shunts that the hardware switches by itself (µA / mA / A range), ~4.7 thousand samples a second,
+each converted with the unit's own calibration.
+
+| On the device (POWER) | |
+|---|---|
+| U / I / P | smoothed for reading, 5 updates a second |
+| low power | mA and µA of the same value |
+| statistics | average / min / max current, max power, charge (Ah), energy (Wh), time — from every sample; a click starts a new session (`dmctl reset-stats`) |
+| graph | log-scale current, 2.4 s … 5 min (click = time base); the 36 LEDs show a log bar graph |
+
+On the PC:
+
+- `dmctl status` — U, I, P, range, charge, energy, sample rate.
+- `dmctl stream --csv run.csv --duration 60` — every sample with its µs timestamp, range and flags;
+  `--plot` prints `current_mA,voltage_V` lines for SerialPlot / gnuplot.
+- `dmctl plot --duration 10 -o run.png` — record and render a PNG (log current with its min/max
+  envelope, voltage).
+- The Web UI's graph and statistics; the TUI's sparkline.
+
+Things to know:
+
+- **Range hint:** the hardware stays in the mA range after a load above ~7.4 mA until the target is
+  unplugged; µA readings there are ~±20 µA noisy. The display, the Web UI, the TUI and `dmctl
+  status` say so.
+- **Conversion:** by default the INA228's own current (against reference resistors more accurate at
+  low currents); `dmctl comp stock` switches to the stock firmware's per-unit EEPROM compensation,
+  bit-identical to stock.
+- **SWD and the pins view cost current:** every SWD read powers the target's debug domain for a
+  moment (an nRF52 draws ~1 mA more and its System OFF is only emulated) — measure without them.
+- The calibration EEPROM is only ever read.
+
+## Talking to the target: the UART bridge
+
+The Mate's USB serial port (`/dev/serial/by-id/usb-*_XIAO_Debug_Mate_<MAC>-if00`) is a bridge to
+the target's UART — on the XIAO socket (target TX on D6, RX on D7) or on the Grove connector
+(`dmctl target xiao|grove`). Lossless up to 921600 Bd.
+
+- **Baud:** the port settings, `dmctl baud 115200`, the serial program's own setting, or `dmctl baud
+  auto` — measured while the target talks.
+- **Scrollback:** the Mate keeps the last 20 000 lines with timestamps, whether or not the PC listens:
+  the display (wheel = history), `dmctl log -n 50 --ts [-f]`, the Web UI.
+- **Sending** without opening the serial port: `dmctl send "help"`, the Web UI's or TUI's console.
+- A firmware can name itself for the Mate with a line `FW-ID: <name> <version>`; ESP boards are
+  recognized from their boot log (see the BOARD page).
+
+## Flashing and debugging: SWD
+
+The Mate is a CMSIS-DAP v2 probe (~140 KiB/s) for the SWD targets in the XIAO socket (XIAO
+nRF52840, SAMD21, RP2040 / RP2350, RA4M1, MG24 — not the ESP32 XIAOs, they have their own USB-JTAG).
+With the OpenOCD shipped with ESP-IDF:
+
+```bash
+ocd=(~/.espressif/tools/openocd-esp32/*/openocd-esp32); O="${ocd[-1]}"
+"$O/bin/openocd" -s "$O/share/openocd/scripts" -f tools/openocd/debug-mate.cfg \
+  -f target/nordic/nrf52.cfg -c "adapter speed 4000"
+# then: arm-none-eabi-gdb firmware.elf -ex "target extended-remote :3333"
+```
+
+Several probes connected: add `-c "adapter serial <MAC>"`. `adapter speed` goes after the target's
+cfg (it sets its own); 4 MHz is the fastest. A hardware reset through nRESET: `-c "reset_config
+srst_only srst_nogate"` (the target must enable pin reset). While OpenOCD has the probe, the Mate's
+own board identification waits.
+
+## The two ports and their modes
 
 The Mate's two bridge pins go through a switch either to the XIAO socket or to the Grove connector:
 
-| Port | Pin 1 (ESP IO44) | Pin 2 (ESP IO43) | Supply | Notes |
+| Port | Pin 1 | Pin 2 | Supply | What may run there |
 |---|---|---|---|---|
-| XIAO | D6 | D7 | the target's own 3.3 V | a foreign board's pins: only UART, passive IO levels, the I2C sniffer and (explicit) an emulated I2C device |
-| Grove | pin 1, yellow (SCL / RX / signal) | pin 2, white (SDA / TX) | **5 V**, always on | a BSS138 level shifter with **10 kΩ pull-ups to 5 V** on the module side |
+| XIAO | D6 | D7 | the target's own 3.3 V | a foreign board's pins: UART, passive IO levels, the I2C sniffer and (explicitly) a simulated I2C sensor |
+| Grove | pin 1, yellow (SCL / RX / signal) | pin 2, white (SDA / TX) | **5 V**, always on | a BSS138 level shifter with **10 kΩ pull-ups to 5 V** on the module side; every mode |
 
-**Grove is 5 V.** Use Grove modules (they have their own regulator and level shifter). A bare
-3.3 V breakout (SHT41, BMP388, …) on the Grove port gets 5 V supply and 5 V pull-ups. Never wire a
-target pin to the Grove connector for the same reason. 3.3 V sensors belong on the target's I2C bus
-(XIAO header D6 / D7, 3V3, GND), where the Mate can sniff or join it.
+**Grove is 5 V.** Use Grove modules there (their own regulator and level shifter). A bare 3.3 V
+breakout or a target pin on the Grove connector gets 5 V. 3.3 V sensors belong on the target's I2C
+bus (XIAO D6 / D7), where the Mate can sniff or join it. The Grove pins have no ADC.
 
-The Grove pins have no ADC: an analog module (soil moisture, potentiometer, light) only reads as a
-logic level.
+The modes (`dmctl port uart|i2c|io [--role …] [--type …]`, the port settings, the Web UI):
 
-## Port modes
+| Mode | | Port | What it does |
+|---|---|---|---|
+| UART | | both | the bridge above |
+| I2C | **master** — the tester | Grove | bus check (+ recovery of a stuck SDA), scan 0x08–0x77 with hints, identification and one real measurement each of SHT4x / SHT3x, AHT20 / DHT20, BMP388 / BMP390, BMP280 / BME280, MAX17048; retries with SDA / SCL swapped and says so. `dmctl i2c scan`, `dmctl i2c read 0x77 0xD0 1`, `dmctl i2c write 0x44 0xfd` |
+| | **sniff** | both | logs every transaction (`0x40 W 00 \| R 41 27`, `0x38 R NACK`), decodes the known sensors' values, tells who answers and who stopped answering; nothing is driven. `dmctl i2c sniff`, then `dmctl log -f` |
+| | **device** — a simulated sensor | both (XIAO: explicit) | the Mate answers as a sensor with values you set, the sniffer keeps logging — [below](#simulated-i2c-sensors) |
+| IO | levels | both | level, rising edges and frequency of both pins (passive) |
+| | DHT / ultrasonic | Grove | a DHT11 / DHT22 or a Grove ultrasonic ranger on pin 1 |
+| | output | Grove | pin 1 open drain (low driven, high by the module's pull-up): the wheel or `dmctl io output --set 0\|1` |
 
-### UART
+**The sniffer** samples both lines at 4 MS/s continuously (the ESP32-S3's camera peripheral, no
+gaps): fine for 100 kHz buses, 400 kHz with less margin. It finds which line is SCL from the traffic
+(a board with SDA on D6 is decoded the other way round, the devices view shows `SCL = D7`) and
+reads the same samples as a 115200 Bd UART: a board's boot text on D6 (an ESP's ROM banner, a
+`FW-ID:` line) is logged as `D6> …` and identifies it — while nothing is driven, unlike the UART
+mode. A sensor that "stopped answering" after rewiring is unplugged, unpowered or has SDA / SCL
+swapped.
 
-The USB CDC port is the bridge (`/dev/serial/by-id/usb-*_XIAO_Debug_Mate_<MAC>-if00`). Baud from
-the settings, `dmctl.py baud N|auto`, or the host's line coding. The Mate keeps a scrollback
-(`dmctl.py log -n 50 --ts`) and can send without the CDC port (`dmctl.py send TEXT`).
+**Pull-ups:** on the XIAO port in I2C / IO the port row also offers **XIAO+PU** — the Mate's internal
+~45 kΩ pull-ups on D6 / D7 for a bus whose own are weak or missing (slow edges, sensors that miss
+their address, phantom answers). `dmctl port … --pullups on`, kept over a restart. Real 4.7 kΩ
+resistors to 3V3 are still the fix.
 
-### I2C
+### Simulated I2C sensors
 
-| Role | Port | What it does |
-|---|---|---|
-| master | Grove | the **tester**: bus check (+ recovery of a stuck SDA), scan 0x08–0x77, identification and one real measurement each of SHT4x / SHT3x, AHT20 / DHT20, BMP388 / BMP390, BMP280 / BME280, MAX17048; when nothing answers it retries with SDA / SCL swapped and says so. Raw transactions: `dmctl.py i2c read 0x77 0xD0 1`, `dmctl.py i2c write 0x44 0xfd` |
-| sniff | both | logs every transaction of the bus (`0x40 W 00 \| R 41 27`, `0x38 R NACK`) and who answers / stopped answering; nothing is driven |
-| device | both (XIAO: explicit) | the Mate answers as one **simulated sensor** with the values you set, the sniffer keeps logging (below) |
+In the I2C role **device** the Mate is one of these sensors, answering a master the way the chip
+does (register pointer, auto-increment, commands, reset, CRCs, calibration) with the values you set —
+to develop or check a driver without the sensor in hand. Reads of any length work; the sniffer
+decodes what the master really got.
 
-Which pin is SCL the sniffer finds from the traffic (the clock has twice the edges of the data
-line): a board with SDA on D6 / pin 1 is decoded the other way round, the log says so and the
-devices view shows `SCL = D7`; the emulated device follows it.
-
-**Pull-ups:** on the XIAO port in I2C / IO the port row also offers **XIAO+PU** — the Mate's
-internal pull-ups (~45 kΩ) on D6 / D7 for a bus whose own are weak or missing (a target master
-with only its chip's internal pull-ups and sensors without their own: slow edges, sensors that
-miss their address, "answers" from addresses nobody has). Also `dmctl.py port … --pullups on`,
-the Web UI's port card, `/pullups on` in the TUI; kept over a restart. Real 4.7 kΩ resistors to
-3V3 are still the fix; Grove has 10 kΩ to 5 V on its module side and no such option.
-
-The sniffer also reads both pins as a UART (115200 8N1): what a board says there at boot — an ESP's
-ROM banner on D6, a `FW-ID:` line — is logged (`D6> …`) and identifies the board, while nothing
-is driven. A board that uses D6 / D7 for something else after boot (outputs, a bus) is safe
-to watch this way; the UART mode would drive D7.
-
-The sniffer samples at 4 MS/s: fine for 100 kHz buses; 400 kHz works but with less margin. A sensor
-that "stopped answering" after rewiring is unplugged, unpowered or has SDA / SCL swapped — on a bus
-the Mate does not drive it cannot test the wiring itself.
-
-### IO
-
-Pin 1 / pin 2 as plain IO:
-
-| Type | Port | |
-|---|---|---|
-| levels | both | level, rising edges, frequency of both pins (passive) |
-| DHT | Grove | a DHT11 / DHT22 on pin 1, every 2 s |
-| ultrasonic | Grove | a Grove ultrasonic ranger on pin 1 (distance in cm) |
-| output | Grove | pin 1 open drain: low driven, high by the module's pull-up; the wheel in the live view (CW high, CCW low) or `dmctl.py io output --set 0\|1` |
-
-### The simulated I2C device
-
-The I2C role **device** makes the Mate one of these, answering a master on the port's bus the way
-the chip does (register pointer, auto-increment, commands, reset, CRCs, calibration) with values set
-from the PC — for developing or checking a driver without the sensor in hand:
-
-| `dmctl.py i2c device …` | Addresses | Values (options) |
+| `dmctl i2c device …` | Addresses | Values |
 |---|---|---|
 | `ds3231` | 0x68 | the time is this PC's (set at every call); `--temp` |
 | `aht20` | 0x38 | `--temp --rh` |
-| `sht4x` | 0x44-0x46 | `--temp --rh` (measure commands, serial number) |
+| `sht4x` | 0x44–0x46 | `--temp --rh` (measure commands, serial number) |
 | `bmp280` / `bme280` | 0x77, 0x76 | `--temp --press` (hPa) / + `--rh`; forced and normal mode |
-| `bmp388` | 0x77, 0x76 | `--temp --press`; PWR_CTRL forced and normal mode |
-| `ina226` | 0x40-0x4F | `--volts` (bus) `--current` (A) `--shunt` (Ω); current and power follow the CALIBRATION the master writes |
+| `bmp388` | 0x77, 0x76 | `--temp --press`; forced and normal mode |
+| `ina226` | 0x40–0x4F | `--volts` (bus) `--current` (A) `--shunt` (Ω); current and power follow the CALIBRATION the master writes |
 | `max17048` | 0x36 | `--volts` (cell) `--soc` (%) `--rate` (%/h) |
-| `pcf8574` | 0x20-0x27, 0x38-0x3F (A) | `--inputs` (what pulls the pins low outside, e.g. `0xF0`); a read is the written latch & inputs |
+| `pcf8574` | 0x20–0x27, 0x38–0x3F (A) | `--inputs` (what pulls its pins low, e.g. `0xF0`); a read is the written latch & inputs |
 
-`--at 0x76` picks the address (another kind starts at its default), values not given stay; on the
-Mate the port's Mode page switches the kind. The Bosch sensors carry a fixed plausible calibration
-and the raw values that compensate to what you set; the sniffer decodes the traffic, so its view
-shows what the master really got. Only one device at a time (the ESP32-S3 has one free I2C
-controller), and it stretches SCL for a moment at each address byte (most masters wait for it).
+Example: `dmctl i2c device bmp280 --at 0x76 --temp 31 --press 990`. `--at` picks the address (another
+kind starts at its default); values not given stay. Also the Web UI (I2C → device: kind, address,
+values), the TUI (`/emu bmp280 21.5 1002`) and the port settings on the device (the kind). One
+sensor at a time; it stretches SCL briefly at each address byte (most masters wait).
 
-## Logic analyzer
+### The logic analyzer
 
-The port's two pins (XIAO D6 / D7 or Grove pin 1 / pin 2) sampled at 4 MS/s, in any port mode
-(nothing is driven for it): up to 0.5 s into the Mate's PSRAM, starting at once, on any edge or on
-an I2C START, with the 16 ms before the trigger.
+The port's two pins at 4 MS/s in any mode (nothing is driven for it): up to 0.5 s, triggered at
+once, on any edge or on an I2C START, with 16 ms before the trigger.
 
-- Display: the port's View → logic.
-- Web UI: the Logic analyzer card — both traces, the I2C decoded above them, wheel = zoom,
-  drag = move. `http://localhost:8080/#la` captures at once.
-- `dmctl.py la --trigger start --ms 50 -o cap.vcd --i2c` (the VCD opens in PulseView / GTKWave).
-- TUI: `/la [edge|start|now]` writes `la-HHMMSS.vcd` and lists the I2C transactions.
-
-The sampling is continuous (no gaps): samples are only lost when the Mate falls a quarter of a
-second behind (a busy CPU), and the I2C devices view then says how often ("overruns").
+- Web UI: the Logic analyzer card — both traces with the I2C decoded above them (wheel = zoom, drag
+  = move; `http://localhost:8080/#la` captures at once).
+- `dmctl la --trigger start --ms 50 -o cap.vcd --i2c` — a VCD for PulseView / GTKWave and the
+  decoded transactions.
+- On the device: the port's View → logic; the TUI: `/la`.
 
 ## The board in the XIAO socket
 
-`dmctl.py board [--probe] [-v]` and the BOARD page: SWD reads only (the core keeps running). ESP
-XIAOs are recognized from their UART boot log when the bridge listens on the XIAO port while they
-boot (or the port is an I2C sniffer, which decodes the same text passively); any firmware can
-identify itself with a line `FW-ID: <name> <version>` on its UART. On an
-nRF52 the firmware version is looked for only in the application the Nordic MBR starts: an image
-flashed at 0x0 without the MBR shows as `own image at 0x0 (no MBR)` (an older firmware it did not
-erase may still lie in the flash above it).
+The BOARD page, `dmctl board [--probe] [-v|--json]`: chip, core, memories, firmware and bootloader
+versions, read over SWD (read-only; the target keeps running). Recognized firmware versions:
+MeshCore builds, the UF2 bootloader, any firmware carrying `FW-ID: <name> <version>`; ESP XIAOs from
+their UART boot log (bridge or sniffer on the XIAO port while they boot).
 
-`dmctl.py pins [--watch]` / the pins view: which peripheral owns each D-pin of a XIAO nRF52840,
-direction, pull and level. Every read powers the target's debug domain up for a moment (~1 mA more
-meanwhile, System OFF only emulated): current measured while the pins view is open or `--watch`
-runs is not the target's own.
+For a XIAO nRF52840 also the **pin state** of D0–D10 — which peripheral owns each pin (UARTE, TWIM,
+SPIM, PWM, SAADC, GPIOTE, GPIO), direction, pull and level: the pins view, `dmctl pins [--watch]
+[--json]`, the Web UI's Pins button.
 
-## Troubleshooting
+A ready-made test target: `xiao-console-<tag>.uf2` from each release for a XIAO nRF52840 (double-tap
+RESET, copy it to the `XIAO-SENSE` drive) — a UART console (`help`), known current patterns (`busy`,
+`sleep`, `pulse`, `off`), UART bursts and baud switching, and `i2c`: an I2C bus exerciser on D6 / D7
+that reads the usual sensors — e.g. the Mate's simulated ones.
 
-- `dmctl.py diag`: the reason of the last reset (panic, watchdog, brownout, …).
-- After a crash: `dmctl.py coredump` — the firmware keeps a core dump of it in flash; this shows the
-  panic reason, the task and its backtrace as functions and source lines (with the release's ELF,
-  fetched by its SHA, or `--elf` of your build), `-o core.bin` saves the whole dump for
-  `esp-coredump info_corefile --core-format raw -c core.bin <app.elf>`, `--erase` clears it. A Mate
-  installed before v0.3.0 has no `coredump` partition yet: install a release once through the ROM
-  bootloader (README).
-- `dmctl.py update` says the firmware cannot update itself over USB: it is older than v0.3.0 —
-  install a release once through the ROM bootloader (README, *Install a release*). An update that
-  fails half-way leaves the running firmware as it was; just run it again.
-- No UART text: port XIAO vs Grove, the baud (`dmctl.py baud auto` while the target talks), the
-  mode (I2C / IO take the pins off the UART).
-- I2C tester says "bus stuck": a line held low — a crashed device mid-transfer (the tester
-  already tried 9 clocks) or a module without supply.
+## Updates, crashes and troubleshooting
+
+- **Update:** `dmctl update [--check]` installs the latest release over USB (~11 s, settings kept;
+  a new firmware that fails before the PC sees it rolls back), also the Web UI's Settings →
+  Firmware. A Mate older than v0.3.0 needs one install through the ROM bootloader (README).
+- **After a crash:** `dmctl diag` names the reason of the last reset; `dmctl coredump` shows the
+  panic reason, the task and its backtrace as functions and source lines (the release's ELF is
+  fetched by its SHA, or `--elf` of your build); `-o core.bin` saves the dump for `esp-coredump
+  info_corefile --core-format raw -c core.bin <app.elf>`, `--erase` clears it.
+- **The Mate does not answer:** replug it; if it does not start, hold BOOT while connecting USB and
+  install a release (README).
+- **No UART text:** port XIAO vs Grove, the baud (`dmctl baud auto` while the target talks), the mode
+  (I2C / IO take the pins off the UART).
+- **The I2C tester says "bus stuck":** a line held low — a device crashed mid-transfer (9 clocks were
+  already tried) or a module without supply.
+- **Current reads ±20 µA noise at µA levels:** the hardware range is stuck in mA (range hint above).

@@ -563,6 +563,15 @@ class Helpers(unittest.TestCase):
         rows = zlib.decompress(data[idat + 4 : idat + 4 + n])
         self.assertEqual(rows[:13], b"\0" + bytes([255, 0, 0] * 2 + [0, 255, 0] * 2))
 
+    def test_cli_reference_current(self) -> None:
+        """docs/CLI.md is what `dmctl docs` generates (regenerate it after changing a command)."""
+        want = dmctl.cli_markdown(dmctl.build_parser()) + "\n"
+        self.assertEqual(
+            (ROOT / "docs/CLI.md").read_text(),
+            want,
+            "run: tools/dmctl.py docs > docs/CLI.md",
+        )
+
     def test_help(self) -> None:
         sys.argv = ["dmctl", "--help"]
         with self.assertRaises(SystemExit) as e, open("/dev/null", "w") as null:
