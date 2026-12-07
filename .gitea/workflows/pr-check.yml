@@ -62,7 +62,7 @@ jobs:
           sh_files=(tools/*.sh tools/*/*.sh)
           uvx --from "shellcheck-py==$SHELLCHECK_VERSION" shellcheck "${sh_files[@]}"
           uvx --from "shfmt-py==$SHFMT_VERSION" shfmt -d -i 2 -ci "${sh_files[@]}"
-          uvx "yamllint@$YAMLLINT_VERSION" -d '{extends: default, rules: {line-length: disable, document-start: disable, truthy: {check-keys: false}}}' .gitea/workflows .github/workflows
+          uvx "yamllint@$YAMLLINT_VERSION" -d '{extends: default, rules: {line-length: disable, document-start: disable, truthy: {check-keys: false}}}' .gitea/workflows
           python3 -c 'import re, sys; print("\n".join(re.findall(r"<script>(.*?)</script>", open(sys.argv[1]).read(), re.S)))' tools/web/index.html >"$RUNNER_TEMP/page.js"
           node --check "$RUNNER_TEMP/page.js"
       - name: dmctl tests (fake USB device, Web UI API vs. page, web server)

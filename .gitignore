@@ -3,6 +3,7 @@ managed_components/
 sdkconfig
 sdkconfig.old
 dependencies.lock
+version.txt
 *.bin
 backup/
 __pycache__/

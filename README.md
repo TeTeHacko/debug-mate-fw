@@ -126,8 +126,8 @@ Always select serial ports via `/dev/serial/by-id/`, never raw `/dev/ttyACM*`.
 
 ## Install a release
 
-Every [release](https://github.com/TeTeHacko/debug-mate-fw/releases) carries the firmware built by
-`.github/workflows/release.yml` from its tag (with `SHA256SUMS`):
+Every [release](https://github.com/TeTeHacko/debug-mate-fw/releases) carries the firmware of its tag,
+built with the pinned ESP-IDF (with `SHA256SUMS`):
 
 | Asset | What it is |
 |---|---|
