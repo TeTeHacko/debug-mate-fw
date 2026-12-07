@@ -306,8 +306,29 @@ static void test_deflate()
     CHECK(s.bad == 5, "unknown encoding: bad");
 }
 
+static void test_wheel()
+{
+    dm_disp_wheel_t w = {};
+    uint8_t ev[2][2], one[1][2];
+    CHECK(dm_disp_wheel_turn(&w, 0x4F, 1000, ev) == 1 && ev[0][0] == 0x4F && ev[0][1] == 1, "Right down");
+    CHECK(dm_disp_wheel_turn(&w, 0x4F, 1100, ev) == 0, "another detent: still down");
+    CHECK(dm_disp_wheel_tick(&w, 1249, false, one) == 0, "held 150 ms after the last detent");
+    CHECK(dm_disp_wheel_tick(&w, 1250, false, one) == 1 && one[0][0] == 0x4F && one[0][1] == 0, "then up");
+    CHECK(dm_disp_wheel_tick(&w, 2000, false, one) == 0, "once");
+    dm_disp_wheel_turn(&w, 0x4F, 3000, ev);
+    CHECK(dm_disp_wheel_turn(&w, 0x50, 3010, ev) == 2 && ev[0][0] == 0x4F && ev[0][1] == 0 && ev[1][0] == 0x50 &&
+              ev[1][1] == 1,
+          "the other way: Right up, Left down");
+    CHECK(dm_disp_wheel_tick(&w, 3011, true, one) == 1 && one[0][0] == 0x50, "force: up now");
+    /* the clock wraps */
+    dm_disp_wheel_turn(&w, 0x4F, 0xFFFFFFF0u, ev);
+    CHECK(dm_disp_wheel_tick(&w, 0x10, false, one) == 0, "across the wrap: still held");
+    CHECK(dm_disp_wheel_tick(&w, 0x90, false, one) == 1, "then up");
+}
+
 int main()
 {
+    test_wheel();
     test_deflate();
     test_screen();
     test_fit_and_scale();

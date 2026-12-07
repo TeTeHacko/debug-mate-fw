@@ -1424,10 +1424,10 @@ static void apply_action(dm_ui_act_t act)
         port_emu_set(s_ui.i2c_emu, 0, 0, NULL);
         break;
     case DM_ACT_DISP_LEFT:
-        dispview_key_tap(0x50); /* HID Left */
+        dispview_wheel(0x50); /* HID Left, held while the wheel turns */
         break;
     case DM_ACT_DISP_RIGHT:
-        dispview_key_tap(0x4F); /* HID Right */
+        dispview_wheel(0x4F); /* HID Right */
         break;
     case DM_ACT_NONE:
         break;
@@ -1503,6 +1503,7 @@ static void ui_task(void *arg)
                     (s_ui.port_view == DM_VIEW_LOGIC || s_ui.port_view == DM_VIEW_DISPLAY);
         uint32_t tick = fast ? 10 : UI_TICK_MS;
         dispview_set_active(display_view()); /* decode only while it is shown */
+        dispview_tick();                     /* the wheel's held key goes up when it stops (or the view closes) */
         if (xQueueReceive(q, &ev, pdMS_TO_TICKS(tick)) == pdTRUE && !handle_calibration(ev)) {
             dm_ui_act_t act = dm_ui_handle(&s_ui, ev);
             apply_action(act);

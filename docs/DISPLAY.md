@@ -5,7 +5,7 @@ Two receivers: `dmctl display` on the PC (the board in the XIAO socket talks thr
 UART bridge, or a board on its own USB serial port talks to it directly: `--port`), and the Mate itself —
 the port's **display view** (UART mode, Port → View → display, or `dmctl view display`) draws the
 board's frames on its screen, scaled to fit (296×222 for 4:3), while the PC still gets the same bytes, so
-both can show it at once. The Mate's wheel sends the board Left / Right key taps; the Mate's UART
+both can show it at once. The Mate's wheel holds Left / Right down while it turns; the Mate's UART
 must run at the board's rate (`dmctl baud 5000000`).
 
 The protocol is small enough for any MCU: COBS framing, CRC-16, 8-bit indexed pixels at an offset.

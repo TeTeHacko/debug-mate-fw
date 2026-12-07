@@ -103,13 +103,13 @@ back as key presses and releases. The board's plain log lines between the packet
 
 ```bash
 dmctl display --demo                # a test pattern without hardware: the arrows move a box
-dmctl display --baud 921600         # the board in the XIAO socket (switches the bridge to XIAO + UART)
+dmctl display                       # the board in the XIAO socket (XIAO + UART, at the Mate's UART rate)
 dmctl display --port /dev/serial/by-id/usb-…-if00   # a board on its own USB port, the Mate not used
 ```
 
 **On the Mate's own screen:** in UART mode the port has a **display** view (Port → View → display, or
 `dmctl view display`): the board's frames fill the screen while the PC still gets the same bytes, so the
-terminal and the Mate can show them at once. The wheel sends the board Left / Right key taps; set the
+terminal and the Mate can show them at once. The wheel holds Left / Right down while it turns (a game turns smoothly); set the
 Mate's UART to the board's rate first (`dmctl baud 5000000` for tools/display-sender at 5 Mbaud, mate-doom).
 
 Keys: in a terminal with the kitty keyboard protocol (kitty, foot, WezTerm, Ghostty; not inside GNU

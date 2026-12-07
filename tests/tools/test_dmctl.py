@@ -375,6 +375,23 @@ class Update(unittest.TestCase):
         self.assertEqual(out["X"], "1")
         self.assertEqual(dmctl.child_env({"PATH": "/a"}), {"PATH": "/a"})
 
+    def test_display_argv(self) -> None:
+        """The viewer gets --baud only when asked: through the Mate dmctl passes the Mate's own rate
+        (opening the CDC port sets the Mate's UART to the port's rate)."""
+        ap = dmctl.build_parser()
+        a = ap.parse_args(["display"])
+        argv = dmctl.display_argv(a)
+        self.assertNotIn("--baud", argv)
+        a = ap.parse_args(
+            ["display", "--baud", "5000000", "--send", "res half", "--measure", "3"]
+        )
+        argv = dmctl.display_argv(a)
+        self.assertEqual(argv[argv.index("--baud") + 1], "5000000")
+        self.assertEqual(argv[argv.index("--send") + 1], "res half")
+        self.assertEqual(argv[argv.index("--measure") + 1], "3")
+        a = ap.parse_args(["display", "--demo"])
+        self.assertIn("--demo", dmctl.display_argv(a))
+
     def test_swd_argv(self) -> None:
         ocd = Path("/o")
         argv = dmctl.swd_argv(

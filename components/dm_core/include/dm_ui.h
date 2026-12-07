@@ -70,7 +70,7 @@ typedef enum {
 /* What the port's live view shows: the mode's own view (UART log, I2C devices with their values,
  * IO values), the raw I2C transactions (sniff / device), or the logic analyzer of the two pins. */
 /* DM_VIEW_DISPLAY (UART only): the board's own picture in the Mate display protocol (docs/DISPLAY.md);
- * the wheel sends it Left / Right key taps */
+ * the wheel holds Left / Right down while it turns (dm_disp_wheel) */
 typedef enum { DM_VIEW_MAIN, DM_VIEW_LOG, DM_VIEW_LOGIC, DM_VIEW_DISPLAY, DM_PORT_VIEWS } dm_port_view_t;
 #define DM_LA_ZOOMS 4 /* the logic view's time bases (ui.c) */
 extern const char *const dm_port_view_name[DM_PORT_VIEWS]; /* "main", "log", "logic", "display" — see dm_ui_view_name */
@@ -100,8 +100,8 @@ typedef enum {
     DM_ACT_PINS_READ,      /* read its pin state again */
     DM_ACT_IO_OUT,         /* new io_out level (IO output mode) */
     DM_ACT_EMU_KIND,       /* new i2c_emu (the emulated I2C device) */
-    DM_ACT_DISP_LEFT,      /* display view: the wheel → a Left key tap to the board */
-    DM_ACT_DISP_RIGHT,     /* … a Right key tap */
+    DM_ACT_DISP_LEFT,      /* display view: a wheel detent → Left held (dm_disp_wheel) */
+    DM_ACT_DISP_RIGHT,     /* … Right held */
 } dm_ui_act_t;
 
 typedef struct dm_ui {

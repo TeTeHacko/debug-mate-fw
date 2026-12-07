@@ -755,6 +755,8 @@ def measure_main(args: argparse.Namespace) -> int:
 
 
 def run(args: argparse.Namespace) -> int:
+    if args.baud is None:
+        args.baud = DEFAULT_BAUD
     if args.measure:
         return measure_main(args)
     if args.demo:
@@ -895,7 +897,10 @@ def add_arguments(ap: argparse.ArgumentParser) -> None:
     )
     src.add_argument("--demo", action="store_true", help="a test pattern, no hardware")
     ap.add_argument(
-        "--baud", type=int, default=DEFAULT_BAUD, help=f"default {DEFAULT_BAUD}"
+        "--baud",
+        type=int,
+        help=f"the link's rate (opening the port sets the Mate's UART to it); default: through the "
+        f"Mate its current rate, else {DEFAULT_BAUD}",
     )
     ap.add_argument("--colors", choices=("truecolor", "256"), default="truecolor")
     ap.add_argument(

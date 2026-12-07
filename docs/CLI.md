@@ -373,7 +373,8 @@ options:
   -h, --help            show this help message and exit
   --port PORT           a serial port (default: the Mate's CDC port, by-id)
   --demo                a test pattern, no hardware
-  --baud BAUD           default 921600
+  --baud BAUD           the link's rate (opening the port sets the Mate's UART to it); default:
+                        through the Mate its current rate, else 921600
   --colors {truecolor,256}
   --keys {auto,legacy}  auto: the kitty keyboard protocol when the terminal has it
   --hold S              legacy keys: how long a key stays down waiting for its first auto-repeat

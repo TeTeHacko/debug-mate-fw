@@ -2513,7 +2513,9 @@ def dmdisplay_module():  # type: ignore[no-untyped-def]
 
 def display_argv(args: argparse.Namespace) -> list[str]:
     """dmdisplay.py's command line for `dmctl display`'s options."""
-    argv = ["--baud", str(args.baud), "--colors", args.colors, "--keys", args.keys]
+    argv = ["--colors", args.colors, "--keys", args.keys]
+    if args.baud:
+        argv += ["--baud", str(args.baud)]
     argv += ["--hold", f"{args.hold:g}", "--fps", f"{args.fps:g}"]
     if args.measure:
         argv += ["--measure", f"{args.measure:g}"]
@@ -2542,6 +2544,10 @@ def display(args: argparse.Namespace) -> int:
     if port_info(dev)["mode"] != "uart":
         port_info(dev, "uart")
     dev.ctrl_transfer(REQ_OUT, SET_TARGET, 1 if args.target == "grove" else 0, 0)
+    if (
+        not args.baud
+    ):  # opening the CDC port sets the Mate's UART to the port's rate: keep its own
+        child += ["--baud", str(status_baud(dev))]
     usb.util.dispose_resources(dev)
     # under the session's lease, or one taken for the viewer alone (no token to type) and released
     # when it ends; renewed while it runs

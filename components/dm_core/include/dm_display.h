@@ -115,6 +115,23 @@ void dm_disp_fit(uint16_t w, uint16_t h, uint8_t aspect_w, uint8_t aspect_h, int
 /* `shown` scaled (nearest) to out_w × out_h in RGB565, written at dst (row stride dst_stride pixels). */
 void dm_disp_scale565(const dm_disp_screen_t *s, uint16_t *dst, int dst_stride, int out_w, int out_h);
 
+/* ── The Mate's wheel as held keys ─────────────────────────────────────────────────────── */
+
+/* Turning the wheel holds a key (Left / Right) down while detents keep coming and releases it
+ * DM_DISP_WHEEL_HOLD_MS after the last one; the other direction releases it at once. A game turns
+ * smoothly instead of one tic per detent. Events come out as {usage, down} pairs. */
+#define DM_DISP_WHEEL_HOLD_MS 150u
+
+typedef struct {
+    uint8_t held;         /* the usage held down, 0 = none */
+    uint32_t release_ms;  /* when it goes up without another detent */
+} dm_disp_wheel_t;
+
+/* A detent of `usage`: up to 2 events (release the other key, press this one). */
+int dm_disp_wheel_turn(dm_disp_wheel_t *w, uint8_t usage, uint32_t now_ms, uint8_t ev[2][2]);
+/* Time passes: the release when the hold ran out (0 or 1 event). `force` releases now. */
+int dm_disp_wheel_tick(dm_disp_wheel_t *w, uint32_t now_ms, bool force, uint8_t ev[1][2]);
+
 #ifdef __cplusplus
 }
 #endif

@@ -177,6 +177,37 @@ void dispview_key_tap(uint8_t usage)
     bridge_write(out, n);
 }
 
+static dm_disp_wheel_t s_wheel;
+
+static void send_events(const uint8_t ev[][2], int n)
+{
+    uint8_t out[2 * DM_DISP_WIRE_MAX(5)];
+    size_t len = 0;
+    for (int i = 0; i < n; i++) {
+        len += dm_disp_key(ev[i][0], ev[i][1] != 0, out + len, sizeof out - len);
+    }
+    if (len) {
+        bridge_write(out, len);
+    }
+}
+
+static uint32_t now_ms(void)
+{
+    return (uint32_t)(esp_timer_get_time() / 1000);
+}
+
+void dispview_wheel(uint8_t usage)
+{
+    uint8_t ev[2][2];
+    send_events(ev, dm_disp_wheel_turn(&s_wheel, usage, now_ms(), ev));
+}
+
+void dispview_tick(void)
+{
+    uint8_t ev[1][2];
+    send_events(ev, dm_disp_wheel_tick(&s_wheel, now_ms(), !s_active, ev));
+}
+
 void dispview_status(char *out, size_t n)
 {
     if (!s_scr.have) {

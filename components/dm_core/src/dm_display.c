@@ -371,3 +371,35 @@ void dm_disp_scale565(const dm_disp_screen_t *s, uint16_t *dst, int dst_stride, 
         }
     }
 }
+
+/* ── the wheel as held keys ───────────────────────────────────────────────────────────────── */
+
+int dm_disp_wheel_turn(dm_disp_wheel_t *w, uint8_t usage, uint32_t now_ms, uint8_t ev[2][2])
+{
+    int n = 0;
+    if (w->held && w->held != usage) {
+        ev[n][0] = w->held;
+        ev[n][1] = 0;
+        n++;
+        w->held = 0;
+    }
+    if (!w->held) {
+        ev[n][0] = usage;
+        ev[n][1] = 1;
+        n++;
+        w->held = usage;
+    }
+    w->release_ms = now_ms + DM_DISP_WHEEL_HOLD_MS;
+    return n;
+}
+
+int dm_disp_wheel_tick(dm_disp_wheel_t *w, uint32_t now_ms, bool force, uint8_t ev[1][2])
+{
+    if (!w->held || (!force && (int32_t)(now_ms - w->release_ms) < 0)) {
+        return 0;
+    }
+    ev[0][0] = w->held;
+    ev[0][1] = 0;
+    w->held = 0;
+    return 1;
+}
