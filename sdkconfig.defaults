@@ -1,0 +1,45 @@
+# debug-mate-fw — base sdkconfig (target-independent).
+# Target-specific options are in sdkconfig.defaults.esp32s3 (IDF adds it automatically).
+
+CONFIG_LOG_DEFAULT_LEVEL_INFO=y
+CONFIG_COMPILER_OPTIMIZATION_PERF=y
+
+CONFIG_PARTITION_TABLE_CUSTOM=y
+CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitions.csv"
+
+CONFIG_FREERTOS_HZ=1000
+
+# LVGL: fonts for the UI (Montserrat, no diacritics)
+CONFIG_LV_FONT_MONTSERRAT_14=y
+CONFIG_LV_FONT_MONTSERRAT_20=y
+CONFIG_LV_FONT_MONTSERRAT_28=y
+CONFIG_LV_FONT_MONTSERRAT_48=y
+
+# TinyUSB: 1× CDC (UART bridge). Serial number = MAC (esp_tinyusb default).
+CONFIG_TINYUSB_CDC_ENABLED=y
+CONFIG_TINYUSB_CDC_COUNT=1
+CONFIG_TINYUSB_DESC_MANUFACTURER_STRING="tth"
+# "CMSIS-DAP" in the name: OpenOCD uses it to find the CMSIS-DAP adapter, and its udev rule
+# (60-openocd.rules, product *CMSIS-DAP*) grants uaccess → libusb (dmctl, OpenOCD) without sudo.
+CONFIG_TINYUSB_DESC_PRODUCT_STRING="XIAO Debug Mate CMSIS-DAP"
+CONFIG_TINYUSB_DESC_CDC_STRING="Debug Mate UART"
+
+# Two vendor bulk interfaces without FIFO (descriptors are custom, in main/usb.c):
+#  0 = CMSIS-DAP v2, each transfer = one DAP request (tud_vendor_rx_cb);
+#  1 = sample stream, one 512 B frame per IN transfer — hence the 512 B endpoint buffer
+#      (RX transfers stay one 64 B packet long, RX_NEED_ZLP is off).
+CONFIG_TINYUSB_VENDOR_COUNT=2
+CONFIG_TINYUSB_VENDOR_RX_BUFSIZE=0
+CONFIG_TINYUSB_VENDOR_TX_BUFSIZE=0
+CONFIG_TINYUSB_VENDOR_EPSIZE=512
+
+# Internal RAM budget: LVGL allocates through malloc instead of a fixed 64 KB pool.
+CONFIG_LV_USE_CLIB_MALLOC=y
+
+# Screenshots over USB (dmctl screenshot): LVGL renders the active screen + top layer into a buffer.
+CONFIG_LV_USE_SNAPSHOT=y
+
+# UART monitor: break words longer than 12 characters (hex dumps, "#####", URLs) instead of
+# clipping them at the right edge; the timestamp is not split at its '.' any more.
+CONFIG_LV_TXT_LINE_BREAK_LONG_LEN=12
+CONFIG_LV_TXT_BREAK_CHARS=" ,;:-_)]}"

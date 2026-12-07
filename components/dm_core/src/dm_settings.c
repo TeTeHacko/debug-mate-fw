@@ -1,0 +1,92 @@
+#include "dm_settings.h"
+
+#include "dm_ui.h"
+
+void dm_settings_defaults(dm_settings_t *s)
+{
+    *s = (dm_settings_t){.grove = true, .baud = 9600, .power_view = 0, .backlight = DM_BACKLIGHT_MAX};
+}
+
+bool dm_settings_sanitize(dm_settings_t *s)
+{
+    dm_settings_t d;
+    dm_settings_defaults(&d);
+    bool fixed = false;
+    if (s->baud < DM_SETTINGS_BAUD_MIN || s->baud > DM_SETTINGS_BAUD_MAX) {
+        s->baud = d.baud;
+        fixed = true;
+    }
+    if (s->power_view >= DM_POWER_VIEWS) {
+        s->power_view = d.power_view;
+        fixed = true;
+    }
+    if (s->backlight < DM_BACKLIGHT_MIN || s->backlight > DM_BACKLIGHT_MAX) {
+        s->backlight = d.backlight;
+        fixed = true;
+    }
+    if (s->port_mode >= DM_PORT_MODES || s->i2c_role >= DM_I2C_ROLES) {
+        s->port_mode = DM_PORT_UART;
+        s->i2c_role = DM_I2C_MASTER;
+        fixed = true;
+    }
+    if (s->i2c_role == DM_I2C_DEVICE) {
+        s->i2c_role = DM_I2C_SNIFF;
+        fixed = true;
+    }
+    dm_port_mode_t m = (dm_port_mode_t)s->port_mode;
+    dm_io_type_t io = DM_IO_LEVELS;
+    dm_i2c_role_t r = (dm_i2c_role_t)s->i2c_role;
+    if (dm_port_normalize(s->grove, &m, &io, &r)) {
+        s->port_mode = (uint8_t)m;
+        s->i2c_role = (uint8_t)r;
+        fixed = true;
+    }
+    if (s->pullups && (s->grove || s->port_mode == DM_PORT_UART)) {
+        s->pullups = false; /* only the XIAO port in I2C / IO has them */
+        fixed = true;
+    }
+    return fixed;
+}
+
+bool dm_settings_equal(const dm_settings_t *a, const dm_settings_t *b)
+{
+    return a->grove == b->grove && a->baud == b->baud && a->power_view == b->power_view &&
+           a->backlight == b->backlight && a->port_mode == b->port_mode && a->i2c_role == b->i2c_role &&
+           a->pullups == b->pullups;
+}
+
+void dm_settings_saver_init(dm_settings_saver_t *sv, const dm_settings_t *loaded)
+{
+    sv->saved = *loaded;
+    sv->pending = *loaded;
+    sv->dirty = false;
+    sv->changed_ms = 0;
+}
+
+bool dm_settings_saver_update(dm_settings_saver_t *sv, const dm_settings_t *current, uint32_t now_ms)
+{
+    if (!dm_settings_equal(current, &sv->pending)) {
+        sv->pending = *current;
+        sv->changed_ms = now_ms;
+        sv->dirty = !dm_settings_equal(current, &sv->saved);
+        return false;
+    }
+    return sv->dirty && (uint32_t)(now_ms - sv->changed_ms) >= DM_SETTINGS_SAVE_DELAY_MS;
+}
+
+void dm_settings_saver_saved(dm_settings_saver_t *sv)
+{
+    sv->saved = sv->pending;
+    sv->dirty = false;
+}
+
+uint32_t dm_backlight_duty(unsigned percent, uint32_t max_duty)
+{
+    if (percent < DM_BACKLIGHT_MIN) {
+        percent = DM_BACKLIGHT_MIN;
+    } else if (percent > DM_BACKLIGHT_MAX) {
+        percent = DM_BACKLIGHT_MAX;
+    }
+    uint64_t d = ((uint64_t)max_duty * percent * percent + 5000) / 10000;
+    return d ? (uint32_t)d : 1;
+}

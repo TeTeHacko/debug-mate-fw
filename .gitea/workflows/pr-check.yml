@@ -1,0 +1,94 @@
+# PR check (Renovate and manual PRs): host tests + firmware and tools build.
+# Renovate automerges only after a green run (required checks in main branch protection).
+# The ESP-IDF version is taken from main/idf_component.yml, so a Renovate bump of `idf`
+# is already built with the new toolchain.
+name: pr-check
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+concurrency:
+  group: pr-check-${{ github.head_ref || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  native-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Host unit tests (dm_core vs. stock oracle)
+        run: make -C tests/native test
+      # Hard rule: the calibration EEPROM 0x50 is READ-ONLY. Code that touches it
+      # may only use i2c_master_transmit_receive (random read), no writes.
+      - name: EEPROM 0x50 read-only guard
+        run: |
+          if grep -nE 'i2c_master_(transmit|multi_buffer_transmit)[[:space:]]*\(' \
+              main/calib.c tools/eeprom_dump/main/eeprom_dump.c; then
+            echo "::error::I²C write call in the calibration EEPROM code"; exit 1
+          fi
+
+  # Host tools (dmctl, dmplot): run with the exact dependencies pinned in their PEP 723 headers,
+  # so a Renovate bump of pyusb / matplotlib / numpy is tested before it automerges.
+  tools:
+    runs-on: ubuntu-latest
+    env:
+      # renovate: datasource=pypi depName=ruff
+      RUFF_VERSION: "0.17.6"
+      # renovate: datasource=pypi depName=mypy
+      MYPY_VERSION: "2.4.1"
+      # renovate: datasource=pypi depName=shellcheck-py
+      SHELLCHECK_VERSION: "0.11.0.1"
+      # renovate: datasource=pypi depName=shfmt-py
+      SHFMT_VERSION: "4.2.0"
+      # renovate: datasource=pypi depName=yamllint
+      YAMLLINT_VERSION: "1.38.0"
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10.4.2
+        with:
+          version: "0.13.13"
+      - name: Lint Python (ruff, mypy)
+        run: |
+          set -euo pipefail
+          uvx "ruff@$RUFF_VERSION" check tools tests/tools
+          uvx "ruff@$RUFF_VERSION" format --check tools tests/tools
+          for t in tools/dmctl.py tools/dmplot.py tools/dmtui.py tools/gen_font_extra.py; do
+            uv run --no-project --with-requirements "$t" --with "mypy==$MYPY_VERSION" mypy --ignore-missing-imports "$t"
+          done
+      - name: Lint shell, YAML and the Web UI script (shellcheck, shfmt, yamllint, node --check)
+        run: |
+          set -euo pipefail
+          sh_files=(tools/*.sh tools/*/*.sh)
+          uvx --from "shellcheck-py==$SHELLCHECK_VERSION" shellcheck "${sh_files[@]}"
+          uvx --from "shfmt-py==$SHFMT_VERSION" shfmt -d -i 2 -ci "${sh_files[@]}"
+          uvx "yamllint@$YAMLLINT_VERSION" -d '{extends: default, rules: {line-length: disable, document-start: disable, truthy: {check-keys: false}}}' .gitea/workflows .github/workflows
+          python3 -c 'import re, sys; print("\n".join(re.findall(r"<script>(.*?)</script>", open(sys.argv[1]).read(), re.S)))' tools/web/index.html >"$RUNNER_TEMP/page.js"
+          node --check "$RUNNER_TEMP/page.js"
+      - name: dmctl tests (fake USB device, Web UI API vs. page, web server)
+        run: uv run --no-project --with-requirements tools/dmctl.py python -m unittest discover -v -s tests/tools -p 'test_dmctl*.py'
+      - name: dmtui tests (Textual app headless against a fake Mate)
+        run: uv run --no-project --with-requirements tools/dmtui.py python -m unittest discover -v -s tests/tools -p test_dmtui.py
+      - name: dmplot tests (renders a synthetic recording)
+        run: uv run --no-project --with-requirements tools/dmplot.py python -m unittest discover -v -s tests/tools -p test_dmplot.py
+
+  firmware:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      # The tree goes into the container as a tar stream: the job talks to the host's Docker daemon,
+      # which does not see the job's paths.
+      - name: Build firmware + tools/eeprom_dump
+        run: |
+          set -euo pipefail
+          # Exact version from the pin: espressif/idf tags x.y.0 as "vx.y" and patches as "vx.y.z".
+          ver=$(sed -n '/^  idf:/,/version:/s/.*version: *"[~^=>]*\([0-9]*\.[0-9]*\.[0-9]*\).*/\1/p' main/idf_component.yml)
+          [ -n "$ver" ] || { echo "::error::missing idf version in main/idf_component.yml"; exit 1; }
+          ver=${ver%.0}
+          echo "ESP-IDF v$ver"
+          git archive HEAD | docker run -i --rm "espressif/idf:v$ver" bash -c '
+            set -e
+            mkdir /w && tar -x -C /w && cd /w
+            tools/build.sh
+            ls -l build/debug-mate-fw.bin
+            cd tools/eeprom_dump && idf.py set-target esp32s3 build >/dev/null && ls -l build/eeprom_dump.bin'

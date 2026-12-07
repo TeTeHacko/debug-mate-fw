@@ -1,0 +1,15 @@
+# XIAO Debug Mate: ESP32-S3R8 (XIAO ESP32S3) — 8 MB QIO flash, 8 MB octal PSRAM.
+CONFIG_ESPTOOLPY_FLASHSIZE_8MB=y
+CONFIG_ESPTOOLPY_FLASHMODE_QIO=y
+CONFIG_ESPTOOLPY_FLASHFREQ_80M=y
+
+CONFIG_SPIRAM=y
+CONFIG_SPIRAM_MODE_OCT=y
+CONFIG_SPIRAM_SPEED_80M=y
+
+CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ_240=y
+
+# A console on UART0 would collide with the UART bridge to the target (Serial0) and the native USB
+# belongs to TinyUSB (CDC + CMSIS-DAP). Logging goes via USB-Serial-JTAG only until
+# TinyUSB takes over the PHY; after that a dedicated channel is needed.
+CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG=y

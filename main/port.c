@@ -1,0 +1,1424 @@
+/*
+ * Port modes (port.h). In I2C / IO mode the UART is taken off the pins (bridge_attach(false)) and
+ * they become plain GPIOs. Grove has 10 kΩ pull-ups on both sides of its level shifter, so the
+ * ESP's own pulls stay off; on the XIAO side nothing of ours is imposed on the target.
+ *
+ * I2C (Grove only): bit-banged master (dm_swi2c) on pin 1 = SCL (IO44) and pin 2 = SDA (IO43),
+ * ~100 kHz. Every second: bus check (+ recovery of a stuck SDA), scan 0x08..0x77, identify new
+ * devices and take one measurement of each sensor dm_i2cdev knows — an ACK alone says little
+ * (a broken SHT41 still answers its address). Only identified devices get their documented
+ * measurement commands; anything else is written only on request (dmctl i2c write).
+ *
+ * IO: pin 1 = IO44 (Grove pin 1 / XIAO D6), pin 2 = IO43 (Grove pin 2 / XIAO D7).
+ *  - levels (passive, also on XIAO): level, rising edges and frequency of both pins (PCNT);
+ *  - DHT11 / DHT22 on pin 1 (Grove): 18 ms start pulse, the answer captured by an RMT receiver;
+ *  - ultrasonic ranger on pin 1 (Grove): a ~10 µs trigger, the echo captured by RMT;
+ *  - output on pin 1 (Grove): open drain — low is driven, high is the module side's pull-up.
+ * Pins are only ever driven low (open drain): Grove's level shifter makes high itself.
+ *
+ * I2C sniff (both ports; on XIAO the target's own bus): both lines sampled at 4 MS/s by SPI3 in
+ * dual-line read mode (below), decoded by dm_i2csniff; whole transactions go into the scrollback
+ * (the monitor, dmctl log). Edge interrupts could not do it: FreeRTOS critical sections mask
+ * them, and most edges of a 100 kHz scan were lost.
+ */
+#include "port.h"
+
+#include <stdio.h>
+#include <string.h>
+
+#include "board.h"
+#include "bridge.h"
+#include "dm_i2cdev.h"
+#include "dm_i2ccensus.h"
+#include "dm_i2cwatch.h"
+#include "dm_la.h"
+#include "dm_i2cemu.h"
+#include "dm_i2csniff.h"
+#include "dm_uartrx.h"
+#include "driver/i2c_slave.h"
+#include "hal/i2c_ll.h"
+#include "soc/i2c_struct.h"
+#include "dm_io.h"
+#include "dm_power.h"
+#include "dm_swi2c.h"
+#include "driver/gpio.h"
+#include "driver/spi_master.h"
+#include "esp_attr.h"
+#include "esp_heap_caps.h"
+#include "esp_rom_gpio.h"
+#include "soc/gpio_sig_map.h"
+#include "driver/pulse_cnt.h"
+#include "driver/rmt_rx.h"
+#include "esp_log.h"
+#include "esp_rom_sys.h"
+#include "esp_attr.h"
+#include "esp_timer.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/queue.h"
+#include "freertos/semphr.h"
+#include "freertos/task.h"
+
+static const char *TAG = "port";
+
+#define I2C_SCL PIN_UART_RX /* Grove pin 1 (yellow) */
+#define I2C_SDA PIN_UART_TX /* Grove pin 2 (white) */
+#define I2C_HALF_US 4       /* half period: ~100 kHz with the GPIO overhead */
+#define I2C_PERIOD_MS 1000
+#define MAX_DEV 16
+
+static SemaphoreHandle_t s_lock;
+static dm_port_mode_t s_mode = DM_PORT_UART;
+static dm_io_type_t s_io = DM_IO_LEVELS;
+static dm_i2c_role_t s_role = DM_I2C_MASTER;
+static volatile uint32_t s_gen; /* bumped by every port_set (the task restarts its work) */
+
+/* ── pins ─────────────────────────────────────────────────────────────── */
+
+static volatile bool s_pullup; /* port_set_pullups */
+
+static bool pullups_on(void)
+{
+    return s_pullup && !bridge_get_grove();
+}
+
+static void pins_config(gpio_mode_t mode)
+{
+    const gpio_config_t c = {
+        .pin_bit_mask = (1ULL << PIN_UART_TX) | (1ULL << PIN_UART_RX),
+        .mode = mode,
+        .pull_up_en = pullups_on() ? GPIO_PULLUP_ENABLE : GPIO_PULLUP_DISABLE,
+        .pull_down_en = GPIO_PULLDOWN_DISABLE,
+    };
+    gpio_set_level(PIN_UART_TX, 1);
+    gpio_set_level(PIN_UART_RX, 1);
+    gpio_config(&c);
+}
+
+/* ── I2C ──────────────────────────────────────────────────────────────── */
+
+static void hw_scl(void *ctx, bool high)
+{
+    (void)ctx;
+    gpio_set_level(I2C_SCL, high);
+}
+static void hw_sda(void *ctx, bool high)
+{
+    (void)ctx;
+    gpio_set_level(I2C_SDA, high);
+}
+static bool hw_get_scl(void *ctx)
+{
+    (void)ctx;
+    return gpio_get_level(I2C_SCL);
+}
+static bool hw_get_sda(void *ctx)
+{
+    (void)ctx;
+    return gpio_get_level(I2C_SDA);
+}
+static void hw_half(void *ctx)
+{
+    (void)ctx;
+    esp_rom_delay_us(I2C_HALF_US);
+}
+static const dm_swi2c_t s_bus = {hw_scl, hw_sda, hw_get_scl, hw_get_sda, hw_half, NULL};
+/* The same bus with the two lines swapped: only to tell "nothing answers" from "wired the wrong
+ * way round" (a device answering on the swapped bus has its SDA / SCL crossed). */
+static const dm_swi2c_t s_bus_swapped = {hw_sda, hw_scl, hw_get_sda, hw_get_scl, hw_half, NULL};
+
+/* No device on the normal bus: does one answer with SDA / SCL swapped? Returns its address or 0. */
+static uint8_t swapped_probe(void)
+{
+    if (dm_swi2c_recover(&s_bus_swapped, NULL, NULL) != DM_I2C_OK) {
+        return 0;
+    }
+    uint8_t hit = 0;
+    for (uint8_t a = 0x08; a <= 0x77 && !hit; a++) {
+        if (dm_swi2c_xfer(&s_bus_swapped, a, NULL, 0, NULL, 0) == DM_I2C_OK) {
+            hit = a;
+        }
+    }
+    dm_swi2c_recover(&s_bus, NULL, NULL); /* leave the normal bus idle */
+    return hit;
+}
+
+typedef enum { DEV_OTHER, DEV_SHT4X, DEV_SHT3X, DEV_AHT20, DEV_BMP3, DEV_BMP280, DEV_MAX17048 } dev_kind_t;
+
+typedef struct {
+    uint8_t addr;
+    dev_kind_t kind;
+    char name[24];
+    char value[32];
+    dm_bmp3_calib_t c3;
+    dm_bmp280_calib_t c2;
+} i2c_found_t;
+
+/* Shared with readers (under s_lock): the last scan. */
+static i2c_found_t s_dev[MAX_DEV];
+static int s_ndev;
+static char s_bus_note[64];
+
+/* A raw transaction from dmctl (DM_REQ_I2C), run by the task between its own work. */
+static struct {
+    bool pending;
+    uint8_t addr, wn, rn, seq, status, r[PORT_I2C_MAX];
+    uint8_t w[PORT_I2C_MAX];
+} s_raw;
+
+static dm_i2c_status_t xfer(uint8_t addr, const uint8_t *w, size_t wn, uint8_t *r, size_t rn)
+{
+    return dm_swi2c_xfer(&s_bus, addr, w, wn, r, rn);
+}
+
+static bool reg_read(uint8_t addr, uint8_t reg, uint8_t *r, size_t n)
+{
+    return xfer(addr, &reg, 1, r, n) == DM_I2C_OK;
+}
+
+static bool cmd_then_read(uint8_t addr, const uint8_t *cmd, size_t cn, uint32_t wait_ms, uint8_t *r, size_t n)
+{
+    if (xfer(addr, cmd, cn, NULL, 0) != DM_I2C_OK) {
+        return false;
+    }
+    vTaskDelay(pdMS_TO_TICKS(wait_ms));
+    return xfer(addr, NULL, 0, r, n) == DM_I2C_OK;
+}
+
+static void identify(i2c_found_t *d)
+{
+    uint8_t b[24];
+    d->kind = DEV_OTHER;
+    snprintf(d->name, sizeof d->name, "%s", dm_i2c_hint(d->addr));
+    if (d->addr >= 0x44 && d->addr <= 0x46) {
+        static const uint8_t serial4[1] = {0x89}, status3[2] = {0xF3, 0x2D};
+        if (cmd_then_read(d->addr, serial4, 1, 2, b, 6) && dm_crc8_sensirion(b, 2) == b[2] &&
+            dm_crc8_sensirion(b + 3, 2) == b[5]) {
+            d->kind = DEV_SHT4X;
+            snprintf(d->name, sizeof d->name, "SHT4x");
+        } else if (cmd_then_read(d->addr, status3, 2, 1, b, 3) && dm_crc8_sensirion(b, 2) == b[2]) {
+            d->kind = DEV_SHT3X;
+            snprintf(d->name, sizeof d->name, "SHT3x");
+        }
+    } else if (d->addr == 0x38) {
+        if (xfer(d->addr, NULL, 0, b, 1) == DM_I2C_OK) {
+            d->kind = DEV_AHT20;
+            snprintf(d->name, sizeof d->name, "AHT20 / DHT20");
+        }
+    } else if (d->addr == 0x76 || d->addr == 0x77) {
+        if (reg_read(d->addr, 0x00, b, 1) && (b[0] == 0x50 || b[0] == 0x60) && reg_read(d->addr, 0x31, b, 21)) {
+            d->kind = DEV_BMP3;
+            dm_bmp3_calib(b, &d->c3);
+            snprintf(d->name, sizeof d->name, "%s", b[0] == 0x60 ? "BMP390" : "BMP388");
+        } else if (reg_read(d->addr, 0xD0, b, 1)) {
+            uint8_t id = b[0];
+            if ((id == 0x58 || id == 0x60) && reg_read(d->addr, 0x88, b, 24)) {
+                d->kind = DEV_BMP280;
+                dm_bmp280_calib(b, &d->c2);
+            }
+            snprintf(d->name, sizeof d->name, "%s",
+                     id == 0x58 ? "BMP280" : id == 0x60 ? "BME280" : id == 0x55 ? "BMP180" : dm_i2c_hint(d->addr));
+        }
+    } else if (d->addr == 0x36) {
+        if (reg_read(d->addr, 0x08, b, 2) && (b[0] == 0x00) && (b[1] & 0xF0) == 0x10) {
+            d->kind = DEV_MAX17048;
+            snprintf(d->name, sizeof d->name, "MAX17048");
+        }
+    }
+}
+
+static void measure(i2c_found_t *d)
+{
+    uint8_t b[8];
+    double t = 0, h = 0, p = 0;
+    bool ok = false;
+    switch (d->kind) {
+    case DEV_SHT4X: {
+        static const uint8_t c[1] = {0xFD};
+        ok = cmd_then_read(d->addr, c, 1, 10, b, 6) && dm_sht4x_decode(b, &t, &h);
+        break;
+    }
+    case DEV_SHT3X: {
+        static const uint8_t c[2] = {0x24, 0x00};
+        ok = cmd_then_read(d->addr, c, 2, 16, b, 6) && dm_sht3x_decode(b, &t, &h);
+        break;
+    }
+    case DEV_AHT20: {
+        static const uint8_t c[3] = {0xAC, 0x33, 0x00};
+        ok = cmd_then_read(d->addr, c, 3, 80, b, 7) && dm_aht20_decode(b, &t, &h);
+        break;
+    }
+    case DEV_BMP3: {
+        static const uint8_t forced[2] = {0x1B, 0x13}; /* PWR_CTRL: press + temp, forced mode */
+        ok = xfer(d->addr, forced, 2, NULL, 0) == DM_I2C_OK;
+        for (int i = 0; ok && i < 20; i++) { /* STATUS: drdy_press | drdy_temp */
+            vTaskDelay(pdMS_TO_TICKS(5));
+            if (reg_read(d->addr, 0x03, b, 1) && (b[0] & 0x60) == 0x60) {
+                break;
+            }
+        }
+        ok = ok && reg_read(d->addr, 0x04, b, 6);
+        if (ok) {
+            dm_bmp3_compensate(&d->c3, b, &t, &p);
+        }
+        break;
+    }
+    case DEV_BMP280: {
+        static const uint8_t forced[2] = {0xF4, (1 << 5) | (1 << 2) | 1}; /* T ×1, p ×1, forced */
+        ok = xfer(d->addr, forced, 2, NULL, 0) == DM_I2C_OK;
+        for (int i = 0; ok && i < 20; i++) { /* status bit 3: measuring */
+            vTaskDelay(pdMS_TO_TICKS(5));
+            if (reg_read(d->addr, 0xF3, b, 1) && !(b[0] & 0x08)) {
+                break;
+            }
+        }
+        ok = ok && reg_read(d->addr, 0xF7, b, 6) && dm_bmp280_decode(&d->c2, b, &t, &p);
+        break;
+    }
+    case DEV_MAX17048: {
+        uint8_t s[2];
+        ok = reg_read(d->addr, 0x02, b, 2) && reg_read(d->addr, 0x04, s, 2);
+        if (ok) {
+            snprintf(d->value, sizeof d->value, "%.3f V  %.0f %%", dm_max17048_volts((uint16_t)(b[0] << 8 | b[1])),
+                     dm_max17048_soc((uint16_t)(s[0] << 8 | s[1])));
+        }
+        break;
+    }
+    case DEV_OTHER:
+        return;
+    }
+    if (!ok) {
+        snprintf(d->value, sizeof d->value, "answers, measurement failed");
+    } else if (d->kind == DEV_BMP3 || d->kind == DEV_BMP280) {
+        snprintf(d->value, sizeof d->value, "%.1f °C  %.1f hPa", t, p / 100.0);
+    } else if (d->kind != DEV_MAX17048) {
+        snprintf(d->value, sizeof d->value, "%.1f °C  %.0f %%", t, h);
+    }
+}
+
+static void run_raw(void)
+{
+    if (!s_raw.pending) {
+        return;
+    }
+    uint8_t r[PORT_I2C_MAX];
+    dm_i2c_status_t st = xfer(s_raw.addr, s_raw.w, s_raw.wn, r, s_raw.rn);
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    memcpy(s_raw.r, r, s_raw.rn);
+    s_raw.status = (uint8_t)st;
+    s_raw.seq++;
+    s_raw.pending = false;
+    xSemaphoreGive(s_lock);
+}
+
+/* One scan + measurement round; dropped half-way when the mode changes (gen). */
+static void i2c_cycle(uint32_t gen)
+{
+    static i2c_found_t found[MAX_DEV];
+    int n = 0;
+    char note[64] = "";
+    bool sda_low = false, scl_low = false;
+    dm_i2c_status_t st = dm_swi2c_recover(&s_bus, &sda_low, &scl_low);
+    if (st != DM_I2C_OK) {
+        snprintf(note, sizeof note, "bus stuck: %s held low", scl_low ? "SCL" : "SDA");
+    } else {
+        if (sda_low) {
+            snprintf(note, sizeof note, "SDA was stuck low, recovered");
+        }
+        for (uint8_t a = 0x08; a <= 0x77 && n < MAX_DEV; a++) {
+            if (gen != s_gen) {
+                return;
+            }
+            run_raw();
+            if (xfer(a, NULL, 0, NULL, 0) != DM_I2C_OK) {
+                continue;
+            }
+            i2c_found_t *d = &found[n++];
+            /* keep what was identified at this address last time */
+            bool known = false;
+            xSemaphoreTake(s_lock, portMAX_DELAY);
+            for (int i = 0; i < s_ndev; i++) {
+                if (s_dev[i].addr == a) {
+                    *d = s_dev[i];
+                    known = true;
+                }
+            }
+            xSemaphoreGive(s_lock);
+            if (!known) {
+                memset(d, 0, sizeof *d);
+                d->addr = a;
+                identify(d);
+            }
+        }
+        for (int i = 0; i < n; i++) {
+            if (gen != s_gen) {
+                return;
+            }
+            run_raw();
+            measure(&found[i]);
+        }
+        uint8_t sw = n == 0 ? swapped_probe() : 0;
+        if (sw) {
+            snprintf(note, sizeof note, "0x%02X answers with SDA/SCL SWAPPED: check the wiring", sw);
+        }
+    }
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    if (gen != s_gen) {
+        xSemaphoreGive(s_lock);
+        return;
+    }
+    memcpy(s_dev, found, sizeof s_dev);
+    s_ndev = n;
+    snprintf(s_bus_note, sizeof s_bus_note, "%s", note);
+    xSemaphoreGive(s_lock);
+}
+
+/* ── IO ───────────────────────────────────────────────────────────────── */
+
+#define IO_PIN1 PIN_UART_RX /* Grove pin 1 / XIAO D6 */
+#define IO_PIN2 PIN_UART_TX /* Grove pin 2 / XIAO D7 */
+#define RMT_SYMBOLS 96
+
+static pcnt_unit_handle_t s_cnt[2];
+static uint32_t s_rise_total[2];  /* rising edges since IO mode started */
+static double s_freq[2];          /* Hz over the last second */
+static int s_level[2];
+static char s_io_text[64];        /* DHT / ultrasonic / output result */
+static char s_io_short[16];       /* the same for the menu tile: "17.3 cm", "23.4° 45%" */
+static volatile bool s_io_out = true;
+
+static void counters_init(void)
+{
+    const int pins[2] = {IO_PIN1, IO_PIN2};
+    for (int i = 0; i < 2; i++) {
+        pcnt_unit_config_t u = {.low_limit = -1, .high_limit = 30000, .flags.accum_count = true};
+        pcnt_chan_config_t c = {.edge_gpio_num = pins[i], .level_gpio_num = -1};
+        pcnt_channel_handle_t ch;
+        if (pcnt_new_unit(&u, &s_cnt[i]) != ESP_OK || pcnt_new_channel(s_cnt[i], &c, &ch) != ESP_OK) {
+            ESP_LOGE(TAG, "no PCNT unit for pin %d", pins[i]);
+            s_cnt[i] = NULL;
+            continue;
+        }
+        pcnt_channel_set_edge_action(ch, PCNT_CHANNEL_EDGE_ACTION_INCREASE, PCNT_CHANNEL_EDGE_ACTION_HOLD);
+        pcnt_unit_add_watch_point(s_cnt[i], 30000);
+        pcnt_unit_enable(s_cnt[i]);
+        pcnt_unit_clear_count(s_cnt[i]);
+        pcnt_unit_start(s_cnt[i]);
+    }
+}
+
+/* Levels + frequency of both pins, updated about every second. */
+static void io_levels(bool reset)
+{
+    static int last[2];
+    static int64_t last_us;
+    int64_t now = esp_timer_get_time();
+    int cnt[2] = {0, 0};
+    for (int i = 0; i < 2; i++) {
+        if (s_cnt[i]) {
+            pcnt_unit_get_count(s_cnt[i], &cnt[i]);
+        }
+    }
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    s_level[0] = gpio_get_level(IO_PIN1);
+    s_level[1] = gpio_get_level(IO_PIN2);
+    if (reset) {
+        s_rise_total[0] = s_rise_total[1] = 0;
+        s_freq[0] = s_freq[1] = 0;
+    } else if (now - last_us >= 1000000) {
+        for (int i = 0; i < 2; i++) {
+            uint32_t d = (uint32_t)(cnt[i] - last[i]);
+            s_rise_total[i] += d;
+            s_freq[i] = dm_io_freq(d, (uint32_t)(now - last_us));
+        }
+    }
+    xSemaphoreGive(s_lock);
+    if (reset || now - last_us >= 1000000) {
+        last[0] = cnt[0];
+        last[1] = cnt[1];
+        last_us = now;
+    }
+}
+
+/* RMT capture on pin 1 around `start` (which produces the stimulus), up to max_us of signal. */
+static QueueHandle_t s_rmt_q;
+static bool rmt_done(rmt_channel_handle_t ch, const rmt_rx_done_event_data_t *ed, void *ctx)
+{
+    (void)ch;
+    BaseType_t woken = pdFALSE;
+    xQueueSendFromISR((QueueHandle_t)ctx, ed, &woken);
+    return woken == pdTRUE;
+}
+
+static size_t capture(void (*start)(void), uint32_t max_us, uint32_t wait_ms, dm_pulse_t *out, size_t cap)
+{
+    static rmt_symbol_word_t sym[RMT_SYMBOLS];
+    rmt_channel_handle_t ch = NULL;
+    const rmt_rx_channel_config_t cfg = {
+        .gpio_num = IO_PIN1,
+        .clk_src = RMT_CLK_SRC_DEFAULT,
+        .resolution_hz = 1000000,
+        .mem_block_symbols = RMT_SYMBOLS,
+    };
+    size_t n = 0;
+    if (!s_rmt_q) {
+        s_rmt_q = xQueueCreate(2, sizeof(rmt_rx_done_event_data_t));
+    }
+    if (!s_rmt_q || rmt_new_rx_channel(&cfg, &ch) != ESP_OK) {
+        return 0;
+    }
+    gpio_set_direction(IO_PIN1, GPIO_MODE_INPUT_OUTPUT_OD); /* the RX channel keeps the input */
+    const rmt_rx_event_callbacks_t cbs = {.on_recv_done = rmt_done};
+    rmt_rx_register_event_callbacks(ch, &cbs, s_rmt_q);
+    rmt_enable(ch);
+    xQueueReset(s_rmt_q);
+    const rmt_receive_config_t rc = {.signal_range_min_ns = 1000, .signal_range_max_ns = max_us * 1000};
+    if (rmt_receive(ch, sym, sizeof sym, &rc) == ESP_OK) {
+        start();
+        rmt_rx_done_event_data_t ed;
+        if (xQueueReceive(s_rmt_q, &ed, pdMS_TO_TICKS(wait_ms)) == pdTRUE) {
+            for (size_t i = 0; i < ed.num_symbols && n + 2 <= cap; i++) {
+                if (ed.received_symbols[i].duration0) {
+                    out[n++] = (dm_pulse_t){ed.received_symbols[i].level0, ed.received_symbols[i].duration0};
+                }
+                if (ed.received_symbols[i].duration1) {
+                    out[n++] = (dm_pulse_t){ed.received_symbols[i].level1, ed.received_symbols[i].duration1};
+                }
+            }
+        }
+    }
+    rmt_disable(ch);
+    rmt_del_channel(ch);
+    gpio_set_direction(IO_PIN1, GPIO_MODE_INPUT_OUTPUT_OD);
+    gpio_set_level(IO_PIN1, 1);
+    return n;
+}
+
+static void dht_release(void)
+{
+    gpio_set_level(IO_PIN1, 1); /* end of the 18 ms start pulse: the sensor answers */
+}
+
+static void io_dht(void)
+{
+    static dm_pulse_t p[2 * RMT_SYMBOLS];
+    gpio_set_level(IO_PIN1, 0);
+    vTaskDelay(pdMS_TO_TICKS(18));
+    size_t n = capture(dht_release, 200, 20, p, sizeof p / sizeof p[0]);
+    double t, h;
+    bool d11;
+    char txt[64];
+    if (dm_dht_decode(p, n, &t, &h, &d11)) {
+        snprintf(txt, sizeof txt, "%s  %.1f °C  %.1f %%", d11 ? "DHT11" : "DHT22", t, h);
+        snprintf(s_io_short, sizeof s_io_short, "%.1f° %.0f%%", t, h);
+    } else {
+        snprintf(txt, sizeof txt, n > 4 ? "DHT: bad frame (%u edges)" : "DHT: no answer", (unsigned)n);
+        snprintf(s_io_short, sizeof s_io_short, "no answer");
+    }
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    snprintf(s_io_text, sizeof s_io_text, "%s", txt);
+    xSemaphoreGive(s_lock);
+}
+
+static void ultra_trigger(void)
+{
+    gpio_set_level(IO_PIN1, 0);
+    esp_rom_delay_us(4);
+    gpio_set_level(IO_PIN1, 1); /* released: the module side's pull-up makes the trigger pulse */
+    esp_rom_delay_us(10);
+    gpio_set_level(IO_PIN1, 0);
+    esp_rom_delay_us(20);
+    gpio_set_level(IO_PIN1, 1); /* the module drives the line from here */
+}
+
+static void io_ultrasonic(void)
+{
+    static dm_pulse_t p[2 * RMT_SYMBOLS];
+    size_t n = capture(ultra_trigger, 30000, 60, p, sizeof p / sizeof p[0]);
+    double cm;
+    char txt[64];
+    if (dm_ultrasonic_cm(p, n, &cm)) {
+        snprintf(txt, sizeof txt, "distance  %.1f cm", cm);
+        snprintf(s_io_short, sizeof s_io_short, "%.1f cm", cm);
+    } else {
+        snprintf(s_io_short, sizeof s_io_short, "no echo");
+        int w = snprintf(txt, sizeof txt, "no echo:");
+        for (size_t i = 0; i < n && i < 6 && w > 0 && (size_t)w < sizeof txt; i++) {
+            w += snprintf(txt + w, sizeof txt - (size_t)w, " %c%lu", p[i].level ? 'H' : 'L', (unsigned long)p[i].us);
+        }
+    }
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    snprintf(s_io_text, sizeof s_io_text, "%s", txt);
+    xSemaphoreGive(s_lock);
+}
+
+/* ── I2C sniffer ──────────────────────────────────────────────────────── */
+
+/* Sampling: SPI3 as a dual-line (DIO) half-duplex reader at SN_HZ — every SPI clock reads both
+ * bus lines at once, into DMA buffers, back to back. The SPI bus has no pads at all; only its two
+ * data *inputs* are taken from the bus pins through the GPIO matrix, so nothing is ever driven
+ * onto the target's bus. dm_i2csniff decodes
+ * the samples (4 per byte: bit 1 = SDA = the SPI's Q line, bit 0 = SCL = its D line). */
+#define SN_HZ 4000000
+#define SN_BUF 16384 /* bytes per DMA transaction: 64 k samples = 16 ms */
+#define SN_NBUF 3
+
+static dm_i2csniff_t s_sn;
+/* The same samples as a UART (115200 8N1) on each line: a board's boot text on D6 — its ESP ROM
+ * banner, a "FW-ID:" line — is logged (and so identifies the board) although the port listens to
+ * I2C; nothing is driven for it. */
+static dm_uartrx_t s_urx[2];
+/* The target's bus wired the other way round (its SDA on pin 1): found from the traffic
+ * (dm_i2csniff_lines), the sampler's and the emulated device's lines follow it. */
+static volatile bool s_swap;
+static i2c_slave_dev_handle_t s_slave;          /* the emulated device (below) */
+static volatile bool s_emu_want, s_slave_restart;
+
+/* The SPI's two data inputs from the bus pins: bit 0 of a sample = SCL, bit 1 = SDA. */
+static void sn_route(void)
+{
+    esp_rom_gpio_connect_in_signal(s_swap ? I2C_SDA : I2C_SCL, SPI3_D_IN_IDX, false);
+    esp_rom_gpio_connect_in_signal(s_swap ? I2C_SCL : I2C_SDA, SPI3_Q_IN_IDX, false);
+}
+static volatile uint32_t s_sn_lines, s_sn_cut;
+RTC_NOINIT_ATTR uint32_t port_breadcrumb; /* survives a reset: where the sniffer last was */
+static volatile bool s_sn_on, s_sn_want;
+static TaskHandle_t s_sn_task;
+
+static dm_i2ccensus_t s_census;
+
+/* UTF-8 of the explanations → ASCII for the scrollback: "→" "->", "←" "<-", "°" dropped, "…" "...". */
+static void ascii_only(char *s, size_t cap)
+{
+    static const struct {
+        const char *from, *to;
+    } map[] = {{"\xE2\x86\x92", "->"}, {"\xE2\x86\x90", "<-"}, {"\xC2\xB0", ""}, {"\xE2\x80\xA6", "..."}};
+    char out[256];
+    size_t n = 0;
+    for (const char *p = s; *p && n + 4 < sizeof out;) {
+        bool done = false;
+        for (size_t k = 0; k < sizeof map / sizeof map[0] && !done; k++) {
+            size_t l = strlen(map[k].from);
+            if (!strncmp(p, map[k].from, l)) {
+                for (const char *t = map[k].to; *t; t++) {
+                    out[n++] = *t;
+                }
+                p += l;
+                done = true;
+            }
+        }
+        if (!done) {
+            out[n++] = (unsigned char)*p >= 0x80 ? '?' : *p;
+            p++;
+        }
+    }
+    out[n] = 0;
+    snprintf(s, cap, "%s", out); /* "..." for "…" grows the text: bounded by the caller's buffer */
+}
+static dm_i2cwatch_t s_watch; /* the devices' values (under s_lock) */
+
+static void urx_emit(const char *line, void *ctx)
+{
+    int k = (int)(intptr_t)ctx ^ (s_swap ? 1 : 0); /* sample bit → pin */
+    bool grove = bridge_get_grove();
+    char t[DM_UARTRX_LINE + 16];
+    snprintf(t, sizeof t, "%s> %s", k ? (grove ? "pin 2" : "D7") : (grove ? "pin 1" : "D6"), line);
+    bridge_log_text(t);
+}
+
+static void sn_emit(const char *line, void *ctx)
+{
+    (void)ctx;
+    char what[96], full[DM_I2CSNIFF_LINE + 104];
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    dm_i2cwatch_feed(&s_watch, line, (uint32_t)(esp_timer_get_time() / 1000));
+    dm_i2cwatch_explain(&s_watch, line, what, sizeof what);
+    xSemaphoreGive(s_lock);
+    /* the bytes, then what they mean: "0x77 W D0 | R 58  = BMP280: chip id -> BMP280"; the
+     * scrollback keeps printable ASCII only (it is built for a target's raw UART output) */
+    snprintf(full, sizeof full, "%s%s%s", line, what[0] ? "  = " : "", what);
+    ascii_only(full, sizeof full);
+    bridge_log_text(full);
+    s_sn_lines++;
+    uint8_t a = 0;
+    char t[112];
+    const char *hint;
+    switch (dm_i2ccensus_feed(&s_census, line, &a)) {
+    case DM_CENSUS_NEW:
+        hint = dm_i2c_hint(a);
+        snprintf(t, sizeof t, "(i2c: 0x%02X answers%s%s)", a, hint[0] ? ": " : "", hint);
+        bridge_log_text(t);
+        break;
+    case DM_CENSUS_LOST:
+        snprintf(t, sizeof t, "(i2c: 0x%02X stopped answering: unplugged, unpowered or SDA/SCL swapped?)", a);
+        bridge_log_text(t);
+        break;
+    case DM_CENSUS_BACK:
+        snprintf(t, sizeof t, "(i2c: 0x%02X answers again)", a);
+        bridge_log_text(t);
+        break;
+    default:
+        break;
+    }
+}
+
+/* Logic analyzer: the sampler's blocks into a capture in PSRAM (dm_la), in any port mode — the
+ * SPI reads the pads through the GPIO matrix whoever drives them. */
+#define LA_MEM (32 * SN_BUF) /* 512 KB = 2 M samples = 0.5 s at 4 MS/s */
+/* The analyzer's state and memory: armed / read by the USB task (remote.c) and the UI task, fed
+ * by the sampler task — all under s_la_lock (dm_la_init clears s_la, a feed copies into s_la_mem). */
+static dm_la_t s_la;
+static volatile uint32_t s_la_seq;
+static uint8_t *s_la_mem;
+static SemaphoreHandle_t s_la_lock;
+
+static bool la_busy(void)
+{
+    return s_la.state == DM_LA_ARMED || s_la.state == DM_LA_CAPTURING;
+}
+
+static uint8_t held_shown; /* which line the log last said is held low (sniff_task) */
+
+static void sniff_task(void *arg)
+{
+    (void)arg;
+    static spi_device_handle_t dev;
+    static uint8_t *buf[SN_NBUF];
+    static spi_transaction_t t[SN_NBUF];
+    for (;;) {
+        ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+        if (!s_sn_want && !la_busy()) {
+            continue;
+        }
+        port_breadcrumb = 0xB0;
+        if (!dev) {
+            const spi_bus_config_t bus = { /* no pads at all: only the two inputs, routed below */
+                .mosi_io_num = -1,
+                .miso_io_num = -1,
+                .sclk_io_num = -1,
+                .quadwp_io_num = -1,
+                .quadhd_io_num = -1,
+                .max_transfer_sz = SN_BUF,
+                .flags = SPICOMMON_BUSFLAG_MASTER,
+            };
+            const spi_device_interface_config_t dc = {
+                .mode = 0,
+                .clock_speed_hz = SN_HZ,
+                .spics_io_num = -1,
+                .queue_size = SN_NBUF,
+                .flags = SPI_DEVICE_HALFDUPLEX,
+            };
+            port_breadcrumb = 0xB1;
+            esp_err_t e = spi_bus_initialize(SPI3_HOST, &bus, SPI_DMA_CH_AUTO);
+            port_breadcrumb = 0xB2;
+            if (e == ESP_OK) {
+                e = spi_bus_add_device(SPI3_HOST, &dc, &dev);
+            }
+            port_breadcrumb = 0xB3;
+            for (int i = 0; e == ESP_OK && i < SN_NBUF; i++) {
+                buf[i] = heap_caps_malloc(SN_BUF, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
+                e = buf[i] ? ESP_OK : ESP_ERR_NO_MEM;
+            }
+            if (e != ESP_OK) {
+                ESP_LOGE(TAG, "sniffer: %s", esp_err_to_name(e));
+                bridge_log_text("(i2c sniff: no SPI3 / DMA memory)");
+                continue;
+            }
+        }
+        /* the SPI's data inputs from the bus pins (after the driver routed them to its pads); which
+         * line is which is found again on every start */
+        s_swap = false;
+        sn_route();
+        port_breadcrumb = 0xB4;
+        dm_i2csniff_init(&s_sn);
+        dm_uartrx_init(&s_urx[0], SN_HZ, 115200, 0);
+        dm_uartrx_init(&s_urx[1], SN_HZ, 115200, 1);
+        dm_i2ccensus_init(&s_census);
+        xSemaphoreTake(s_lock, portMAX_DELAY);
+        dm_i2cwatch_init(&s_watch);
+        xSemaphoreGive(s_lock);
+        for (int i = 0; i < SN_NBUF; i++) {
+            t[i] = (spi_transaction_t){.flags = SPI_TRANS_MODE_DIO, .rxlength = SN_BUF * 8, .rx_buffer = buf[i]};
+            spi_device_queue_trans(dev, &t[i], portMAX_DELAY);
+        }
+        s_sn_on = true;
+        held_shown = 0; /* a new start: the lines' state is reported afresh */
+        port_breadcrumb = 0xB5;
+        while (s_sn_want || la_busy()) {
+            spi_transaction_t *done;
+            if (spi_device_get_trans_result(dev, &done, pdMS_TO_TICKS(200)) != ESP_OK) {
+                continue;
+            }
+            uint8_t *b = done->rx_buffer;
+
+            /* The buffer goes back to the DMA only after it was used: queued earlier, a slow
+             * decoding (a busy CPU) read data the DMA was already overwriting — garbage lines.
+             * Now a late requeue only widens the gap between two blocks. */
+            xSemaphoreTake(s_la_lock, portMAX_DELAY);
+            if (la_busy() && dm_la_feed(&s_la, b, SN_BUF)) {
+                s_la_seq++;
+            }
+            xSemaphoreGive(s_la_lock);
+            if (!s_sn_want) {
+                if (la_busy()) {
+                    spi_device_queue_trans(dev, done, portMAX_DELAY);
+                }
+                continue; /* capturing only: no decoding */
+            }
+            port_breadcrumb = 0xB6;
+            /* a line never high through a whole buffer (16 ms): held low, not clocking */
+            uint8_t any = 0;
+            for (size_t i = 0; i < SN_BUF; i++) {
+                any |= b[i];
+            }
+
+            uint8_t held = (uint8_t)(((any & 0x55) == 0 ? 1 : 0) | ((any & 0xAA) == 0 ? 2 : 0));
+            if (held != held_shown) {
+                bridge_log_text(held == 0   ? "(i2c bus released)"
+                                : held == 1 ? "(i2c bus: SCL held low)"
+                                : held == 2 ? "(i2c bus: SDA held low)"
+                                            : "(i2c bus: SCL and SDA held low: driven low, no pull-ups or not powered?)");
+                held_shown = held;
+            }
+            /* the next DMA transaction does not start seamlessly: samples are missing between two
+             * buffers, and a transaction cut there would decode as garbage */
+            if (dm_i2csniff_gap(&s_sn)) {
+                s_sn_cut++;
+            }
+            dm_i2csniff_feed(&s_sn, b, SN_BUF, sn_emit, NULL);
+            for (int k = 0; k < 2; k++) {
+                dm_uartrx_gap(&s_urx[k]);
+                dm_uartrx_feed(&s_urx[k], b, SN_BUF, urx_emit, (void *)(intptr_t)k);
+            }
+            if (dm_i2csniff_lines(&s_sn) == DM_LINES_SWAPPED) {
+                s_swap = !s_swap;
+                sn_route();
+                dm_i2csniff_init(&s_sn); /* what was decoded so far was the wrong way round */
+                s_slave_restart = s_slave != NULL;
+                bool grove = bridge_get_grove();
+                bridge_log_text(s_swap ? (grove ? "(i2c: SDA on pin 1, SCL on pin 2 here: decoding them that way)"
+                                                : "(i2c: SDA on D6, SCL on D7 here: decoding them that way)")
+                                       : "(i2c: SCL on pin 1 / D6 again)");
+            }
+            port_breadcrumb = 0xB7;
+            if (s_sn_want || la_busy()) {
+                spi_device_queue_trans(dev, done, portMAX_DELAY);
+            }
+        }
+        for (int i = 0; i < SN_NBUF - 1; i++) { /* collect what is still queued */
+            spi_transaction_t *done;
+            spi_device_get_trans_result(dev, &done, pdMS_TO_TICKS(100));
+        }
+        s_sn_on = false;
+    }
+}
+
+static void sniff_enable(bool on)
+{
+    if (!s_sn_task) {
+        xTaskCreatePinnedToCore(sniff_task, "sniff", 4096, NULL, 4, &s_sn_task, 0); /* not core 1: next to the power sampler it kept up with a quarter of the blocks */
+    }
+    s_sn_want = on;
+    if (on) {
+        xTaskNotifyGive(s_sn_task);
+    }
+}
+
+/* ── I2C device (emulation): I2C0 as a slave ─────────────────────────────────
+ * I2C0 only reads the calibration EEPROM at boot (calib.c deletes that bus), so it is free here and
+ * gets other pins: SDA IO43, SCL IO44 — the EEPROM's IO1 / IO2 are never touched. The slave
+ * stretches SCL until the task has written the answer (nRF52 TWIM and most masters wait). */
+typedef struct {
+    uint8_t kind; /* 0 = written data, 1 = a read request */
+    uint8_t n;
+    uint8_t d[32];
+} emu_ev_t;
+
+static QueueHandle_t s_emu_q;
+static TaskHandle_t s_emu_task;
+static dm_i2cemu_t s_emu;
+static int s_emu_kind = DM_EMU_DS3231;
+
+static uint64_t now_s(void)
+{
+    return (uint64_t)(esp_timer_get_time() / 1000000);
+}
+
+static bool emu_rx_cb(i2c_slave_dev_handle_t h, const i2c_slave_rx_done_event_data_t *ev, void *arg)
+{
+    (void)h;
+    (void)arg;
+    emu_ev_t e = {.kind = 0, .n = (uint8_t)(ev->length < 32 ? ev->length : 32)};
+    memcpy(e.d, ev->buffer, e.n);
+    BaseType_t woken = pdFALSE;
+    xQueueSendFromISR(s_emu_q, &e, &woken);
+    return woken == pdTRUE;
+}
+
+/* The driver stretches SCL at every address match and calls this, also when the master is about
+ * to *write* (a register pointer): then there is nothing to send — just let the bus go on. For a
+ * read the hardware FIFO is emptied first (what a master did not read last time would otherwise
+ * start this answer) and the task writes the answer, which ends the stretch. */
+static bool IRAM_ATTR emu_req_cb(i2c_slave_dev_handle_t h, const i2c_slave_request_event_data_t *ev, void *arg)
+{
+    (void)h;
+    (void)ev;
+    (void)arg;
+    if (!I2C0.sr.slave_rw) {
+        i2c_ll_txfifo_rst(&I2C0); /* before the read that follows: it must find the FIFO empty */
+        i2c_ll_slave_clear_stretch(&I2C0);
+        return false;
+    }
+    i2c_ll_txfifo_rst(&I2C0);
+    emu_ev_t e = {.kind = 1};
+    BaseType_t woken = pdFALSE;
+    xQueueSendFromISR(s_emu_q, &e, &woken);
+    return woken == pdTRUE;
+}
+
+static void emu_stop(void)
+{
+    if (s_slave) {
+        i2c_del_slave_device(s_slave);
+        s_slave = NULL;
+        gpio_reset_pin(I2C_SDA);
+        gpio_reset_pin(I2C_SCL);
+        pins_config(GPIO_MODE_INPUT); /* nothing of ours drives the bus any more */
+    }
+}
+
+static void emu_start(void)
+{
+    emu_stop();
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    if (s_emu.kind != (dm_emu_kind_t)s_emu_kind) {
+        uint32_t keep = s_emu.time_set ? dm_i2cemu_time(&s_emu, now_s()) : 0;
+        dm_i2cemu_init(&s_emu, (dm_emu_kind_t)s_emu_kind);
+        if (keep) {
+            dm_i2cemu_set_time(&s_emu, keep, now_s());
+        }
+    }
+    xSemaphoreGive(s_lock);
+    const i2c_slave_config_t cfg = {
+        .i2c_port = I2C_NUM_0,
+        .sda_io_num = s_swap ? I2C_SCL : I2C_SDA,
+        .scl_io_num = s_swap ? I2C_SDA : I2C_SCL,
+        .clk_source = I2C_CLK_SRC_DEFAULT,
+        .send_buf_depth = 64,
+        .receive_buf_depth = 64,
+        .slave_addr = dm_emu_addr[s_emu_kind],
+        .addr_bit_len = I2C_ADDR_BIT_LEN_7,
+    };
+    esp_err_t e = i2c_new_slave_device(&cfg, &s_slave);
+    if (e == ESP_OK) {
+        const i2c_slave_event_callbacks_t cbs = {.on_request = emu_req_cb, .on_receive = emu_rx_cb};
+        e = i2c_slave_register_event_callbacks(s_slave, &cbs, NULL);
+    }
+    if (e != ESP_OK) {
+        ESP_LOGE(TAG, "I2C slave: %s", esp_err_to_name(e));
+        emu_stop();
+        return;
+    }
+    if (pullups_on()) { /* the slave driver configured the pads: add ours */
+        gpio_pullup_en(I2C_SDA);
+        gpio_pullup_en(I2C_SCL);
+    }
+    /* the sniffer keeps listening: its inputs come from the same pads */
+    sn_route();
+    ESP_LOGI(TAG, "emulating %s at 0x%02X", dm_emu_name[s_emu_kind], dm_emu_addr[s_emu_kind]);
+}
+
+static void emu_task(void *arg)
+{
+    (void)arg;
+    for (;;) {
+        emu_ev_t e;
+        if (xQueueReceive(s_emu_q, &e, pdMS_TO_TICKS(100)) != pdTRUE) {
+            if (s_emu_want && (!s_slave || s_slave_restart)) {
+                s_slave_restart = false;
+                emu_start();
+            } else if (!s_emu_want && s_slave) {
+                emu_stop();
+            }
+            continue;
+        }
+        if (!s_slave) {
+            continue;
+        }
+        uint8_t out[32];
+        size_t n = 0;
+        xSemaphoreTake(s_lock, portMAX_DELAY);
+        if (e.kind == 0) {
+            dm_i2cemu_rx(&s_emu, e.d, e.n, now_s());
+        } else {
+            n = dm_i2cemu_tx(&s_emu, out, dm_i2cemu_tx_len(&s_emu), now_s());
+        }
+        xSemaphoreGive(s_lock);
+        if (n) {
+            uint32_t w = 0;
+            i2c_slave_write(s_slave, out, (uint32_t)n, &w, 50);
+        }
+    }
+}
+
+static void emu_enable(bool on)
+{
+    if (!s_emu_q) {
+        s_emu_q = xQueueCreate(16, sizeof(emu_ev_t));
+        xTaskCreatePinnedToCore(emu_task, "i2cemu", 4096, NULL, 6, &s_emu_task, 0);
+    }
+    s_emu_want = on;
+    if (on && s_slave) { /* a new kind / address: restart */
+        s_slave_restart = true;
+    }
+}
+
+void port_emu_set(int kind, uint32_t unix_s, float t_c, float rh)
+{
+    if (!s_lock || kind < 0 || kind >= DM_EMU_KINDS) {
+        return;
+    }
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    bool restart = kind != s_emu_kind;
+    s_emu_kind = kind;
+    if (restart) {
+        uint32_t keep = s_emu.time_set ? dm_i2cemu_time(&s_emu, now_s()) : 0;
+        dm_i2cemu_init(&s_emu, (dm_emu_kind_t)kind);
+        if (keep) {
+            dm_i2cemu_set_time(&s_emu, keep, now_s());
+        }
+    }
+    if (unix_s && s_emu.kind == DM_EMU_DS3231) {
+        dm_i2cemu_set_time(&s_emu, unix_s, now_s());
+    }
+    if (s_emu.kind == DM_EMU_AHT20 && rh >= 0) {
+        dm_i2cemu_set_env(&s_emu, t_c, rh);
+    }
+    xSemaphoreGive(s_lock);
+    if (restart && s_emu_want) {
+        s_slave_restart = true;
+    }
+}
+
+int port_emu_kind(void)
+{
+    return s_emu_kind;
+}
+
+bool port_la_arm(int trigger, size_t bytes)
+{
+    if (trigger < 0 || trigger >= DM_LA_TRIGGERS || !s_lock) {
+        return false;
+    }
+    xSemaphoreTake(s_la_lock, portMAX_DELAY);
+    if (!s_la_mem) {
+        s_la_mem = heap_caps_malloc(LA_MEM, MALLOC_CAP_SPIRAM);
+        if (!s_la_mem) {
+            xSemaphoreGive(s_la_lock);
+            return false;
+        }
+    }
+    if (bytes < (trigger == DM_LA_TRIG_NOW ? SN_BUF : 2 * SN_BUF) || bytes > LA_MEM) {
+        bytes = LA_MEM;
+    }
+    dm_la_init(&s_la, s_la_mem, bytes, SN_BUF);
+    dm_la_arm(&s_la, (dm_la_trigger_t)trigger);
+    xSemaphoreGive(s_la_lock);
+    if (!s_sn_task) {
+        xTaskCreatePinnedToCore(sniff_task, "sniff", 4096, NULL, 4, &s_sn_task, 0); /* not core 1: next to the power sampler it kept up with a quarter of the blocks */
+    }
+    xTaskNotifyGive(s_sn_task); /* starts the sampler if the sniffer is not running it */
+    return true;
+}
+
+void port_la_status(port_la_status_t *out)
+{
+    if (!s_la_lock) {
+        memset(out, 0, sizeof *out);
+        return;
+    }
+    xSemaphoreTake(s_la_lock, portMAX_DELAY);
+    out->state = (uint8_t)s_la.state;
+    out->trigger = (uint8_t)s_la.trigger;
+    out->len = (uint32_t)s_la.len;
+    out->trig = (uint32_t)s_la.trig;
+    out->rate_hz = SN_HZ;
+    out->block = SN_BUF;
+    out->cap = (uint32_t)s_la.cap;
+    out->seq = s_la_seq;
+    xSemaphoreGive(s_la_lock);
+}
+
+/* The finished capture in place (the UI draws it before it arms the next one: the sampler does
+ * not write into a DONE capture). */
+const uint8_t *port_la_data(port_la_status_t *st)
+{
+    port_la_status(st);
+    return st->state == DM_LA_DONE ? s_la_mem : NULL;
+}
+
+size_t port_la_read(uint32_t off, uint8_t *out, size_t n)
+{
+    if (!s_la_lock) {
+        return 0;
+    }
+    xSemaphoreTake(s_la_lock, portMAX_DELAY);
+    if (s_la.state != DM_LA_DONE || off >= s_la.len) {
+        xSemaphoreGive(s_la_lock);
+        return 0;
+    }
+    if (n > s_la.len - off) {
+        n = s_la.len - off;
+    }
+    memcpy(out, s_la_mem + off, n);
+    xSemaphoreGive(s_la_lock);
+    return n;
+}
+
+size_t port_i2c_explain(const char *line, char *out, size_t cap)
+{
+    if (!s_lock) {
+        return 0;
+    }
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    dm_i2cwatch_explain(&s_watch, line, out, cap);
+    xSemaphoreGive(s_lock);
+    ascii_only(out, cap); /* the display's font has no arrows */
+    return strlen(out);
+}
+
+uint32_t port_sniff_count(void)
+{
+    return s_sn_lines;
+}
+
+/* ── task ─────────────────────────────────────────────────────────────── */
+
+static void port_task(void *arg)
+{
+    (void)arg;
+    for (;;) {
+        dm_port_mode_t mode;
+        dm_io_type_t io;
+        xSemaphoreTake(s_lock, portMAX_DELAY);
+        mode = s_mode;
+        io = s_io;
+        dm_i2c_role_t role = s_role;
+        xSemaphoreGive(s_lock);
+        static uint32_t io_gen;
+        if (mode == DM_PORT_I2C && role != DM_I2C_MASTER) {
+            vTaskDelay(pdMS_TO_TICKS(20));
+        } else if (mode == DM_PORT_I2C) {
+            uint32_t gen = s_gen;
+            i2c_cycle(gen);
+            for (int i = 0; i < I2C_PERIOD_MS / 10 && gen == s_gen; i++) {
+                run_raw();
+                vTaskDelay(pdMS_TO_TICKS(10));
+            }
+        } else if (mode == DM_PORT_IO) {
+            uint32_t gen = s_gen;
+            bool fresh = gen != io_gen;
+            io_gen = gen;
+            io_levels(fresh);
+            switch (io) {
+            case DM_IO_DHT:
+                io_dht();
+                for (int i = 0; i < 200 && gen == s_gen; i++) { /* a DHT wants ≥ 2 s between reads */
+                    io_levels(false);
+                    vTaskDelay(pdMS_TO_TICKS(10));
+                }
+                break;
+            case DM_IO_ULTRASONIC:
+                io_ultrasonic();
+                vTaskDelay(pdMS_TO_TICKS(150));
+                break;
+            case DM_IO_OUTPUT:
+                gpio_set_level(IO_PIN1, s_io_out);
+                vTaskDelay(pdMS_TO_TICKS(50));
+                break;
+            default:
+                vTaskDelay(pdMS_TO_TICKS(100));
+                break;
+            }
+        } else {
+            io_gen = 0;
+            vTaskDelay(pdMS_TO_TICKS(50));
+        }
+    }
+}
+
+/* ── API ──────────────────────────────────────────────────────────────── */
+
+void port_init(void)
+{
+    s_lock = xSemaphoreCreateMutex();
+    s_la_lock = xSemaphoreCreateMutex();
+    dm_i2cemu_init(&s_emu, (dm_emu_kind_t)s_emu_kind);
+    counters_init();
+    xTaskCreatePinnedToCore(port_task, "port", 4096, NULL, 3, NULL, 0);
+}
+
+void port_set(bool grove, dm_port_mode_t mode, dm_io_type_t io, dm_i2c_role_t role)
+{
+    if (!s_lock) {
+        return;
+    }
+    dm_port_normalize(grove, &mode, &io, &role);
+    if (grove || mode == DM_PORT_UART) {
+        s_pullup = false; /* the pull-ups belong to the XIAO port's I2C / IO: off when it leaves them */
+    }
+    bool sniff = mode == DM_PORT_I2C && role != DM_I2C_MASTER;
+    bool device = mode == DM_PORT_I2C && role == DM_I2C_DEVICE;
+    if (!device && s_slave) {
+        /* the emulator's task releases the pins (gpio reset): wait for it before anything else
+         * takes them, or it would reset them under the UART / the next mode */
+        s_emu_want = false;
+        for (int i = 0; i < 30 && s_slave; i++) {
+            vTaskDelay(pdMS_TO_TICKS(10));
+        }
+    }
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    bool was_uart = s_mode == DM_PORT_UART;
+    if (mode != DM_PORT_UART && was_uart) {
+        bridge_attach(false);
+    }
+    bridge_set_grove(grove); /* the mux after the UART left the pins, before it comes back */
+    if (!sniff) {
+        sniff_enable(false);
+    }
+    if ((mode == DM_PORT_I2C && !sniff) || (mode == DM_PORT_IO && io != DM_IO_LEVELS)) {
+        pins_config(GPIO_MODE_INPUT_OUTPUT_OD); /* released (1) = pulled up; only ever driven low */
+        if (mode == DM_PORT_IO) {
+            gpio_set_direction(IO_PIN2, GPIO_MODE_INPUT); /* pin 2 stays an input */
+        }
+    } else if (mode != DM_PORT_UART) {
+        pins_config(GPIO_MODE_INPUT);
+    } else if (!was_uart) {
+        bridge_attach(true);
+    }
+    if (sniff) {
+        sniff_enable(true);
+    }
+    emu_enable(device);
+    if (mode != s_mode || io != s_io || role != s_role) {
+        ESP_LOGI(TAG, "%s %s %s", grove ? "Grove" : "XIAO", dm_port_mode_name[mode],
+                 mode == DM_PORT_IO ? dm_io_type_name[io] : mode == DM_PORT_I2C ? dm_i2c_role_name[role] : "");
+        s_sn_lines = 0;
+        s_ndev = 0;
+        s_bus_note[0] = 0;
+        s_io_text[0] = 0;
+        s_io_short[0] = 0;
+        s_io_out = true;
+    }
+    s_mode = mode;
+    s_io = io;
+    s_role = role;
+    s_gen++;
+    xSemaphoreGive(s_lock);
+}
+
+void port_get(bool *grove, dm_port_mode_t *mode, dm_io_type_t *io, dm_i2c_role_t *role)
+{
+    *grove = bridge_get_grove();
+    if (!s_lock) {
+        *mode = DM_PORT_UART;
+        *io = DM_IO_LEVELS;
+        *role = DM_I2C_MASTER;
+        return;
+    }
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    *mode = s_mode;
+    *io = s_io;
+    *role = s_role;
+    xSemaphoreGive(s_lock);
+}
+
+void port_io_out(bool high)
+{
+    s_io_out = high;
+}
+
+bool port_i2c_request(uint8_t addr, const uint8_t *w, size_t wn, size_t rn)
+{
+    if (!s_lock || wn > PORT_I2C_MAX || rn > PORT_I2C_MAX || addr > 0x7F) {
+        return false;
+    }
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    bool ok = s_mode == DM_PORT_I2C && s_role == DM_I2C_MASTER && !s_raw.pending;
+    if (ok) {
+        s_raw.addr = addr;
+        memcpy(s_raw.w, w, wn);
+        s_raw.wn = (uint8_t)wn;
+        s_raw.rn = (uint8_t)rn;
+        s_raw.pending = true;
+    }
+    xSemaphoreGive(s_lock);
+    return ok;
+}
+
+size_t port_i2c_result(uint8_t *out, size_t cap)
+{
+    if (!s_lock || cap < 3) {
+        return 0;
+    }
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    out[0] = s_raw.seq;
+    out[1] = s_raw.pending ? 0xFF : s_raw.status;
+    out[2] = s_raw.rn;
+    size_t n = s_raw.rn < cap - 3 ? s_raw.rn : cap - 3;
+    memcpy(out + 3, s_raw.r, n);
+    xSemaphoreGive(s_lock);
+    return 3 + n;
+}
+
+size_t port_live_text(char *out, size_t cap)
+{
+    if (cap == 0) {
+        return 0;
+    }
+    out[0] = 0;
+    if (!s_lock) {
+        return 0;
+    }
+    size_t n = 0;
+#define PUT(...)                                                                                                 \
+    do {                                                                                                         \
+        int w_ = snprintf(out + n, cap - n, __VA_ARGS__);                                                        \
+        n += w_ < 0 ? 0 : (size_t)w_ < cap - n ? (size_t)w_ : cap - n - 1;                                       \
+    } while (0)
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    switch (s_mode) {
+    case DM_PORT_I2C:
+        if (s_role == DM_I2C_DEVICE) {
+            PUT("emulating %s at 0x%02X: %lu reads, %lu writes\n", dm_emu_name[s_emu.kind], dm_emu_addr[s_emu.kind],
+                (unsigned long)s_emu.reads, (unsigned long)s_emu.writes);
+            if (s_emu.kind == DM_EMU_DS3231) {
+                dm_civil_t c;
+                dm_civil_from_unix(dm_i2cemu_time(&s_emu, now_s()), &c);
+                PUT("%04d-%02d-%02d %02d:%02d:%02d UTC%s\n", c.year, c.month, c.day, c.hour, c.min, c.sec,
+                    s_emu.time_set ? "" : " (not set: dmctl i2c device ds3231)");
+            } else {
+                PUT("%.1f °C  %.1f %%\n", s_emu.t_c, s_emu.rh);
+            }
+        }
+        if (s_role != DM_I2C_MASTER) {
+            size_t before = n;
+            n += dm_i2cwatch_text(&s_watch, out + n, cap - n);
+            for (uint8_t a = 0x08; a <= 0x77; a++) { /* who stopped answering */
+                if (dm_i2ccensus_lost(&s_census, a)) {
+                    PUT("0x%02X LOST: unplugged / unpowered / SDA-SCL swapped?\n", a);
+                }
+            }
+            if (n == before) {
+                PUT("listening… nothing answered yet\n");
+            }
+            PUT("%lu transactions  %lu cut%s\n", (unsigned long)s_sn_lines, (unsigned long)s_sn_cut,
+                s_swap ? (bridge_get_grove() ? "  SCL = pin 2" : "  SCL = D7") : "");
+            break;
+        }
+        if (s_bus_note[0]) {
+            PUT("%s\n", s_bus_note);
+        }
+        if (s_ndev == 0 && !strstr(s_bus_note, "stuck")) {
+            PUT("no device answers 0x08-0x77\n(pin 1 SCL, pin 2 SDA, 100 kHz)");
+        }
+        for (int i = 0; i < s_ndev; i++) {
+            const i2c_found_t *d = &s_dev[i];
+            PUT("0x%02X %s%s%s\n", d->addr, d->name[0] ? d->name : "?", d->value[0] ? "  " : "", d->value);
+        }
+        break;
+    case DM_PORT_IO: {
+        bool grove = bridge_get_grove();
+        const char *name[2] = {grove ? "pin 1" : "D6", grove ? "pin 2" : "D7"};
+        if (s_io == DM_IO_OUTPUT) {
+            PUT("%s output: %s\n(wheel: CW high, CCW low)\n", name[0], s_io_out ? "H (released)" : "L (driven)");
+        } else if (s_io != DM_IO_LEVELS) {
+            PUT("%s\n", s_io_text[0] ? s_io_text : "measuring...");
+        }
+        for (int i = (s_io == DM_IO_LEVELS ? 0 : 1); i < 2; i++) {
+            char f[16];
+            if (s_freq[i] > 0) {
+                dm_fmt_si(f, sizeof f, s_freq[i], "Hz");
+            } else {
+                snprintf(f, sizeof f, "0 Hz");
+            }
+            PUT("%s  %c  %s  %lu edges\n", name[i], s_level[i] ? 'H' : 'L', f, (unsigned long)s_rise_total[i]);
+        }
+        break;
+    }
+    default:
+        break;
+    }
+    xSemaphoreGive(s_lock);
+#undef PUT
+    return n;
+}
+
+size_t port_tile_text(char *out, size_t cap)
+{
+    if (cap == 0) {
+        return 0;
+    }
+    int n = 0;
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    if (s_mode == DM_PORT_I2C && s_role != DM_I2C_MASTER) {
+        n = snprintf(out, cap, "%s %lu", dm_i2c_role_name[s_role], (unsigned long)s_sn_lines);
+    } else if (s_mode == DM_PORT_I2C) {
+        if (strstr(s_bus_note, "stuck") && !strstr(s_bus_note, "recovered")) {
+            n = snprintf(out, cap, "bus stuck");
+        } else if (s_ndev == 1 && s_dev[0].value[0]) {
+            n = snprintf(out, cap, "%.10s", s_dev[0].name);
+        } else {
+            n = snprintf(out, cap, "%d device%s", s_ndev, s_ndev == 1 ? "" : "s");
+        }
+    } else if (s_io == DM_IO_LEVELS) {
+        n = snprintf(out, cap, "%c %c", s_level[0] ? 'H' : 'L', s_level[1] ? 'H' : 'L');
+    } else if (s_io == DM_IO_OUTPUT) {
+        n = snprintf(out, cap, "out %c", s_io_out ? 'H' : 'L');
+    } else {
+        n = snprintf(out, cap, "%s", s_io_short[0] ? s_io_short : dm_io_type_name[s_io]);
+    }
+    xSemaphoreGive(s_lock);
+    return n < 0 ? 0 : (size_t)n < cap ? (size_t)n : cap - 1;
+}
+
+void port_set_pullups(bool on)
+{
+    s_pullup = on;
+    if (!s_lock) {
+        return;
+    }
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    bool apply = s_mode != DM_PORT_UART; /* UART: the driver owns the pads (its RX has a pull-up) */
+    xSemaphoreGive(s_lock);
+    if (apply) {
+        if (pullups_on()) {
+            gpio_pullup_en(PIN_UART_TX);
+            gpio_pullup_en(PIN_UART_RX);
+        } else {
+            gpio_pullup_dis(PIN_UART_TX);
+            gpio_pullup_dis(PIN_UART_RX);
+        }
+    }
+}
+
+bool port_get_pullups(void)
+{
+    bool mode_ok;
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    mode_ok = s_mode != DM_PORT_UART;
+    xSemaphoreGive(s_lock);
+    return s_pullup && mode_ok && !bridge_get_grove();
+}
+
+static volatile int64_t s_la_host_us;
+
+void port_la_host(void)
+{
+    s_la_host_us = esp_timer_get_time();
+}
+
+bool port_la_host_busy(void)
+{
+    int64_t t = s_la_host_us;
+    return t && esp_timer_get_time() - t < PORT_LA_HOST_MS * 1000LL;
+}

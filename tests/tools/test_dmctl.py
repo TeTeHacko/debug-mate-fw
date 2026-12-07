@@ -1,0 +1,397 @@
+"""Host tests for tools/dmctl.py without hardware (a fake USB device answers the vendor requests).
+
+Run with the script's own pinned dependencies:
+    uv run --with-requirements tools/dmctl.py python -m unittest discover -s tests/tools -p 'test_dmctl.py'
+"""
+
+from __future__ import annotations
+
+import importlib.util
+import re
+import struct
+import sys
+import tempfile
+import unittest
+import unittest.mock
+import zlib
+from pathlib import Path
+
+import usb.core
+
+ROOT = Path(__file__).resolve().parents[2]
+_spec = importlib.util.spec_from_file_location("dmctl", ROOT / "tools/dmctl.py")
+assert _spec and _spec.loader
+dmctl = importlib.util.module_from_spec(_spec)
+sys.modules["dmctl"] = dmctl
+_spec.loader.exec_module(dmctl)
+
+
+class FakeMate:
+    """Answers the IN vendor requests the way the firmware packs them (dm_remote.h)."""
+
+    def __init__(self, log: list[tuple[int, int, int, str]] | None = None) -> None:
+        self.log = log or []  # oldest → newest: (seq, t_ms, flags, text)
+        self.uart_out: list[bytes] = []  # DM_REQ_UART_TX payloads
+        # other OUT requests: (request, wValue, wIndex)
+        self.out: list[tuple[int, int, int]] = []
+        self.port_req: list[tuple[int, int]] = []  # DM_REQ_PORT (wValue, wIndex)
+        self.port = [
+            0,
+            0,
+            1,
+            0,
+            0,
+        ]  # mode, IO type, grove, I2C role, pull-ups: Grove UART
+        self.i2c_out: list[bytes] = []  # DM_REQ_I2C payloads
+        self.i2c_seq = 7
+
+    def ctrl_transfer(
+        self, req_type: int, req: int, w_value: int = 0, w_index: int = 0, data=None
+    ) -> bytes:
+        d = dmctl
+        if req_type == d.REQ_OUT and req == d.UART_TX:
+            assert 0 < len(data) <= d.UART_TX_MAX, len(data)
+            self.uart_out.append(bytes(data))
+            return b""
+        if req_type == d.REQ_OUT and req == d.I2C:
+            self.i2c_out.append(bytes(data))
+            self.i2c_seq += 1
+            return b""
+        if req_type == d.REQ_OUT:
+            self.out.append((req, w_value, w_index))
+            return b""
+        if req == d.CHART:  # two columns {min, max, mean} at 10 ms
+            return struct.pack(
+                "<II6f", 10000, 2, 0.004, 0.009, 0.007, 0.005, 0.01, 0.006
+            )
+        if req == d.I2C_RESULT:
+            return bytes([self.i2c_seq, 0, 2, 0x50, 0x01])
+        if req == d.PORT_LIVE:
+            return "0x44 SHT4x  23.4 °C  45 %\n".encode()
+        if req == d.PORT:  # Grove; a set request is kept (no XIAO fallback here)
+            self.port_req.append((w_value, w_index))
+            if w_value != 0xFFFF:
+                self.port = [w_value, w_index & 0xFF, 1, w_index >> 8, self.port[4]]
+            return bytes(self.port)
+        if (
+            req == d.PULLUP
+        ):  # in effect only on XIAO (grove 0) outside UART, like the Mate
+            if w_value != 0xFFFF:
+                self.port[4] = int(
+                    bool(w_value) and not self.port[2] and self.port[0] != 0
+                )
+            return bytes([self.port[4]])
+        if req == d.PINS:
+            return (
+                b"age_ms=120\nD0 P0.02 GPIO out out - 1\nD4 P0.04 TWIM0 SDA in up 1\n"
+                b"D2 P0.28 SAADC AIN4 in - -\n"
+            )
+        if req == d.TARGET_INFO:
+            return (
+                b"state=done\npresent=1\nswd=1\nidcode=2ba01477\ncpuid=410fc241\ndeviceid=0123456789abcdef\n"
+                b"chip=nRF52840-QIAA, 1024 KB flash, 256 KB RAM\nfirmware=MeshCore v1.19.0-tth1bdf4ef\n"
+                b"bootloader=UF2 0.11.0-10-g307cfeb\n"
+                b"uart_chip=\nuart_firmware=\nuart_bootloader=\nprobe_ms=5585\n"
+            )
+        if req == d.GET_STATUS:
+            return struct.pack(
+                d.STATUS_FMT,
+                1,
+                1,
+                1,
+                0b0111,
+                115200,
+                5.01,
+                0.0072,
+                0.036,
+                1e-4,
+                5e-4,
+                61,
+                1234,
+                56,
+                61500,
+            )
+        if req == d.GET_SAMPLER:
+            return struct.pack("<IIIIIffII", 4500, 4500, 0, 3, 1, 0.006, 0.009, 10, 0)
+        if req == d.STATS:
+            return struct.pack("<ffff", 0.007, 0.002, 0.022, 0.11)
+        if req == d.AUTOBAUD:
+            return struct.pack("<BIIII", 2, 116980, 341, 5471, 748)[: data or 17]
+        if req == d.GET_HEAP:
+            return struct.pack("<IIII", 72415, 31744, 40032, 6159040)
+        if req == d.GET_VERSION:
+            return b"9f5c966"
+        if req == d.BACKLIGHT:
+            return bytes([w_value or 100])
+        if req == d.DIAG:
+            return struct.pack("<II", 4, 0xB6)  # a panic, in the sniffer's decoding
+        if req == d.GET_CORNER:
+            return (80).to_bytes(2, "little")
+        if req == d.GET_LOG:
+            back = w_value | w_index << 16
+            if back >= len(self.log):
+                raise usb.core.USBError("STALL")
+            seq, t, flags, text = self.log[-1 - back]
+            raw = text.encode()
+            return struct.pack("<IIBB", seq, t, flags, len(raw)) + raw
+        raise AssertionError(f"unexpected request 0x{req:02x}")
+
+
+def leaf_keys(d: dict, prefix: str = "") -> set[str]:
+    out: set[str] = set()
+    for k, v in d.items():
+        out |= leaf_keys(v, prefix + k + ".") if isinstance(v, dict) else {prefix + k}
+    return out
+
+
+class WebApi(unittest.TestCase):
+    def test_status_mapping(self) -> None:
+        s = dmctl.web_status(FakeMate())
+        self.assertEqual(s["version"], "9f5c966")
+        self.assertEqual(s["uptime_s"], 61)
+        self.assertTrue(s["ina"] and s["calib"] and not s["raw"])
+        self.assertAlmostEqual(s["I"], 0.0072, places=6)
+        self.assertEqual(s["stats"]["t_s"], 61)
+        self.assertAlmostEqual(s["stats"]["I_max"], 0.022, places=6)
+        self.assertEqual(
+            s["uart"],
+            {
+                **s["uart"],
+                "target": "grove",
+                "baud": 115200,
+                "rx": 1234,
+                "pc_open": True,
+            },
+        )
+        self.assertEqual(s["uart"]["autobaud_measured"], 116980)
+        self.assertEqual((s["backlight"], s["corner_r"]), (100, 80))
+        self.assertEqual(s["board"]["bootloader"], "UF2 0.11.0-10-g307cfeb")
+        self.assertEqual(
+            s["board"]["summary"],
+            "nRF52840-QIAA, 1024 KB flash, 256 KB RAM · MeshCore v1.19.0-tth1bdf4ef"
+            " · boot UF2 0.11.0-10-g307cfeb",
+        )
+
+    def test_port(self) -> None:
+        m = FakeMate()
+        self.assertEqual(
+            dmctl.port_info(m),
+            {
+                "mode": "uart",
+                "io": "levels",
+                "port": "grove",
+                "role": "master",
+                "pullups": "off",
+            },
+        )
+        self.assertFalse(dmctl.pullups(m, True), "Grove: no pull-ups")
+        self.assertEqual(dmctl.port_info(m, "i2c", role="sniff")["role"], "sniff")
+        self.assertEqual(
+            dmctl.web_status(m)["port"]["mode"], "i2c", "the mode stays set"
+        )
+        self.assertIn("SHT4x", dmctl.web_status(m)["port"]["live"])
+        self.assertEqual(dmctl.port_info(m, "io", "ultrasonic")["io"], "ultrasonic")
+        self.assertEqual(m.port_req[:2], [(0xFFFF, 0), (1, 0x100)])
+        self.assertIn((2, 2), m.port_req)
+        m.port = [1, 0, 0, 1, 0]  # XIAO I2C sniff
+        self.assertTrue(dmctl.pullups(m, True))
+        self.assertEqual(dmctl.port_info(m)["pullups"], "on")
+        self.assertFalse(dmctl.pullups(m, False))
+
+    def test_i2c(self) -> None:
+        m = FakeMate()
+        status, data = dmctl.i2c_xfer(m, 0x77, b"\x00", 2)
+        self.assertEqual((status, data), ("ok", b"\x50\x01"))
+        self.assertEqual(m.i2c_out, [b"\x77\x02\x00"])
+        self.assertIn("SHT4x", dmctl.port_live(m))
+        with self.assertRaises(ValueError):
+            dmctl.i2c_xfer(m, 0x80)
+
+    def test_io_output(self) -> None:
+        m = FakeMate()
+        args = dmctl.argparse.Namespace(type="output", set=0, watch=False)
+        with unittest.mock.patch.object(dmctl.time, "sleep"):
+            self.assertEqual(dmctl.io(m, args), 0)
+        self.assertIn((dmctl.IO_OUT, 0, 0), m.out)
+        self.assertEqual(m.port_req[-1], (2, 3))
+
+    def test_logic_analyzer_helpers(self) -> None:
+        # a synthesized bus: idle, START, address 0x44 write + ACK, data 0xFD + ACK, STOP
+        q = 5
+        smp: list[int] = []
+        scl = sda = 1
+
+        def hold(n: int) -> None:
+            smp.extend([sda << 1 | scl] * n)
+
+        def bit(v: int) -> None:
+            nonlocal scl, sda
+            sda = v
+            hold(q)
+            scl = 1
+            hold(2 * q)
+            scl = 0
+            hold(q)
+
+        hold(20)
+        sda = 0
+        hold(q)
+        scl = 0
+        hold(q)
+        for byte, ack in ((0x44 << 1, 1), (0xFD, 1)):
+            for i in range(7, -1, -1):
+                bit(byte >> i & 1)
+            bit(0 if ack else 1)
+        sda = 0
+        hold(q)
+        scl = 1
+        hold(q)
+        sda = 1
+        hold(4 * q)
+        while len(smp) % 4:
+            smp.append(3)
+        packed = bytes(
+            smp[i] << 6 | smp[i + 1] << 4 | smp[i + 2] << 2 | smp[i + 3]
+            for i in range(0, len(smp), 4)
+        )
+        self.assertEqual(dmctl.la_samples(packed), smp)
+        dec = dmctl.la_i2c(smp, 4_000_000, 0)
+        self.assertEqual([t for _, t in dec], ["0x44 W FD"])
+        self.assertAlmostEqual(
+            dec[0][0], 20 / 4, places=3, msg="the START at sample 20 = 5 µs"
+        )
+        vcd = dmctl.la_vcd(smp, 4_000_000, ("SCL", "SDA"))
+        self.assertIn("$var wire 1 ! SCL $end", vcd)
+        self.assertIn('#5000\n0"', vcd, "SDA falls at 5 µs (the START)")
+        # a block gap in the middle drops the transaction instead of decoding garbage
+        self.assertEqual(dmctl.la_i2c(smp, 4_000_000, 120), [])
+
+    def test_pins(self) -> None:
+        age, rows = dmctl.pins_info(FakeMate())
+        self.assertEqual(age, 120)
+        self.assertEqual(
+            rows[1],
+            {
+                "pin": "D4",
+                "nrf": "P0.04",
+                "owner": "TWIM0",
+                "role": "SDA",
+                "dir": "in",
+                "pull": "up",
+                "level": "1",
+            },
+        )
+        table = dmctl.pins_table(rows).splitlines()
+        self.assertEqual(
+            table[1].split(), ["D0", "P0.02", "GPIO", "out", "out", "-", "H"]
+        )
+        self.assertTrue(table[3].endswith(" -"), "analog: level not readable")
+
+    def test_board_text_uart(self) -> None:
+        """An ESP board known only from its UART boot log: chip, app and bootloader."""
+        b = {
+            "present": "1",
+            "state": "done",
+            "swd": "0",
+            "uart_chip": "ESP32-S3",
+            "uart_firmware": "app 2026.11.3-abc",
+            "uart_bootloader": "ESP-IDF v6.1.1",
+        }
+        self.assertEqual(
+            dmctl.board_text(b), "ESP32-S3 · app 2026.11.3-abc · boot ESP-IDF v6.1.1"
+        )
+
+    def test_status_keys_match_page(self) -> None:
+        """index.html reads only /api/status keys that dmctl web provides."""
+        keys = leaf_keys(dmctl.web_status(FakeMate()))
+        page = (ROOT / "tools/web/index.html").read_text()
+        body = page[
+            page.index("function renderStatus(s)") : page.index(
+                "async function pollStatus"
+            )
+        ]
+        used = set(re.findall(r"\bs\.((?:\w+\.)*\w+)", body))
+        used |= {"stats." + m for m in re.findall(r"\bS\.(\w+)", body)}
+        used |= {"uart." + m for m in re.findall(r"\bu\.(\w+)", body)}
+        used |= {"port." + m for m in re.findall(r"\bP\.(\w+)", body)}
+        used -= {"stats", "uart", "board", "port"}  # the objects themselves
+        self.assertGreater(len(used), 20, "the page parser found the keys")
+        self.assertFalse(used - keys, "page reads keys dmctl web does not provide")
+
+    def test_log_incremental(self) -> None:
+        mate = FakeMate(
+            [
+                (5, 1000, 0, "boot"),
+                (6, 1100, 0, 'a "quoted" line'),
+                (7, 1200, 0, "prompt> "),
+            ]
+        )
+        r = dmctl.web_log(mate, after=-1, max_n=100)
+        self.assertEqual([x["seq"] for x in r["lines"]], [5, 6, 7], "oldest first")
+        self.assertTrue(r["lines"][-1]["open"] and not r["lines"][0]["open"])
+        self.assertEqual(r["lines"][1]["text"], 'a "quoted" line')
+        self.assertEqual(
+            [x["seq"] for x in dmctl.web_log(mate, after=6, max_n=100)["lines"]], [7]
+        )
+        self.assertEqual(
+            [x["seq"] for x in dmctl.web_log(mate, after=-1, max_n=2)["lines"]],
+            [6, 7],
+            "newest N",
+        )
+        self.assertEqual(dmctl.web_log(FakeMate(), after=-1, max_n=10)["lines"], [])
+
+
+class Console(unittest.TestCase):
+    def test_uart_send_chunks(self) -> None:
+        mate = FakeMate()
+        dmctl.uart_send(mate, b"help" + dmctl.EOL["lf"])
+        self.assertEqual(mate.uart_out, [b"help\n"])
+        big = bytes(range(256)) * 3 + b"tail"  # 772 B → 256 + 256 + 256 + 4
+        mate = FakeMate()
+        dmctl.uart_send(mate, big)
+        self.assertEqual([len(c) for c in mate.uart_out], [256, 256, 256, 4])
+        self.assertEqual(b"".join(mate.uart_out), big)
+        mate = FakeMate()
+        dmctl.uart_send(mate, b"")
+        self.assertEqual(mate.uart_out, [], "nothing to send → no request")
+
+    def test_eol(self) -> None:
+        self.assertEqual(
+            dmctl.EOL, {"none": b"", "cr": b"\r", "lf": b"\n", "crlf": b"\r\n"}
+        )
+
+
+class Helpers(unittest.TestCase):
+    def test_si(self) -> None:
+        self.assertEqual(dmctl.si(0.0072, "A"), "7.200 mA")
+        self.assertEqual(dmctl.si(5.0, "V"), "5.000 V")
+        self.assertEqual(dmctl.si(0, "A"), "0.000 A")
+        self.assertEqual(dmctl.si(123e-6, "A"), "123.0 µA")
+
+    def test_png(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "x.png"
+            rgb = bytes([255, 0, 0, 0, 255, 0, 0, 0, 255, 9, 9, 9])  # 2×2
+            dmctl.png(str(path), 2, 2, rgb, scale=2)
+            data = path.read_bytes()
+        self.assertEqual(data[:8], b"\x89PNG\r\n\x1a\n")
+        w, h = struct.unpack(">II", data[16:24])
+        self.assertEqual((w, h), (4, 4))
+        idat = data.index(b"IDAT")
+        n = struct.unpack(">I", data[idat - 4 : idat])[0]
+        rows = zlib.decompress(data[idat + 4 : idat + 4 + n])
+        self.assertEqual(rows[:13], b"\0" + bytes([255, 0, 0] * 2 + [0, 255, 0] * 2))
+
+    def test_help(self) -> None:
+        sys.argv = ["dmctl", "--help"]
+        with self.assertRaises(SystemExit) as e, open("/dev/null", "w") as null:
+            old, sys.stdout = sys.stdout, null
+            try:
+                dmctl.main()
+            finally:
+                sys.stdout = old
+        self.assertEqual(e.exception.code, 0)
+
+
+if __name__ == "__main__":
+    unittest.main()

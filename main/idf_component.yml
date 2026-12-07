@@ -1,0 +1,15 @@
+## ESP-IDF Component Manager manifest (downloaded into managed_components/ during configure).
+## Policy: exact versions = latest release; Renovate bumps them (a regex manager for
+## idf_component.yml) and automerge waits for a green .gitea/workflows/pr-check.yml.
+dependencies:
+  idf:
+    # ESP-IDF; CI builds in espressif/idf:v<major.minor> according to this value.
+    version: "6.1.1"
+  espressif/esp_lvgl_port:
+    # ST7789 display + LVGL.
+    version: "2.9.2"
+  lvgl/lvgl:
+    version: "9.6.0"
+  espressif/esp_tinyusb:
+    # CDC (UART bridge) + vendor bulk CMSIS-DAP v2.
+    version: "3.0.1"

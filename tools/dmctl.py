@@ -1,0 +1,1454 @@
+#!/usr/bin/env -S uv run --quiet --script
+# /// script
+# requires-python = ">=3.11"
+# dependencies = ["pyusb==1.3.1"]
+# ///
+"""dmctl — remote control of the XIAO Debug Mate via USB vendor control requests.
+
+Protocol: components/dm_core/include/dm_remote.h. Access via libusb without sudo is provided by
+udev rule of OpenOCD (product "*CMSIS-DAP*" → uaccess).
+
+    tools/dmctl.py status              # measurements, UART, version (default command)
+    tools/dmctl.py status --watch 1    # repeatedly every 1 s
+    tools/dmctl.py target grove|xiao
+    tools/dmctl.py baud 115200         # or: baud auto (measure the target's rate, needs traffic)
+    tools/dmctl.py press ccw click     # remote wheel / button (cw ccw click long; long in MENU = corner calibration!)
+    tools/dmctl.py screenshot [out.png] # the display as PNG (screen + corner mask)
+    tools/dmctl.py comp raw|stock      # current without / with the stock compensation
+    tools/dmctl.py log [-n 50] [--ts] [-f]   # UART scrollback from the Mate (timestamps as local time)
+    tools/dmctl.py reset-stats
+    tools/dmctl.py monitor             # the last ≤ 512 characters from the target
+    tools/dmctl.py bootloader          # reboot into ROM download mode
+    tools/dmctl.py pattern 40 [inset]  # calibration frame with a 40 px radius (0 = hide)
+    tools/dmctl.py corner [40]         # corner mask radius (without a number prints the current one)
+    tools/dmctl.py view graph [0-3]    # show a Power view (u|low|stats|graph [time base]), "board" or "menu"
+    tools/dmctl.py stream              # raw sample stream (~5 kS/s): per-second summary
+    tools/dmctl.py stream --csv out.csv --duration 60   # every sample to CSV
+    tools/dmctl.py stream --plot --decimate 50 | …      # "current_mA,voltage_V" lines (SerialPlot, gnuplot)
+    tools/dmctl.py plot --duration 10 [-o run.png] [--csv run.csv]   # record and render a PNG (tools/dmplot.py)
+    tools/dmctl.py send "help" [--eol cr|lf|crlf|none]   # a line to the target UART (console)
+    tools/dmctl.py board [--probe] [-v]   # the board in the XIAO socket: chip (SWD / UART) and firmware
+    tools/dmctl.py port [uart|i2c|io] [--type levels|dht|ultrasonic|output]   # the bridge pins' mode
+    tools/dmctl.py i2c scan            # Grove I2C: devices, identification, one reading each
+    tools/dmctl.py i2c sniff           # log every transaction on the port's I2C bus (XIAO: the target's)
+    tools/dmctl.py i2c device ds3231   # emulate a DS3231 RTC (time from this PC) / aht20 --temp 23 --rh 45
+    tools/dmctl.py i2c read 0x77 0x00 1 / i2c write 0x44 0xfd   # raw transactions (switch to I2C)
+    tools/dmctl.py io [levels|dht|ultrasonic|output] [--set 0|1] [--watch]   # IO mode (pin 1 / pin 2)
+    tools/dmctl.py la [--trigger now|edge|start] [--ms 50] [-o cap.vcd] [--i2c]   # logic analyzer, 2 pins
+    tools/dmctl.py pins [--watch]      # XIAO nRF52840 pin state over SWD: owner, direction, pull, level
+    tools/dmctl.py tui                 # full-screen terminal UI: power, graph, UART log + console
+    tools/dmctl.py web [--port 8080]  # the Web UI on http://localhost:8080, served over USB
+    tools/dmctl.py backlight [5-100]   # display backlight in % (saved); without a value prints it
+    tools/dmctl.py --serial A1B2C3D4E5F6 status   # a specific unit when there are several
+"""
+
+from __future__ import annotations
+
+import argparse
+import contextlib
+import http.server
+import json
+import os
+import struct
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import urllib.parse
+import zlib
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any
+
+import usb.core
+import usb.util
+
+VID, PID = 0x303A, 0x4001
+REQ_OUT = 0x40  # vendor | device | host→device
+REQ_IN = 0xC0  # vendor | device | device→host
+(
+    GET_STATUS,
+    SET_TARGET,
+    SET_BAUD,
+    RESET_STATS,
+    BOOTLOADER,
+    GET_MONITOR,
+    GET_VERSION,
+    PATTERN,
+    SET_CORNER,
+    GET_CORNER,
+    INA_READ,
+    GET_SAMPLER,
+    STREAM,
+    SET_VIEW,
+    _REMOVED_0F,  # 0x0F-0x11: WiFi / OTA requests, removed (kept on the wifi branch)
+    _REMOVED_10,
+    _REMOVED_11,
+) = range(1, 18)
+GET_HEAP, AUTOBAUD, GET_LOG, LOOPBACK, COMP = 0x13, 0x14, 0x15, 0x16, 0x17
+SCREENSHOT, SCREEN_READ, INPUT, BACKLIGHT, CHART, STATS = (
+    0x18,
+    0x19,
+    0x1A,
+    0x1B,
+    0x1C,
+    0x1D,
+)
+UART_TX, UART_TX_MAX, TARGET_INFO, PINS, PORT = 0x1E, 256, 0x1F, 0x20, 0x21
+PORT_LIVE, I2C, I2C_RESULT, I2C_MAX, IO_OUT, DIAG, EMU = (
+    0x22,
+    0x23,
+    0x24,
+    32,
+    0x25,
+    0x26,
+    0x27,
+)
+EMU_KINDS = ("ds3231", "aht20")  # dm_emu_kind_t
+LA, LA_READ, PULLUP = 0x28, 0x29, 0x2A
+LA_TRIGGERS = ("now", "edge", "start")  # dm_la_trigger_t
+LA_FMT = "<BBIIIII"  # state, trigger, len, trigger sample, rate Hz, block, capacity
+I2C_STATUS = ("ok", "no ACK", "data NACK", "bus stuck", "clock stretch timeout")
+PORT_MODES = ("uart", "i2c", "io")  # dm_port_mode_t
+IO_TYPES = ("levels", "dht", "ultrasonic", "output")  # dm_io_type_t
+I2C_ROLES = ("master", "sniff", "device")  # dm_i2c_role_t
+RESET_REASONS = {  # esp_reset_reason_t
+    1: "power-on",
+    3: "software",
+    4: "panic",
+    5: "interrupt watchdog",
+    6: "task watchdog",
+    7: "other watchdog",
+    9: "brownout",
+    12: "USB",
+}
+EOL = {"none": b"", "cr": b"\r", "lf": b"\n", "crlf": b"\r\n"}
+EVENTS = {"cw": 0, "ccw": 1, "click": 2, "long": 3}
+STATUS_FMT = "<BBBBIfffffIIII"  # 44 B, see dm_remote.h
+VIEWS = {
+    "u": 0,
+    "low": 1,
+    "stats": 2,
+    "graph": 3,
+    "board": 0xFD,
+    "pins": 0xFC,
+    "menu": 0xFF,
+    "splash": 0xFE,
+}
+RANGES = {0: "µA", 1: "mA", 2: "A", 3: "?"}
+# The HW range stays in mA after > ~7.4 mA; below this the readings there are ~±20 µA noisy.
+RANGE_HINT_BELOW_A = 1e-3
+RANGE_HINT = (
+    "mA range stuck: µA readings ±20 µA, unplug the target to return to the µA range"
+)
+
+
+def si(value: float, unit: str) -> str:
+    a = abs(value)
+    for scale, prefix in ((1e3, "k"), (1.0, ""), (1e-3, "m"), (1e-6, "µ")):
+        if a >= scale * 0.99995 or scale == 1e-6:
+            if a == 0:
+                scale, prefix = 1.0, ""
+            v = value / scale
+            dec = 1 if abs(v) >= 99.995 else 2 if abs(v) >= 9.9995 else 3
+            return f"{v:.{dec}f} {prefix}{unit}"
+    return f"{value} {unit}"
+
+
+def _product(d: usb.core.Device) -> str:
+    """The product string, "" while the device is still enumerating (no langid yet) or gone."""
+    try:
+        return d.product or ""
+    except (ValueError, usb.core.USBError):
+        return ""
+
+
+def find_all(serial: str | None) -> list[usb.core.Device]:
+    devs = [
+        d
+        for d in usb.core.find(find_all=True, idVendor=VID, idProduct=PID)
+        if "Debug Mate" in _product(d)
+    ]
+    if serial:
+        devs = [
+            d
+            for d in devs
+            if (d.serial_number or "").upper() == serial.upper().replace(":", "")
+        ]
+    return devs
+
+
+def find(serial: str | None) -> usb.core.Device:
+    devs = find_all(serial)
+    if len(devs) != 1:
+        found = ", ".join(d.serial_number or "?" for d in devs) or "none"
+        sys.exit(f"ERROR: need exactly one Mate (found: {found}); use --serial")
+    return devs[0]
+
+
+def sampler(dev: usb.core.Device) -> str:
+    try:
+        raw = bytes(dev.ctrl_transfer(REQ_IN, GET_SAMPLER, 0, 0, 64))
+    except usb.core.USBError:
+        return ""  # older firmware
+    rate, _alerts, errs, sw, blanked, wmin, wmax = struct.unpack_from("<IIIIIff", raw)
+    out = (
+        f"\nsampler {rate} S/s  window {si(wmin, 'A')} .. {si(wmax, 'A')}  "
+        f"I2C errors {errs}  range switches {sw}  blanked {blanked}"
+    )
+    if len(raw) >= 36:
+        frames, dropped = struct.unpack_from("<II", raw, 28)
+        out += f"\nstream frames sent {frames}  dropped on device {dropped}"
+    return out
+
+
+# Stream frames: components/dm_core/include/dm_stream.h
+FRAME = 512
+FRAME_HDR = struct.Struct("<HBBBxxxIQ")  # magic, version, count, session, seq, t0_us
+FRAME_SAMPLE = struct.Struct("<HBBff")  # dt_us, range, flags, current_A, voltage_V
+MAGIC = 0x4D44
+EP_STREAM_IN = 0x84
+
+
+def stream(dev: usb.core.Device, args: argparse.Namespace) -> int:
+    """Read the sample stream; lost frames show up as seq gaps (device queue overflow)."""
+    try:
+        dev.set_configuration()
+    except usb.core.USBError:
+        pass  # already configured (the kernel's cdc_acm keeps its own interfaces)
+    itf = next(
+        i.bInterfaceNumber
+        for i in dev.get_active_configuration()
+        if any(e.bEndpointAddress == EP_STREAM_IN for e in i)
+    )
+    usb.util.claim_interface(dev, itf)
+    session = bytes(dev.ctrl_transfer(REQ_IN, STREAM, 1, 0, 1))[0]
+    csv = open(args.csv, "w", buffering=1 << 16) if args.csv else None  # noqa: SIM115 — closed in finally
+    if csv:
+        csv.write("t_s,current_A,voltage_V,range,flags\n")
+    t_start = None
+    expect = 0
+    lost = frames = samples = 0
+    win: list[float] = []
+    win_v = 0.0
+    last_report = time.monotonic()
+    t_end = last_report + args.duration if args.duration else None
+    dec = 0
+    try:
+        while t_end is None or time.monotonic() < t_end:
+            try:
+                data = bytes(dev.read(EP_STREAM_IN, FRAME * 4, timeout=2000))
+            except usb.core.USBTimeoutError:
+                print("no data for 2 s", file=sys.stderr)
+                continue
+            for off in range(0, len(data) - FRAME + 1, FRAME):
+                magic, ver, count, sess, seq, t0 = FRAME_HDR.unpack_from(data, off)
+                if magic != MAGIC or ver != 1 or sess != session:
+                    continue  # stale frame from an earlier session
+                if seq != expect:
+                    lost += seq - expect
+                expect = seq + 1
+                frames += 1
+                t = t0
+                if t_start is None:
+                    t_start = t0
+                for dt, rng, flags, cur, volt in FRAME_SAMPLE.iter_unpack(
+                    data[
+                        off + FRAME_HDR.size : off
+                        + FRAME_HDR.size
+                        + count * FRAME_SAMPLE.size
+                    ]
+                ):
+                    t += dt
+                    samples += 1
+                    win.append(cur)
+                    win_v = volt
+                    if csv:
+                        csv.write(
+                            f"{(t - t_start) / 1e6:.6f},{cur:.9g},{volt:.6g},{rng},{flags}\n"
+                        )
+                    if args.plot:
+                        dec += 1
+                        if dec >= args.decimate:
+                            dec = 0
+                            print(f"{cur * 1e3:.6g},{volt:.5g}", flush=True)
+            now = time.monotonic()
+            if now - last_report >= 1.0 and not args.plot:
+                rate = len(win) / (now - last_report)
+                mean = sum(win) / len(win) if win else 0.0
+                lo, hi = (min(win), max(win)) if win else (0.0, 0.0)
+                print(
+                    f"{rate:6.0f} S/s  I {si(mean, 'A')} ({si(lo, 'A')} .. {si(hi, 'A')})  "
+                    f"U {si(win_v, 'V')}  frames {frames}  lost {lost}",
+                    file=sys.stderr if csv is None and args.plot else sys.stdout,
+                    flush=True,
+                )
+                win.clear()
+                last_report = now
+    except KeyboardInterrupt:
+        pass
+    finally:
+        with contextlib.suppress(usb.core.USBError):
+            dev.ctrl_transfer(REQ_IN, STREAM, 0, 0, 1)
+        usb.util.release_interface(dev, itf)
+        if csv:
+            csv.close()
+    print(
+        f"total: {frames} frames, {samples} samples, {lost} frames lost",
+        file=sys.stderr,
+    )
+    return 1 if lost else 0
+
+
+def status(dev: usb.core.Device) -> str:
+    raw = bytes(dev.ctrl_transfer(REQ_IN, GET_STATUS, 0, 0, 64))
+    ver, target, rng, flags, baud, u, i, p, ah, wh, el, rx, tx, up = struct.unpack(
+        STATUS_FMT, raw
+    )
+    if ver != 1:
+        return f"unknown status version {ver}"
+    tags = [t for bit, t in ((1, "INA"), (2, "CAL"), (4, "PC-open")) if flags & bit]
+    if not flags & 8:
+        tags.append("STOCK-COMP")  # raw is the default (dmctl comp)
+    hint = f"\n{RANGE_HINT}" if rng == 1 and abs(i) < RANGE_HINT_BELOW_A else ""
+    hms = f"{el // 3600:02d}:{el // 60 % 60:02d}:{el % 60:02d}"
+    return (
+        f"U {si(u, 'V')}  I {si(i, 'A')}  P {si(p, 'W')}  [{RANGES.get(rng, '?')} range]  "
+        f"Q {si(ah, 'Ah')}  E {si(wh, 'Wh')}  t {hms}\n"
+        f"UART {'Grove' if target else 'XIAO'} {baud} Bd  RX {rx} B  TX {tx} B  "
+        f"flags {','.join(tags) or '-'}  uptime {up / 1000:.0f} s" + hint
+    )
+
+
+def autobaud(dev: usb.core.Device) -> int:
+    dev.ctrl_transfer(REQ_IN, AUTOBAUD, 1, 0, 5)
+    for _ in range(30):
+        time.sleep(0.25)
+        state, measured = struct.unpack(
+            "<BI", bytes(dev.ctrl_transfer(REQ_IN, AUTOBAUD, 0, 0, 5))
+        )
+        if state != 1:
+            break
+    if state == 2:
+        print(f"detected ~{measured} Bd, UART set to {status_baud(dev)} Bd")
+        return 0
+    print(
+        f"auto-baud failed (measured {measured} Bd; does the target send data?)",
+        file=sys.stderr,
+    )
+    return 1
+
+
+def status_baud(dev: usb.core.Device) -> int:
+    return int(
+        struct.unpack(
+            STATUS_FMT, bytes(dev.ctrl_transfer(REQ_IN, GET_STATUS, 0, 0, 64))
+        )[4]
+    )
+
+
+def log_line(dev: usb.core.Device, back: int) -> tuple[int, int, int, str] | None:
+    try:
+        raw = bytes(dev.ctrl_transfer(REQ_IN, GET_LOG, back & 0xFFFF, back >> 16, 128))
+    except usb.core.USBError:
+        return None  # past the oldest line
+    seq, t_ms, flags, n = struct.unpack_from("<IIBB", raw)
+    return seq, t_ms, flags, raw[10 : 10 + n].decode("ascii", "replace")
+
+
+def log(dev: usb.core.Device, args: argparse.Namespace) -> int:
+    """Print the scrollback; with --ts the device time (ms since boot) becomes local wall time."""
+    up_ms = struct.unpack(
+        STATUS_FMT, bytes(dev.ctrl_transfer(REQ_IN, GET_STATUS, 0, 0, 64))
+    )[13]
+    boot = time.time() - up_ms / 1000
+
+    def show(t_ms: int, flags: int, text: str) -> None:
+        if args.ts:
+            ts = time.strftime("%H:%M:%S", time.localtime(boot + t_ms / 1000))
+            prefix = f"{ts}.{t_ms % 1000:03d} " if not flags & 1 else " " * 13
+            print(prefix + text, flush=True)
+        else:
+            print(text, flush=True)
+
+    lines = []
+    for back in range(args.n):
+        line = log_line(dev, back)
+        if line is None:
+            break
+        lines.append(line)
+    last_seq = -1
+    for seq, t_ms, flags, text in reversed(lines[1:] if args.follow else lines):
+        show(t_ms, flags, text)
+        last_seq = seq
+    while (
+        args.follow
+    ):  # newest line may still be open: print a line once the next one starts
+        time.sleep(0.2)
+        new = []
+        back = 1
+        while (line := log_line(dev, back)) is not None and line[0] > last_seq:
+            new.append(line)
+            back += 1
+        for seq, t_ms, flags, text in reversed(new):
+            show(t_ms, flags, text)
+            last_seq = seq
+    return 0
+
+
+def png(path: str, w: int, h: int, rgb: bytes, scale: int = 1) -> None:
+    """Minimal PNG writer (8-bit RGB), optional integer upscaling for viewing."""
+    rows = []
+    for y in range(h):
+        row = rgb[y * w * 3 : (y + 1) * w * 3]
+        if scale > 1:
+            row = b"".join(row[i : i + 3] * scale for i in range(0, len(row), 3))
+        rows.extend([b"\0" + row] * scale)
+
+    def chunk(t: bytes, d: bytes) -> bytes:
+        return struct.pack(">I", len(d)) + t + d + struct.pack(">I", zlib.crc32(t + d))
+
+    ihdr = struct.pack(">IIBBBBB", w * scale, h * scale, 8, 2, 0, 0, 0)
+    data = zlib.compress(b"".join(rows), 9)
+    with open(path, "wb") as f:
+        f.write(
+            b"\x89PNG\r\n\x1a\n"
+            + chunk(b"IHDR", ihdr)
+            + chunk(b"IDAT", data)
+            + chunk(b"IEND", b"")
+        )
+
+
+def screenshot(dev: usb.core.Device, args: argparse.Namespace) -> int:
+    try:
+        w, h, raw = read_screen(dev)
+    except RuntimeError as e:
+        sys.exit(f"ERROR: {e}")
+    r = int.from_bytes(bytes(dev.ctrl_transfer(REQ_IN, GET_CORNER, 0, 0, 2)), "little")
+    rgb = bytearray(w * h * 3)
+    for i in range(w * h):
+        x, y = i % w, i // w
+        dx = r - x if x < r else x - (w - 1 - r) if x > w - 1 - r else 0
+        dy = r - y if y < r else y - (h - 1 - r) if y > h - 1 - r else 0
+        if dx > 0 and dy > 0 and dx * dx + dy * dy > r * r:
+            continue  # outside the rounded cut-out (the device's corner mask is not in the snapshot)
+        c = raw[2 * i] | raw[2 * i + 1] << 8
+        rgb[3 * i] = (c >> 11 & 0x1F) * 255 // 31
+        rgb[3 * i + 1] = (c >> 5 & 0x3F) * 255 // 63
+        rgb[3 * i + 2] = (c & 0x1F) * 255 // 31
+    png(args.out, w, h, bytes(rgb), args.scale)
+    print(f"{args.out}: {w}x{h} (x{args.scale})")
+    return 0
+
+
+PIN_FIELDS = ("pin", "nrf", "owner", "role", "dir", "pull", "level")
+
+
+def pins_info(
+    dev: usb.core.Device, refresh: bool = False
+) -> tuple[int | None, list[dict[str, str]]]:
+    """XIAO pin state read over SWD (DM_REQ_PINS): (age in ms or None, one dict per pin)."""
+    raw = bytes(dev.ctrl_transfer(REQ_IN, PINS, int(refresh), 0, 1024)).decode(
+        errors="replace"
+    )
+    age, rows = None, []
+    for line in raw.splitlines():
+        if line.startswith("age_ms="):
+            age = int(line.split("=", 1)[1])
+        elif len(f := line.split()) == len(PIN_FIELDS):
+            rows.append(dict(zip(PIN_FIELDS, f, strict=True)))
+    return age, rows
+
+
+def pins_table(rows: list[dict[str, str]]) -> str:
+    """Aligned table; level as H / L / - (not readable: analog, input disconnected)."""
+    lv = {"1": "H", "0": "L"}
+    out = ["pin  nRF    owner   role  dir  pull  level"]
+    for r in rows:
+        out.append(
+            f"{r['pin']:<4} {r['nrf']:<6} {r['owner']:<7} {r['role']:<5} "
+            f"{r['dir']:<4} {r['pull']:<5} {lv.get(r['level'], '-')}"
+        )
+    return "\n".join(out)
+
+
+def pins_fresh(
+    dev: usb.core.Device, timeout: float = 10.0
+) -> tuple[int | None, list[dict[str, str]]]:
+    """Ask for a new pin read and wait for it: the target task reads within ~250 ms, but only
+    after a running board probe (~6 s for an nRF52) — a fixed wait returned nothing then."""
+    pins_info(dev, refresh=True)
+    t0 = time.monotonic()
+    age: int | None = None
+    rows: list[dict[str, str]] = []
+    while time.monotonic() - t0 < timeout:
+        time.sleep(0.25)
+        age, rows = pins_info(dev)
+        if rows and age is not None and age <= (time.monotonic() - t0) * 1000:
+            break
+    return age, rows
+
+
+def pins(dev: usb.core.Device, args: argparse.Namespace) -> int:
+    while True:
+        age, rows = pins_fresh(dev)
+        if not rows:
+            print(
+                "no pin state: needs a XIAO nRF52840 answering on SWD "
+                "(dmctl board --probe)",
+                file=sys.stderr,
+            )
+            return 1
+        if args.watch:
+            print("\x1b[H\x1b[2J", end="")
+        print(pins_table(rows))
+        print(f"(read over SWD {age} ms ago)" if age is not None else "")
+        if not args.watch:
+            return 0
+        time.sleep(0.5)
+
+
+def board_info(dev: usb.core.Device, probe: bool = False) -> dict[str, str]:
+    """The board in the XIAO socket as identified by the Mate (DM_REQ_TARGET)."""
+    raw = bytes(dev.ctrl_transfer(REQ_IN, TARGET_INFO, int(probe), 0, 512)).decode(
+        errors="replace"
+    )
+    return dict(line.split("=", 1) for line in raw.splitlines() if "=" in line)
+
+
+def board_text(b: dict[str, str]) -> str:
+    """One-line summary: chip and firmware from SWD, else what the UART said."""
+    present = b.get("present") == "1"
+    no_swd = present and b.get("state") == "done" and b.get("swd") == "0"
+    chip = (
+        b.get("chip")
+        or b.get("uart_chip")
+        or ("board present, no SWD" if no_swd else "board present" if present else "")
+    )
+    fw = b.get("firmware") or b.get("uart_firmware") or ""
+    bl = b.get("bootloader") or b.get("uart_bootloader") or ""
+    parts = (chip, fw, f"boot {bl}" if bl else "")
+    return " · ".join(x for x in parts if x) or "no board detected"
+
+
+def board(dev: usb.core.Device, args: argparse.Namespace) -> int:
+    b = board_info(dev, probe=args.probe)
+    if args.probe:
+        for _ in range(60):  # a probe with a flash scan takes a few seconds
+            time.sleep(0.5)
+            b = board_info(dev)
+            if b.get("state") != "probing":
+                break
+    print(board_text(b))
+    if args.verbose:
+        for k, v in b.items():
+            print(f"  {k}: {v}")
+    return 0
+
+
+def uart_send(dev: usb.core.Device, data: bytes) -> None:
+    """Bytes to the target UART (like typing into the CDC port), in DM_UART_TX_MAX chunks."""
+    for off in range(0, len(data), UART_TX_MAX):
+        dev.ctrl_transfer(REQ_OUT, UART_TX, 0, 0, data[off : off + UART_TX_MAX])
+
+
+def read_screen(dev: usb.core.Device) -> tuple[int, int, bytes]:
+    """Capture the display: (width, height, RGB565 LE bytes) without the corner mask."""
+    dev.ctrl_transfer(REQ_IN, SCREENSHOT, 1, 0, 5)
+    for _ in range(40):
+        time.sleep(0.05)
+        ready, w, h = struct.unpack(
+            "<BHH", bytes(dev.ctrl_transfer(REQ_IN, SCREENSHOT, 0, 0, 5))
+        )
+        if ready:
+            break
+    else:
+        raise RuntimeError("screenshot not ready")
+    raw = bytearray()
+    while len(raw) < w * h * 2:
+        off = len(raw)
+        raw += bytes(
+            dev.ctrl_transfer(REQ_IN, SCREEN_READ, off & 0xFFFF, off >> 16, 4096)
+        )
+    return w, h, bytes(raw)
+
+
+def port_info(
+    dev: usb.core.Device,
+    mode: str | None = None,
+    io: str = "levels",
+    role: str = "master",
+) -> dict[str, str]:
+    """The bridge pins' mode (DM_REQ_PORT); with `mode` set it first (the Mate falls back to what
+    the port allows: XIAO has UART and IO levels only)."""
+    w_value = 0xFFFF if mode is None else PORT_MODES.index(mode)
+    w_index = IO_TYPES.index(io) | I2C_ROLES.index(role) << 8
+    raw = bytes(dev.ctrl_transfer(REQ_IN, PORT, w_value, w_index, 5))
+    if len(raw) < 3:
+        return {
+            "mode": "uart",
+            "io": "levels",
+            "port": "?",
+            "role": "master",
+            "pullups": "off",
+        }
+    return {
+        "mode": PORT_MODES[raw[0] % len(PORT_MODES)],
+        "io": IO_TYPES[raw[1] % len(IO_TYPES)],
+        "port": "grove" if raw[2] else "xiao",
+        "role": I2C_ROLES[raw[3] % len(I2C_ROLES)] if len(raw) > 3 else "master",
+        "pullups": "on" if len(raw) > 4 and raw[4] else "off",
+    }
+
+
+def pullups(dev: usb.core.Device, on: bool | None = None) -> bool:
+    """The Mate's internal pull-ups on the XIAO port's D6 / D7 in I2C / IO (DM_REQ_PULLUP); with
+    `on` set them first. True when in effect (never on Grove or in UART)."""
+    raw = bytes(
+        dev.ctrl_transfer(REQ_IN, PULLUP, 0xFFFF if on is None else int(on), 0, 1)
+    )
+    return bool(raw and raw[0])
+
+
+def port_live(dev: usb.core.Device) -> str:
+    """The port's live view (DM_REQ_PORT_LIVE): I2C devices with readings, IO values."""
+    return bytes(dev.ctrl_transfer(REQ_IN, PORT_LIVE, 0, 0, 512)).decode(
+        errors="replace"
+    )
+
+
+def i2c_xfer(
+    dev: usb.core.Device, addr: int, write: bytes = b"", nread: int = 0
+) -> tuple[str, bytes]:
+    """A raw transaction on the Grove I2C bus (I2C mode): (status, bytes read)."""
+    if not (0 <= addr <= 0x7F and len(write) <= I2C_MAX and 0 <= nread <= I2C_MAX):
+        raise ValueError("address 0x00-0x7F, at most 32 bytes each way")
+    seq = bytes(dev.ctrl_transfer(REQ_IN, I2C_RESULT, 0, 0, 3 + I2C_MAX))[0]
+    dev.ctrl_transfer(REQ_OUT, I2C, 0, 0, bytes([addr, nread]) + write)
+    for _ in range(100):  # the port task runs it between its scans
+        r = bytes(dev.ctrl_transfer(REQ_IN, I2C_RESULT, 0, 0, 3 + I2C_MAX))
+        if r[0] != seq and r[1] != 0xFF:
+            status = I2C_STATUS[r[1]] if r[1] < len(I2C_STATUS) else f"error {r[1]}"
+            return status, r[3 : 3 + r[2]]
+        time.sleep(0.02)
+    raise TimeoutError("no I2C result")
+
+
+def ensure_i2c(dev: usb.core.Device) -> bool:
+    """Switch the port to I2C (Grove) if needed; False if the port does not allow it."""
+    p = port_info(dev)
+    if p["mode"] == "i2c" and p["role"] == "master":
+        return True
+    if p["port"] != "grove":
+        dev.ctrl_transfer(REQ_OUT, SET_TARGET, 1, 0)
+    p = port_info(dev, "i2c", role="master")
+    print("port: Grove I2C master", file=sys.stderr)
+    time.sleep(1.5)  # the first scan
+    return p["mode"] == "i2c" and p["role"] == "master"
+
+
+def i2c(dev: usb.core.Device, args: argparse.Namespace) -> int:
+    if args.op == "device":  # emulate a device on the port's bus (XIAO: owner-approved)
+        kind = (args.addr if args.addr != "0" else "ds3231").lower()
+        if kind not in EMU_KINDS:
+            print(f"device: one of {', '.join(EMU_KINDS)}", file=sys.stderr)
+            return 2
+        p = port_info(dev, "i2c", role="device")
+        unix = int(time.time()) if kind == "ds3231" else 0
+        rh = args.rh if args.rh is not None else -1.0
+        dev.ctrl_transfer(
+            REQ_OUT,
+            EMU,
+            0,
+            0,
+            struct.pack("<BIff", EMU_KINDS.index(kind), unix, args.temp, rh),
+        )
+        time.sleep(0.3)
+        print(f"{p['port']}: emulating {kind}")
+        print(port_live(dev).rstrip())
+        return 0
+    if args.op == "sniff":  # on the current port (XIAO D6/D7: the target's own bus)
+        p = port_info(dev, "i2c", role="sniff")
+        print(
+            f"sniffing I2C on {p['port']} (lines in the log: dmctl log)",
+            file=sys.stderr,
+        )
+        return 0
+    if not ensure_i2c(dev):
+        print("could not switch the port to I2C", file=sys.stderr)
+        return 1
+    if args.op == "scan":
+        print(port_live(dev).rstrip())
+        return 0
+    addr = int(args.addr, 0)
+    vals = [int(v, 0) for v in args.bytes]
+    if args.op == "read":  # read ADDR [REG] N
+        if not vals:
+            print("i2c read ADDR [REG] N", file=sys.stderr)
+            return 2
+        status, data = i2c_xfer(dev, addr, bytes(vals[:-1]), vals[-1])
+    else:
+        status, data = i2c_xfer(dev, addr, bytes(vals), 0)
+    print(status + ("" if not data else ": " + " ".join(f"{b:02x}" for b in data)))
+    return 0 if status == "ok" else 1
+
+
+def io(dev: usb.core.Device, args: argparse.Namespace) -> int:
+    """IO mode of the port: levels (also XIAO D6/D7), dht, ultrasonic, output (Grove)."""
+    p = port_info(dev, "io", args.type)
+    if p["io"] != args.type:
+        print(
+            f"{p['port']}: only IO levels here (Grove for {args.type})", file=sys.stderr
+        )
+        return 1
+    if args.set is not None:
+        if args.type != "output":
+            print("--set needs the output type", file=sys.stderr)
+            return 2
+        dev.ctrl_transfer(REQ_OUT, IO_OUT, args.set, 0)
+    while True:
+        time.sleep(2.2 if args.type == "dht" else 1.1)
+        if args.watch:
+            print("\x1b[H\x1b[2J", end="")
+        print(port_live(dev).rstrip())
+        if not args.watch:
+            return 0
+
+
+def la_status(dev: usb.core.Device, arm: str | None = None, ms: int = 0) -> dict:
+    """The logic analyzer (DM_REQ_LA); with `arm` start a capture of `ms` (0 = all memory)."""
+    w_value, w_index = 0, 0
+    if arm is not None:
+        blocks = 0 if ms <= 0 else max(2, -(-ms * 1000 // 16384))  # 4 MS/s = 1000 B/ms
+        w_value, w_index = 1, LA_TRIGGERS.index(arm) | min(blocks, 32) << 8
+    raw = bytes(dev.ctrl_transfer(REQ_IN, LA, w_value, w_index, 22))
+    st, trig, n, at, rate, block, cap = struct.unpack(LA_FMT, raw[:22])
+    return {
+        "state": ("idle", "armed", "capturing", "done")[st & 3],
+        "trigger": LA_TRIGGERS[trig % len(LA_TRIGGERS)],
+        "len": n,
+        "trig": at,
+        "rate": rate,
+        "block": block,
+        "cap": cap,
+    }
+
+
+def la_read(dev: usb.core.Device, n: int) -> bytes:
+    out = bytearray()
+    while len(out) < n:
+        off = len(out)
+        chunk = dev.ctrl_transfer(
+            REQ_IN, LA_READ, off & 0xFFFF, off >> 16, min(4096, n - off)
+        )
+        out += bytes(chunk)
+    return bytes(out)
+
+
+def la_samples(data: bytes) -> list[int]:
+    """Packed capture → one 2-bit sample per entry (bit 1 = pin 2, bit 0 = pin 1)."""
+    return [(b >> k) & 3 for b in data for k in (6, 4, 2, 0)]
+
+
+def la_vcd(samples: list[int], rate: int, names: tuple[str, str]) -> str:
+    """A VCD file (PulseView, GTKWave) with the value changes of both pins."""
+    ns = 1_000_000_000 // rate
+    out = [
+        "$timescale 1 ns $end",
+        "$scope module mate $end",
+        f"$var wire 1 ! {names[0]} $end",
+        f'$var wire 1 " {names[1]} $end',
+        "$upscope $end",
+        "$enddefinitions $end",
+    ]
+    prev = -1
+    for i, s in enumerate(samples):
+        if s != prev:
+            out.append(f"#{i * ns}")
+            if prev < 0 or (s ^ prev) & 1:
+                out.append(f"{s & 1}!")
+            if prev < 0 or (s ^ prev) & 2:
+                out.append(f'{s >> 1}"')
+            prev = s
+    out.append(f"#{len(samples) * ns}")
+    return "\n".join(out) + "\n"
+
+
+def la_i2c(
+    samples: list[int], rate: int, block_samples: int
+) -> list[tuple[float, str]]:
+    """I2C transactions in a capture (pin 1 = SCL, pin 2 = SDA): (time in µs, text). A block
+    boundary (the sampler's gap) drops a transaction in flight, like the firmware's sniffer."""
+    out: list[tuple[float, str]] = []
+    prev, active, bits, byte, addr_phase, txt, t0 = 3, False, 0, 0, True, "", 0.0
+    for i, cur in enumerate(samples):
+        if block_samples and i % block_samples == 0:
+            active, prev, txt = False, 3, ""
+        scl0, sda0, scl1, sda1 = prev & 1, prev >> 1, cur & 1, cur >> 1
+        if scl0 and scl1 and sda0 and not sda1:  # START / repeated START
+            if active and txt:
+                txt += " |"
+            else:
+                txt, t0 = "", i * 1e6 / rate
+            active, bits, byte, addr_phase = True, 0, 0, True
+        elif scl0 and scl1 and not sda0 and sda1:  # STOP
+            if active and txt:
+                out.append((t0, txt.strip()))
+            active, txt = False, ""
+        elif active and not scl0 and scl1:  # a clock: the bit
+            if bits < 8:
+                byte, bits = byte << 1 | sda1, bits + 1
+            else:
+                if addr_phase:
+                    txt += f"0x{byte >> 1:02X}" if not txt else ""
+                    txt += (" R" if byte & 1 else " W") + ("" if not sda1 else " NACK")
+                    addr_phase = False
+                else:
+                    txt += f" {byte:02X}"
+                bits, byte = 0, 0
+        prev = cur
+    return out
+
+
+def la(dev: usb.core.Device, args: argparse.Namespace) -> int:
+    st = la_status(dev, args.trigger, args.ms)
+    for _ in range(int(args.timeout / 0.1)):
+        if st["state"] == "done":
+            break
+        time.sleep(0.1)
+        st = la_status(dev)
+    if st["state"] != "done":
+        print(
+            f"no capture ({st['state']}): no {args.trigger} on the pins?",
+            file=sys.stderr,
+        )
+        return 1
+    samples = la_samples(la_read(dev, st["len"]))
+    p = port_info(dev)
+    if p["mode"] == "i2c" or args.i2c:
+        names = ("SCL", "SDA")
+    else:
+        names = ("pin1", "pin2") if p["port"] == "grove" else ("D6", "D7")
+    rate = st["rate"]
+    print(
+        f"{len(samples)} samples at {rate / 1e6:g} MS/s = {len(samples) / rate * 1e3:.1f} ms, "
+        f"trigger at {st['trig'] / rate * 1e6:.1f} µs; {p['port']} {names[0]} / {names[1]}; "
+        f"a short gap every {st['block'] * 4 / rate * 1e3:g} ms"
+    )
+    if args.output:
+        Path(args.output).write_text(la_vcd(samples, rate, names))
+        print(f"→ {args.output} (PulseView: File → Import Value Change Dump)")
+    if args.i2c:
+        for t, text in la_i2c(samples, rate, st["block"] * 4):
+            print(f"{t / 1000:10.3f} ms  {text}")
+    return 0
+
+
+def web_status(dev: usb.core.Device) -> dict:
+    """/api/status for the Web UI, assembled from USB vendor requests."""
+    raw = bytes(dev.ctrl_transfer(REQ_IN, GET_STATUS, 0, 0, 64))
+    _v, target, rng, flags, baud, u, i, p, ah, wh, el, rx, tx, up = struct.unpack(
+        STATUS_FMT, raw
+    )
+    sm = bytes(dev.ctrl_transfer(REQ_IN, GET_SAMPLER, 0, 0, 64))
+    rate, _a, errs, _sw, _bl, wmin, wmax = struct.unpack_from("<IIIIIff", sm)
+    iavg, imin, imax, pmax = struct.unpack(
+        "<ffff", bytes(dev.ctrl_transfer(REQ_IN, STATS, 0, 0, 16))
+    )
+    ab = struct.unpack("<BI", bytes(dev.ctrl_transfer(REQ_IN, AUTOBAUD, 0, 0, 5)))
+    heap = struct.unpack("<IIII", bytes(dev.ctrl_transfer(REQ_IN, GET_HEAP, 0, 0, 16)))
+    return {
+        "version": bytes(dev.ctrl_transfer(REQ_IN, GET_VERSION, 0, 0, 64)).decode(),
+        "uptime_s": up // 1000,
+        "ina": bool(flags & 1),
+        "calib": bool(flags & 2),
+        "raw": bool(flags & 8),
+        "range": rng,
+        "U": u,
+        "I": i,
+        "P": p,
+        "I_win_min": wmin,
+        "I_win_max": wmax,
+        "rate": rate,
+        "i2c_errors": errs,
+        "stats": {
+            "Q_Ah": ah,
+            "E_Wh": wh,
+            "I_avg": iavg,
+            "I_min": imin,
+            "I_max": imax,
+            "P_max": pmax,
+            "t_s": el,
+        },
+        "uart": {
+            "target": "grove" if target else "xiao",
+            "baud": baud,
+            "rx": rx,
+            "tx": tx,
+            "pc_open": bool(flags & 4),
+            "autobaud": ab[0],
+            "autobaud_measured": ab[1],
+        },
+        "port": (pi := port_info(dev))
+        | {"live": port_live(dev) if pi["mode"] != "uart" else ""},
+        "board": {
+            "summary": board_text(b := board_info(dev)),
+            "chip": b.get("chip", ""),
+            "firmware": b.get("firmware", ""),
+            "uart_chip": b.get("uart_chip", ""),
+            "uart_firmware": b.get("uart_firmware", ""),
+            "bootloader": b.get("bootloader") or b.get("uart_bootloader") or "",
+            "present": b.get("present") == "1",
+            "state": b.get("state", ""),
+            "idcode": b.get("idcode", ""),
+            "deviceid": b.get("deviceid", ""),
+        },
+        "last_reset": RESET_REASONS.get(
+            r := struct.unpack("<II", bytes(dev.ctrl_transfer(REQ_IN, DIAG, 0, 0, 8)))[
+                0
+            ],
+            str(r),
+        ),
+        "backlight": bytes(dev.ctrl_transfer(REQ_IN, BACKLIGHT, 0, 0, 1))[0],
+        "corner_r": int.from_bytes(
+            bytes(dev.ctrl_transfer(REQ_IN, GET_CORNER, 0, 0, 2)), "little"
+        ),
+        "heap_internal": heap[0],
+    }
+
+
+def web_log(dev: usb.core.Device, after: int, max_n: int) -> dict:
+    lines = []
+    for back in range(max_n):
+        line = log_line(dev, back)
+        if line is None or line[0] <= after:
+            break
+        lines.append(line)
+    up_ms = struct.unpack(
+        STATUS_FMT, bytes(dev.ctrl_transfer(REQ_IN, GET_STATUS, 0, 0, 64))
+    )[13]
+    # Over USB the open-line state is unknown: treat the newest line as open so the page
+    # re-fetches it until the next one starts (same effect as the firmware's flag).
+    return {
+        "lines": [
+            {
+                "seq": seq,
+                "t_ms": t_ms,
+                "cont": bool(flags & 1),
+                "open": k == 0,
+                "text": text,
+            }
+            for k, (seq, t_ms, flags, text) in reversed(list(enumerate(lines)))
+        ],
+        "uptime_ms": up_ms,
+    }
+
+
+WEB_BODY_MAX = 16 * UART_TX_MAX  # a console line, generously
+
+
+def int_param(q: dict[str, str], key: str, default: int, lo: int, hi: int) -> int:
+    """Integer query parameter within [lo, hi]; ValueError (→ HTTP 400) otherwise."""
+    v = int(q.get(key, default))
+    if not lo <= v <= hi:
+        raise ValueError(f"{key} must be {lo}..{hi}")
+    return v
+
+
+def choice(q: dict[str, str], key: str, allowed: tuple[str, ...]) -> str | None:
+    """Optional query parameter from a fixed set; ValueError (→ HTTP 400) otherwise."""
+    v = q.get(key)
+    if v is not None and v not in allowed:
+        raise ValueError(f"{key} must be one of {', '.join(allowed)}")
+    return v
+
+
+class MateMissing(Exception):
+    pass
+
+
+# What a Mate that is unplugged, resetting or being reflashed raises: the clients (Web UI, TUI)
+# show it as offline and find the device again on the next request.
+LINK_ERRORS = (MateMissing, usb.core.USBError, ValueError, struct.error, OSError)
+
+
+class MateLink:
+    """The Mate for the web server and the TUI: found lazily, dropped on a USB error and found
+    again on the next request, so a reflash or a replugged cable does not need a restart.
+    call() serializes all device access (the TUI polls and acts from different threads)."""
+
+    def __init__(self, connect: Callable[[], Any]) -> None:
+        self.connect = connect
+        self.dev: Any = None
+        self.lock = threading.RLock()
+
+    def call(self, fn: Callable[[Any], Any]) -> Any:
+        """fn(dev) under the lock; a USB error drops the device (found again next time)."""
+        with self.lock:
+            try:
+                return fn(self.get())
+            except (usb.core.USBError, ValueError, struct.error):
+                # also a device half-way through a reset (no string descriptors, short replies)
+                self.drop()
+                raise
+
+    def get(self) -> Any:
+        if self.dev is None:
+            self.dev = self.connect()
+            if self.dev is None:
+                raise MateMissing("Mate not connected")
+        return self.dev
+
+    def drop(self) -> None:
+        with self.lock:
+            self._drop()
+
+    def _drop(self) -> None:
+        if self.dev is not None:
+            with contextlib.suppress(Exception):
+                usb.util.dispose_resources(self.dev)
+        self.dev = None
+
+
+class WebServer(http.server.HTTPServer):
+    """One request at a time (the USB device is not shared between threads)."""
+
+    def handle_error(self, request: Any, client_address: Any) -> None:
+        exc = sys.exc_info()[1]
+        if isinstance(exc, (ConnectionError, TimeoutError)):
+            return  # the browser closed the connection (reload, closed tab): not an error
+        print(f"web: {type(exc).__name__}: {exc}", file=sys.stderr)
+
+
+def make_web_server(
+    connect: Callable[[], Any], bind: str = "127.0.0.1", port: int = 8080
+) -> WebServer:
+    """The Web UI server: tools/web/index.html (re-read per request) and its API
+    (/api/status|chart|log|screen, POST /api/set|uart) mapped to USB vendor requests."""
+    page = Path(__file__).resolve().parent / "web/index.html"
+    link = MateLink(connect)
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, fmt: str, *a: object) -> None:  # quiet
+            pass
+
+        def reply(self, body: bytes, ctype: str, code: int = 200) -> None:
+            self.send_response(code)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(body)
+
+        def guarded(self, fn: Callable[[Any, dict[str, str]], None]) -> None:
+            url = urllib.parse.urlsplit(self.path)
+            q = dict(urllib.parse.parse_qsl(url.query))
+            try:
+                fn(url.path, q)
+            except MateMissing as e:
+                self.reply(f"{e}\n".encode(), "text/plain", 503)
+            except usb.core.USBError as e:
+                link.drop()  # unplugged / reflashed: find it again on the next request
+                self.reply(f"USB: {e}\n".encode(), "text/plain", 503)
+            except (RuntimeError, ValueError) as e:
+                self.reply(f"{e}\n".encode(), "text/plain", 400)
+
+        def do_GET(self) -> None:
+            self.guarded(self.get)
+
+        def do_POST(self) -> None:
+            self.guarded(self.post)
+
+        def get(self, path: str, q: dict[str, str]) -> None:
+            if path == "/":
+                self.reply(page.read_bytes(), "text/html; charset=utf-8")
+                return
+            if not path.startswith("/api/"):
+                self.reply(b"not found\n", "text/plain", 404)
+                return
+            dev = link.get()
+            if path == "/api/status":
+                self.reply(json.dumps(web_status(dev)).encode(), "application/json")
+            elif path == "/api/chart":
+                tb = int_param(q, "tb", 0, 0, 3)
+                body = bytes(dev.ctrl_transfer(REQ_IN, CHART, tb, 0, 4096))
+                self.reply(body, "application/octet-stream")
+            elif path == "/api/log":
+                lines = web_log(
+                    dev, int(q.get("after", -1)), min(int(q.get("max", 100)), 200)
+                )
+                self.reply(json.dumps(lines).encode(), "application/json")
+            elif (
+                path == "/api/la"
+            ):  # the logic analyzer: status, ?arm=edge|start|now&ms=N
+                arm = choice(q, "arm", LA_TRIGGERS)
+                st = la_status(dev, arm, int_param(q, "ms", 0, 0, 1000))
+                self.reply(json.dumps(st).encode(), "application/json")
+            elif path == "/api/la/data":
+                n = la_status(dev)["len"]
+                self.reply(la_read(dev, n), "application/octet-stream")
+            elif path == "/api/pins":
+                # SWD reads: the target's debug domain wakes briefly
+                age, rows = pins_fresh(dev)
+                self.reply(
+                    json.dumps({"age_ms": age, "pins": rows}).encode(),
+                    "application/json",
+                )
+            elif path == "/api/screen":
+                w, h, raw = read_screen(dev)
+                r = int.from_bytes(
+                    bytes(dev.ctrl_transfer(REQ_IN, GET_CORNER, 0, 0, 2)), "little"
+                )
+                self.reply(
+                    struct.pack("<HHH", w, h, r) + raw, "application/octet-stream"
+                )
+            else:
+                self.reply(b"not found\n", "text/plain", 404)
+
+        def post(self, path: str, q: dict[str, str]) -> None:
+            n = int(self.headers.get("Content-Length", 0) or 0)
+            if not 0 <= n <= WEB_BODY_MAX:
+                self.close_connection = (
+                    True  # the body is not read: do not reuse the socket
+                )
+                self.reply(b"body too large\n", "text/plain", 413)
+                return
+            body = self.rfile.read(n) if n else b""
+            if path not in ("/api/uart", "/api/set"):
+                self.reply(b"not found\n", "text/plain", 404)
+                return
+            # Validate everything before touching the device (a bad value → 400, not a STALL).
+            choice(q, "target", ("grove", "xiao"))
+            choice(q, "mode", PORT_MODES)
+            choice(q, "io", IO_TYPES)
+            choice(q, "role", I2C_ROLES)
+            choice(q, "emu", EMU_KINDS)
+            emu_t = float(q.get("t", 22.0))
+            emu_rh = float(q.get("rh", -1.0))
+            if not (-40 <= emu_t <= 85 and (emu_rh == -1.0 or 0 <= emu_rh <= 100)):
+                raise ValueError("t must be -40..85 °C, rh 0..100 %")
+            choice(q, "out", ("0", "1"))
+            choice(q, "pullups", ("0", "1"))
+            choice(q, "comp", ("raw", "stock"))
+            eol = EOL[choice(q, "eol", tuple(EOL)) or "lf"]
+            baud = (
+                None
+                if q.get("baud", "auto") == "auto"
+                else int_param(q, "baud", 0, 300, 5_000_000)
+            )
+            backlight = (
+                int_param(q, "backlight", 100, 5, 100) if "backlight" in q else None
+            )
+            dev = link.get()
+            if path == "/api/uart":
+                uart_send(dev, body + eol)
+            else:
+                if "target" in q:
+                    dev.ctrl_transfer(
+                        REQ_OUT, SET_TARGET, int(q["target"] == "grove"), 0
+                    )
+                if "mode" in q:
+                    port_info(
+                        dev, q["mode"], q.get("io", "levels"), q.get("role", "master")
+                    )
+                if "emu" in q:  # the emulated I2C device; a DS3231 gets this PC's time
+                    kind = q["emu"]
+                    unix = int(time.time()) if kind == "ds3231" else 0
+                    dev.ctrl_transfer(
+                        REQ_OUT,
+                        EMU,
+                        0,
+                        0,
+                        struct.pack(
+                            "<BIff", EMU_KINDS.index(kind), unix, emu_t, emu_rh
+                        ),
+                    )
+                if "probe" in q:  # identify the board in the socket again
+                    dev.ctrl_transfer(REQ_IN, TARGET_INFO, 1, 0, 512)
+                if "out" in q:
+                    dev.ctrl_transfer(REQ_OUT, IO_OUT, int(q["out"]), 0)
+                if "pullups" in q:
+                    pullups(dev, q["pullups"] == "1")
+                if q.get("baud") == "auto":
+                    dev.ctrl_transfer(REQ_IN, AUTOBAUD, 1, 0, 5)
+                elif baud is not None:
+                    dev.ctrl_transfer(REQ_OUT, SET_BAUD, baud & 0xFFFF, baud >> 16)
+                if "reset" in q:
+                    dev.ctrl_transfer(REQ_OUT, RESET_STATS, 0, 0)
+                if "comp" in q:
+                    dev.ctrl_transfer(REQ_OUT, COMP, int(q["comp"] == "raw"), 0)
+                if backlight is not None:
+                    dev.ctrl_transfer(REQ_IN, BACKLIGHT, backlight, 0, 1)
+            self.reply(b"OK\n", "text/plain")
+
+    return WebServer((bind, port), Handler)
+
+
+def web(args: argparse.Namespace) -> int:
+    def connect() -> usb.core.Device | None:
+        devs = find_all(args.serial)
+        return devs[0] if len(devs) == 1 else None
+
+    srv = make_web_server(connect, args.bind, args.port)
+    print(f"Web UI over USB: http://{args.bind}:{args.port}/  (Ctrl+C to stop)")
+    with contextlib.suppress(KeyboardInterrupt):
+        srv.serve_forever()
+    return 0
+
+
+def plot(dev: usb.core.Device, args: argparse.Namespace) -> int:
+    """Record the stream into a CSV and render it with tools/dmplot.py."""
+    with tempfile.TemporaryDirectory() as tmp:
+        csv = args.csv or os.path.join(tmp, "stream.csv")
+        rec = argparse.Namespace(
+            csv=csv, plot=False, decimate=1, duration=args.duration
+        )
+        rc = stream(dev, rec)
+        out = args.out or time.strftime("mate-%Y%m%d-%H%M%S.png")
+        cmd = [str(Path(__file__).with_name("dmplot.py")), csv, "-o", out]
+        if args.title:
+            cmd += ["--title", args.title]
+        return subprocess.run(cmd, check=False).returncode or rc
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
+    ap.add_argument("--serial", help="USB serial number (MAC) of a specific Mate")
+    sub = ap.add_subparsers(dest="cmd")
+    st = sub.add_parser("status")
+    st.add_argument("--watch", type=float, metavar="S", help="repeat every S seconds")
+    sub.add_parser("version")
+    sub.add_parser("diag", help="reason of the last reset + a firmware breadcrumb")
+    lap = sub.add_parser("la", help="logic analyzer on the port's two pins (any mode)")
+    lap.add_argument("--trigger", default="edge", choices=LA_TRIGGERS)
+    lap.add_argument("--ms", type=int, default=0, help="length (0 = all memory, 0.5 s)")
+    lap.add_argument(
+        "--timeout", type=float, default=10.0, help="s to wait for the trigger"
+    )
+    lap.add_argument("-o", "--output", help="write a VCD file")
+    lap.add_argument(
+        "--i2c", action="store_true", help="decode I2C (pin 1 SCL, pin 2 SDA)"
+    )
+    iop = sub.add_parser("io", help="IO mode: levels, DHT, ultrasonic, output")
+    iop.add_argument("type", nargs="?", default="levels", choices=IO_TYPES)
+    iop.add_argument("--set", type=int, choices=(0, 1), help="output: pin 1 low / high")
+    iop.add_argument("--watch", action="store_true", help="refresh continuously")
+    ic = sub.add_parser("i2c", help="Grove I2C: scan / raw read / write")
+    ic.add_argument("op", choices=("scan", "read", "write", "sniff", "device"))
+    ic.add_argument("addr", nargs="?", default="0", help="7-bit address (read / write)")
+    ic.add_argument("bytes", nargs="*", help="read: [REG…] N; write: bytes")
+    ic.add_argument("--temp", type=float, default=22.0, help="device aht20: °C")
+    ic.add_argument("--rh", type=float, help="device aht20: %% RH")
+    po = sub.add_parser("port", help="mode of the bridge pins: UART, I2C (Grove), IO")
+    po.add_argument("mode", nargs="?", choices=PORT_MODES)
+    po.add_argument("--type", default="levels", choices=IO_TYPES, help="IO mode")
+    po.add_argument("--role", default="master", choices=I2C_ROLES, help="I2C mode")
+    po.add_argument(
+        "--pullups",
+        choices=("on", "off"),
+        help="XIAO port, I2C / IO: the Mate's internal pull-ups on D6 / D7 (~45 kΩ)",
+    )
+    tg = sub.add_parser("target")
+    tg.add_argument("which", choices=["grove", "xiao"])
+    bd = sub.add_parser("baud")
+    bd.add_argument("rate", help='Bd or "auto"')
+    cp = sub.add_parser(
+        "comp", help="current conversion: stock compensation or raw INA228"
+    )
+    cp.add_argument("mode", choices=["stock", "raw"])
+    lb = sub.add_parser(
+        "loopback", help="UART TX→RX loopback inside the Mate (self-test)"
+    )
+    lb.add_argument("state", choices=["on", "off"])
+    pr = sub.add_parser(
+        "press", help="remote wheel / button: cw ccw click long (several allowed)"
+    )
+    pr.add_argument("events", nargs="+", choices=list(EVENTS))
+    ss = sub.add_parser("screenshot", help="save the display as PNG")
+    ss.add_argument("out", nargs="?", default="screenshot.png")
+    ss.add_argument("--scale", type=int, default=2, help="integer upscale (default 2)")
+    lg = sub.add_parser("log", help="UART scrollback (history kept on the Mate)")
+    lg.add_argument("-n", type=int, default=50, help="lines (default 50)")
+    lg.add_argument("--ts", action="store_true", help="prefix lines with local time")
+    lg.add_argument(
+        "-f", "--follow", action="store_true", help="keep printing new lines"
+    )
+    sub.add_parser("reset-stats")
+    sub.add_parser("monitor")
+    sub.add_parser("bootloader")
+    pt = sub.add_parser("pattern")
+    pt.add_argument("radius", type=int)
+    pt.add_argument("inset", type=int, nargs="?", default=0)
+    ir = sub.add_parser("ina-read", help="raw INA228 register (diagnostics, read-only)")
+    ir.add_argument("reg", type=lambda x: int(x, 0))
+    ir.add_argument("nbytes", type=int, nargs="?", default=3)
+    sm = sub.add_parser("stream", help="raw sample stream (bulk IN 0x84)")
+    sm.add_argument("--csv", metavar="FILE", help="write every sample to a CSV file")
+    sm.add_argument(
+        "--plot",
+        action="store_true",
+        help='print "current_mA,voltage_V" lines to stdout',
+    )
+    sm.add_argument(
+        "--decimate", type=int, default=1, metavar="N", help="--plot: every N-th sample"
+    )
+    sm.add_argument("--duration", type=float, metavar="S", help="stop after S seconds")
+    pl = sub.add_parser("plot", help="record the stream and render a PNG")
+    pl.add_argument(
+        "--duration", type=float, default=10, metavar="S", help="seconds (default 10)"
+    )
+    pl.add_argument("-o", "--out", help="PNG (default mate-<date>-<time>.png)")
+    pl.add_argument("--csv", metavar="FILE", help="also keep the samples as CSV")
+    pl.add_argument("--title", help="plot title")
+    sub.add_parser("tui", help="full-screen terminal UI (tools/dmtui.py)")
+    bo = sub.add_parser("board", help="the board in the XIAO socket: chip and firmware")
+    bo.add_argument("--probe", action="store_true", help="probe it now over SWD")
+    bo.add_argument("-v", "--verbose", action="store_true", help="all fields")
+    pi = sub.add_parser("pins", help="XIAO nRF52840 pin state over SWD")
+    pi.add_argument("--watch", action="store_true", help="refresh every second")
+    sd = sub.add_parser("send", help="send a line to the target UART (console)")
+    sd.add_argument("text", help="text to send")
+    sd.add_argument(
+        "--eol", choices=list(EOL), default="lf", help="line ending (default lf)"
+    )
+    wb = sub.add_parser("web", help="serve the Web UI locally over USB")
+    wb.add_argument("--port", type=int, default=8080)
+    wb.add_argument(
+        "--bind", default="127.0.0.1", help="address (default localhost only)"
+    )
+    bl = sub.add_parser("backlight", help="display backlight in %% (saved in the Mate)")
+    bl.add_argument("percent", type=int, nargs="?", help="5-100; no value = print")
+    vw = sub.add_parser(
+        "view", help="show a Power page view, the board page or the menu"
+    )
+    vw.add_argument("which", choices=list(VIEWS))
+    vw.add_argument(
+        "timebase", type=int, nargs="?", help="graph: 0=2.4 s 1=12 s 2=60 s 3=5 min"
+    )
+    cr = sub.add_parser("corner")
+    cr.add_argument(
+        "radius", type=int, nargs="?", help="no value = print the current one"
+    )
+    args = ap.parse_args()
+    cmd = args.cmd or "status"
+    if cmd == "web":
+        return web(args)  # finds (and re-finds) the Mate itself
+    if cmd == "tui":  # likewise: starts without a Mate and waits for it
+        tui = [str(Path(__file__).with_name("dmtui.py"))]
+        return subprocess.run(
+            tui + (["--serial", args.serial] if args.serial else []), check=False
+        ).returncode
+    dev = find(args.serial)
+
+    if cmd == "status":
+        while True:
+            print(status(dev) + sampler(dev), flush=True)
+            if not args.watch:
+                break
+            time.sleep(args.watch)
+    elif cmd == "version":
+        print(bytes(dev.ctrl_transfer(REQ_IN, GET_VERSION, 0, 0, 64)).decode())
+    elif cmd == "diag":
+        reason, crumb = struct.unpack(
+            "<II", bytes(dev.ctrl_transfer(REQ_IN, DIAG, 0, 0, 8))
+        )
+        print(
+            f"last reset: {RESET_REASONS.get(reason, reason)}  breadcrumb: 0x{crumb:08x}"
+        )
+    elif cmd == "io":
+        return io(dev, args)
+    elif cmd == "la":
+        return la(dev, args)
+    elif cmd == "i2c":
+        return i2c(dev, args)
+    elif cmd == "port":
+        p = port_info(dev, args.mode, args.type, args.role)
+        if args.pullups:
+            on = pullups(dev, args.pullups == "on")
+            p["pullups"] = "on" if on else "off"
+            if args.pullups == "on" and not on:
+                print("pull-ups: only on the XIAO port in I2C / IO", file=sys.stderr)
+        sub_mode = {"io": p["io"], "i2c": p["role"]}.get(p["mode"], "")
+        print(
+            p["port"], p["mode"], sub_mode, "+pull-ups" if p["pullups"] == "on" else ""
+        )
+        if p["mode"] != "uart":
+            time.sleep(1.5 if args.mode else 0)
+            print(port_live(dev).rstrip())
+        want = {"io": args.type, "i2c": args.role}.get(args.mode or "", "")
+        if args.mode and (p["mode"], sub_mode) != (args.mode, want):
+            print(
+                "the XIAO port allows UART, IO levels and I2C sniff / device",
+                file=sys.stderr,
+            )
+            return 1
+    elif cmd == "target":
+        dev.ctrl_transfer(REQ_OUT, SET_TARGET, 1 if args.which == "grove" else 0, 0)
+    elif cmd == "baud":
+        if args.rate == "auto":
+            return autobaud(dev)
+        rate = int(args.rate)
+        dev.ctrl_transfer(REQ_OUT, SET_BAUD, rate & 0xFFFF, rate >> 16)
+    elif cmd == "comp":
+        dev.ctrl_transfer(REQ_OUT, COMP, 1 if args.mode == "raw" else 0, 0)
+    elif cmd == "loopback":
+        dev.ctrl_transfer(REQ_OUT, LOOPBACK, 1 if args.state == "on" else 0, 0)
+    elif cmd == "press":
+        for ev in args.events:
+            dev.ctrl_transfer(REQ_OUT, INPUT, EVENTS[ev], 0)
+            time.sleep(0.15)
+    elif cmd == "screenshot":
+        return screenshot(dev, args)
+    elif cmd == "log":
+        return log(dev, args)
+    elif cmd == "reset-stats":
+        dev.ctrl_transfer(REQ_OUT, RESET_STATS, 0, 0)
+    elif cmd == "monitor":
+        sys.stdout.write(
+            bytes(dev.ctrl_transfer(REQ_IN, GET_MONITOR, 0, 0, 512)).decode(
+                errors="replace"
+            )
+            + "\n"
+        )
+    elif cmd == "pattern":
+        dev.ctrl_transfer(REQ_OUT, PATTERN, args.radius, args.inset)
+    elif cmd == "ina-read":
+        v = bytes(dev.ctrl_transfer(REQ_IN, INA_READ, args.reg, 0, args.nbytes))
+        print(f"0x{int.from_bytes(v, 'big'):0{2 * len(v)}X}")
+    elif cmd == "corner":
+        if args.radius is None:
+            v = bytes(dev.ctrl_transfer(REQ_IN, GET_CORNER, 0, 0, 2))
+            print(int.from_bytes(v, "little"))
+        else:
+            dev.ctrl_transfer(REQ_OUT, SET_CORNER, args.radius, 0)
+    elif cmd == "view":
+        tb = 0xFFFF if args.timebase is None else args.timebase
+        dev.ctrl_transfer(REQ_OUT, SET_VIEW, VIEWS[args.which], tb)
+    elif cmd == "stream":
+        return stream(dev, args)
+    elif cmd == "board":
+        return board(dev, args)
+    elif cmd == "pins":
+        return pins(dev, args)
+    elif cmd == "send":
+        uart_send(dev, args.text.encode() + EOL[args.eol])
+    elif cmd == "plot":
+        return plot(dev, args)
+    elif cmd == "backlight":
+        if args.percent is not None and not 5 <= args.percent <= 100:
+            sys.exit("ERROR: backlight 5-100 %")
+        v = dev.ctrl_transfer(REQ_IN, BACKLIGHT, args.percent or 0, 0, 1)
+        print(f"{bytes(v)[0]} %")
+    elif cmd == "bootloader":
+        try:
+            dev.ctrl_transfer(REQ_OUT, BOOTLOADER, 0, 0)
+        except usb.core.USBError:
+            pass  # the device detaches midway — expected
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
