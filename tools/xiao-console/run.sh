@@ -3,6 +3,7 @@
 #
 #   TARGET_DEVICEID="<word0> <word1>" tools/xiao-console/run.sh             # build + install over SWD
 #   TARGET_DEVICEID="<word0> <word1>" tools/xiao-console/run.sh --release [TAG]  # a release's console
+#   TARGET_DEVICEID="<word0> <word1>" tools/xiao-console/run.sh --backup P   # P-{flash,uicr,ficr,qspi}.bin
 #   TARGET_DEVICEID="<word0> <word1>" tools/xiao-console/run.sh --restore F  # put a backup image back
 #   tools/xiao-console/run.sh --build DIR                                     # only build: .elf .hex .uf2
 #
@@ -14,7 +15,10 @@
 # Over SWD it needs the MBR + bootloader on the board (a XIAO as shipped, or after any Arduino /
 # MeshCore firmware); it writes the application and marks it valid in the bootloader settings page
 # (bank 0 valid, CRC 0 = not checked). DESTRUCTIVE for the firmware there: back the target up
-# first, e.g. openocd … -c init -c "dump_image backup/target-flash.bin 0x0 0x100000" -c shutdown
+# first with --backup backup/<name>-nrf52840: the internal flash (1 MB), the UICR and the XIAO's 2 MB
+# QSPI flash (it may hold the owner's data: a filesystem, settings), each read twice and compared,
+# with a .sha256; it never overwrites a file. Reading the QSPI flash configures the target's QSPI
+# peripheral (registers only, the CPU halted) and resets the target afterwards.
 # As a guard against flashing the wrong board it only proceeds when the target's FICR DEVICEID
 # (as OpenOCD prints `mdw 0x10000060 2`) equals TARGET_DEVICEID; run without it to see the id.
 # Afterwards: tools/dmctl.py target xiao && tools/dmctl.py baud 115200 && tools/dmctl.py send help
@@ -102,6 +106,53 @@ OCD_DIR="${ocd_dirs[-1]}" # newest
 OCD=("$OCD_DIR/bin/openocd" -s "$OCD_DIR/share/openocd/scripts" -f "$FW_DIR/tools/openocd/debug-mate.cfg"
   -f target/nordic/nrf52.cfg -c "adapter speed 4000")
 
+# The XIAO nRF52840's QSPI flash (P25Q16H, 2 MB) on SCK P0.21, CSN P0.25, IO0..3 P0.20 P0.24 P0.22
+# P0.23 (Seeed's variant.h): the QSPI peripheral at 0x40029000, then the flash is memory-mapped at
+# 0x12000000. 0xAB releases it from deep power-down (a firmware may have put it there).
+QSPI_ON=(-c "reset halt" -c "mww 0x40029500 0"
+  -c "mww 0x40029524 21" -c "mww 0x40029528 25" -c "mww 0x40029530 20" -c "mww 0x40029534 24"
+  -c "mww 0x40029538 22" -c "mww 0x4002953C 23" -c "mww 0x40029540 0" -c "mww 0x40029544 0"
+  -c "mww 0x40029600 0x10000000" -c "mww 0x40029500 1" -c "mww 0x40029100 0" -c "mww 0x40029000 1"
+  -c "sleep 20" -c "mww 0x40029100 0" -c "mww 0x40029634 0x31AB" -c "sleep 20")
+
+# One read of everything into $1-flash.bin, $1-uicr.bin, $1-ficr.bin (the chip's identity and
+# factory data: never changes, a record of which board it is), $1-qspi.bin.
+backup_read() {
+  "${OCD[@]}" -c init -c "reset halt" \
+    -c "dump_image $1-flash.bin 0x0 0x100000" -c "dump_image $1-uicr.bin 0x10001000 0x400" \
+    -c "dump_image $1-ficr.bin 0x10000000 0x400" \
+    "${QSPI_ON[@]}" -c "dump_image $1-qspi.bin 0x12000000 0x200000" \
+    -c "mww 0x40029500 0" -c "reset run" -c shutdown >/dev/null 2>&1
+}
+
+backup() {
+  local prefix=$1 part
+  for part in flash uicr ficr qspi; do
+    if [ -e "$prefix-$part.bin" ]; then
+      echo "ERROR: $prefix-$part.bin exists: not overwriting a backup" >&2
+      exit 1
+    fi
+  done
+  mkdir -p "$(dirname "$prefix")"
+  backup_read "$WORK/a"
+  backup_read "$WORK/b" # twice: a read that differs is no backup
+  for part in flash uicr ficr qspi; do
+    if ! cmp -s "$WORK/a-$part.bin" "$WORK/b-$part.bin"; then
+      echo "ERROR: two reads of the $part differ: no backup written" >&2
+      exit 1
+    fi
+  done
+  if [ "$(tr -d '\377' <"$WORK/a-qspi.bin" | head -c1 | wc -c)" = 0 ]; then
+    echo "note: the QSPI flash reads all 0xFF (empty, or not answering)" >&2
+  fi
+  for part in flash uicr ficr qspi; do
+    cp "$WORK/a-$part.bin" "$prefix-$part.bin"
+    chmod 444 "$prefix-$part.bin"
+  done
+  (cd "$(dirname "$prefix")" && sha256sum "$(basename "$prefix")"-{flash,uicr,ficr,qspi}.bin) >"$prefix.sha256"
+  echo "OK: $prefix-{flash,uicr,ficr,qspi}.bin ($prefix.sha256), each read twice"
+}
+
 # OpenOCD leaves the nRF52 debug interface powered after it exits: the core then never really
 # sleeps (about +1 mA, System OFF only emulated). Clear CDBGPWRUPREQ / CSYSPWRUPREQ in the DP.
 debug_off() {
@@ -119,6 +170,11 @@ if [ "${TARGET_DEVICEID:-}" != "$id" ]; then
   echo "ERROR: target FICR DEVICEID is '${id}'; set TARGET_DEVICEID=\"${id}\" to confirm this board" >&2
   echo "       (its firmware will be overwritten — back it up first)" >&2
   exit 1
+fi
+
+if [ "${1:-}" = "--backup" ]; then
+  backup "${2:?usage: run.sh --backup <path prefix, e.g. backup/x5-nrf52840>}"
+  exit 0
 fi
 
 if [ "${1:-}" = "--restore" ]; then
