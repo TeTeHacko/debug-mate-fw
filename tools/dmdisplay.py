@@ -168,7 +168,9 @@ class Decoder:
 
 @dataclass
 class Screen:
-    """The receiver's frame buffer."""
+    """The receiver's frame buffers: packets build the next frame in `pix` / `pal`; FRAME copies it
+    to `shown` / `shown_pal`, which is all a renderer looks at — a HELLO (it clears `pix`) or the
+    rows of the next frame never show half done, however late the drawing comes."""
 
     w: int = 0
     h: int = 0
@@ -177,6 +179,8 @@ class Screen:
         default_factory=lambda: [(i, i, i) for i in range(256)]
     )
     pix: bytearray = field(default_factory=bytearray)
+    shown: bytes = b""
+    shown_pal: list[tuple[int, int, int]] = field(default_factory=list)
     frames: int = 0
     last_frame: int = -1
     lost: int = 0  # frames whose FRAME never arrived (gaps in its counter)
@@ -214,6 +218,7 @@ class Screen:
                 self.lost += (n - self.last_frame - 1) & 0xFFFF
             self.frames += 1
             self.last_frame = n
+            self.shown, self.shown_pal = bytes(self.pix), list(self.pal)
             return True
         if kind not in (T_HELLO, T_PALETTE, T_PIXELS, T_FRAME):
             return False  # a newer sender's packet: ignored
@@ -273,8 +278,8 @@ class Renderer:
         return f"\x1b[38;2;{fg[0]};{fg[1]};{fg[2]};48;2;{bg[0]};{bg[1]};{bg[2]}m"
 
     def render(self, s: Screen) -> str:
-        if not s.w:
-            return ""
+        if not s.w or len(s.shown) != s.w * s.h:
+            return ""  # no complete frame of this mode yet
         tw, th = fit(s.w, s.h, s.aspect, self.cols, self.rows)
         x0, y0 = (self.cols - tw) // 2, (self.rows - th // 2) // 2
         out: list[str] = []
@@ -284,7 +289,7 @@ class Renderer:
             self.prev = [None] * (tw * (th // 2))
             out.append("\x1b[0m\x1b[2J")
         xs = [x * s.w // tw for x in range(tw)]
-        pal, pix, w = s.pal, s.pix, s.w
+        pal, pix, w = s.shown_pal, s.shown, s.w
         last_sgr = None
         for cy in range(th // 2):
             top = (2 * cy * s.h // th) * w
@@ -379,7 +384,7 @@ class Keys:
     and releases (CSI … u). Otherwise a key is down from its byte until the auto-repeat stops:
     `hold` s for the first repeat, `again` s between repeats."""
 
-    def __init__(self, kitty: bool, hold: float = 0.6, again: float = 0.15) -> None:
+    def __init__(self, kitty: bool, hold: float = 0.7, again: float = 0.15) -> None:
         self.kitty, self.hold, self.again = kitty, hold, again
         self.down: dict[int, float] = {}  # legacy: usage → release deadline
         self.repeating: set[int] = set()
@@ -688,8 +693,11 @@ def measure_main(args: argparse.Namespace) -> int:
         0.1
     )  # the Mate takes the port's rate when it opens: drop what came before
     ser.reset_input_buffer()
-    # "a receiver listens": a sender on its own USB starts writing there
-    ser.write(command(""))
+    # "a receiver listens": the sender sends the mode and a whole frame (on its own USB: starts writing there)
+    ser.write(command("hello"))
+    ser.write(
+        command("mode full")
+    )  # every pixel new in every frame: the link's throughput
     bauds = [int(b) for b in args.sweep.split(",")] if args.sweep else [args.baud]
     worst = 0
     try:
@@ -713,6 +721,7 @@ def measure_main(args: argparse.Namespace) -> int:
             print(json.dumps(r, ensure_ascii=False), flush=True)
             worst = max(worst, r["lost"] + r["errors"] + (0 if r["frames"] else 1))
     finally:
+        ser.write(command("mode rows"))  # back to the still picture
         if args.sweep and bauds[-1] != args.baud:
             ser.write(command(f"baud {args.baud}"))
             ser.flush()
@@ -734,8 +743,8 @@ def run(args: argparse.Namespace) -> int:
             0.1
         )  # the Mate takes the port's rate when it opens: drop what came before
         ser.reset_input_buffer()
-        # "a receiver listens": a sender on its own USB starts writing there
-        ser.write(command(""))
+        # "a receiver listens": the sender sends the mode and a whole frame (on its own USB: starts writing there)
+        ser.write(command("hello"))
         for text in args.send or []:
             ser.write(command(text))
         src = None
@@ -873,7 +882,7 @@ def add_arguments(ap: argparse.ArgumentParser) -> None:
     ap.add_argument(
         "--hold",
         type=float,
-        default=0.6,
+        default=0.7,
         metavar="S",
         help="legacy keys: how long a key stays down waiting for its first auto-repeat",
     )

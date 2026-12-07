@@ -31,13 +31,20 @@ All numbers are little-endian.
 
 | Type | Name | Payload | Meaning |
 |---|---|---|---|
-| `0x01` | HELLO | `w:u16 h:u16 format:u8 aspect_w:u8 aspect_h:u8` | the frame's size; format 0 = 8-bit palette indices. aspect = the shape the picture is shown at (Doom's 320×200 is 4:3); 0:0 = square pixels. Resets the frame buffer to index 0. Send it at start and whenever the mode changes; sending it again now and then lets a receiver that started late join. |
+| `0x01` | HELLO | `w:u16 h:u16 format:u8 aspect_w:u8 aspect_h:u8` | the frame's size; format 0 = 8-bit palette indices. aspect = the shape the picture is shown at (Doom's 320×200 is 4:3); 0:0 = square pixels. Resets the frame buffer to index 0. Send it at start, whenever the mode changes and when a receiver joins (below). |
 | `0x02` | PALETTE | `first:u8 rgb[n×3]` | colours `first … first+n-1`, 8 bits per channel |
 | `0x03` | PIXELS | `offset:u32 encoding:u8 data` | encoding 0: `data` are indices written to the frame buffer from pixel `offset` (= y × w + x) on, across rows. Rows, a changed span, a whole frame in several packets — the sender chooses. Other encodings are reserved. |
-| `0x04` | FRAME | `n:u16` | the frame is complete: show it. `n` counts frames (wraps). |
+| `0x04` | FRAME | `n:u16` | the frame is complete: show it. A receiver shows only complete frames — what PIXELS / PALETTE / HELLO change after it waits for the next FRAME. `n` counts frames (wraps); a gap = frames lost. |
 
 A receiver ignores packet types it does not know (a newer sender), and pixels past the end of the
 frame or in an unknown encoding (counted as errors).
+
+## Joining
+
+A receiver that starts (or restarts) announces itself with a text line between packets, `hello`
+(`dmctl display` sends `\0hello\r\n\0`). The sender answers with HELLO, PALETTE and a whole frame.
+Do not resend whole frames periodically instead: at 921600 Bd one takes 0.7 s, and a sender busy
+with it reads no keys.
 
 ## Receiver → board
 
@@ -68,8 +75,7 @@ socket, whole 64 KB frames):
 
 Up to 5 Mbaud the bridge passes everything (its UART interrupt fires at 64 of the FIFO's 128 bytes).
 More frames per second come from sending less: only the rows that changed, or a smaller frame
-(160×100 with aspect 4:3). Packets of a few rows keep the loss of one damaged packet small; the
-sender repeats HELLO and the palette now and then so that a receiver can join.
+(160×100 with aspect 4:3). Packets of a few rows keep the loss of one damaged packet small.
 
 ## Sending it
 

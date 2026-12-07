@@ -149,6 +149,7 @@ class Picture(unittest.TestCase):
         s = dd.Screen()
         s.apply(dd.T_HELLO, struct.pack("<HHBBB", 4, 4, 0, 0, 0))
         s.apply(dd.T_PALETTE, b"\0" + b"\0\0\0" + b"\xff\0\0")
+        s.apply(dd.T_FRAME, b"\0\0")
         return s
 
     def test_render_only_changes(self) -> None:
@@ -159,6 +160,8 @@ class Picture(unittest.TestCase):
         self.assertIn("\x1b[2J", first)
         self.assertEqual(r.render(s), "")  # nothing changed
         s.pix[0] = 1  # the upper pixel of cell (0, 0)
+        self.assertEqual(r.render(s), "")  # not before its FRAME
+        s.apply(dd.T_FRAME, b"\1\0")
         out = r.render(s)
         self.assertEqual(out.count("▀"), 1)
         self.assertIn("\x1b[1;1H", out)
@@ -169,9 +172,24 @@ class Picture(unittest.TestCase):
         r = dd.Renderer(4, 2, "256")
         r.render(s)
         s.apply(dd.T_PALETTE, b"\0\x00\x00\xff")  # index 0 → blue
+        s.apply(dd.T_FRAME, b"\1\0")
         out = r.render(s)
         self.assertEqual(out.count("▀"), 8)
         self.assertIn("38;5;21;48;5;21m", out)
+
+    def test_hello_never_shows_a_cleared_frame(self) -> None:
+        """A HELLO clears the frame being built; what is shown stays the last complete frame
+        until the next FRAME (the picture went black every 2 s when the drawing came late)."""
+        s = self.screen()
+        s.pix[:] = b"\1" * 16
+        s.apply(dd.T_FRAME, b"\1\0")
+        r = dd.Renderer(4, 2)
+        r.render(s)
+        s.apply(dd.T_HELLO, struct.pack("<HHBBB", 4, 4, 0, 0, 0))
+        self.assertEqual(r.render(s), "")  # still the red frame, nothing redrawn
+        s.pix[:] = b"\1" * 16
+        s.apply(dd.T_FRAME, b"\2\0")
+        self.assertEqual(r.render(s), "")  # the same picture again: nothing to draw
 
     def test_resize_clears(self) -> None:
         s = self.screen()

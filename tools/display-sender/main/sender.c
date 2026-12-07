@@ -4,11 +4,12 @@
  * ESP32-S3: a 320×200 test picture to UART0 (D6 = GPIO43 TX, D7 = GPIO44 RX: the Mate's XIAO
  * port) and to its own USB serial port, keys back from both.
  *
- *   - mode "full" (default): every frame is new (moving diagonal bands): measures the link;
- *   - mode "rows": a still background, only the rows the box moved through.
+ *   - mode "rows" (default): a still background, only the rows the box moved through;
+ *   - mode "full": every frame is new (moving diagonal bands): measures the link.
  * The arrows move the box, Space colours it. Text commands on either port (a line between
  * packets): "baud N" (UART0, the receiver then follows), "mode full|rows", "fps N" (0 = no limit).
- * The USB port carries the stream once its host has written anything to it (dmctl display does).
+ * The USB port carries the stream once its host has written anything to it. A text line from a
+ * receiver ("hello": dmctl display sends it when it starts) brings the mode and a whole frame.
  * Once a second a text line with the sender's frame rate and byte rate.
  *
  *   tools/display-sender/run.sh [PORT]          # build + flash over the XIAO's USB
@@ -47,8 +48,9 @@ static uint8_t s_fb[W * H];
 static uint8_t s_out[DM_DISP_WIRE_MAX(ROWS * W + 8)];
 static dm_disp_rx_t s_rx_uart, s_rx_usb;
 static bool s_held[256];
+static bool s_tap[256]; /* went down since the last frame: a press shorter than a frame still counts */
 static uint32_t s_baud = DEFAULT_BAUD;
-static bool s_full = true;
+static bool s_full; /* rows: a still picture (full is for measuring: it changes every pixel) */
 static int s_fps_cap;
 static uint32_t s_sent;
 /* The USB port gets the stream once its host wrote something to it (a receiver that listens: dmctl
@@ -114,8 +116,11 @@ static void send_rows(int y0, int y1)
     }
 }
 
+static bool send_mode_now = true; /* a receiver joined: the mode and a whole frame at once */
+
 static void command(const char *text, size_t len)
 {
+    send_mode_now = true; /* any line: a receiver talks to us ("hello" when it starts) */
     char line[64];
     size_t n = len < sizeof line - 1 ? len : sizeof line - 1;
     memcpy(line, text, n);
@@ -139,8 +144,6 @@ static void command(const char *text, size_t len)
     }
 }
 
-static bool send_mode_now; /* a receiver joined: the mode and a whole frame at once */
-
 static void poll_input(dm_disp_rx_t *rx, bool usb)
 {
     uint8_t buf[256];
@@ -153,6 +156,7 @@ static void poll_input(dm_disp_rx_t *rx, bool usb)
         dm_disp_rx_event_t e = dm_disp_rx_byte(rx, buf[i]);
         if (e == DM_DISP_RX_PACKET && rx->type == DM_DISP_KEY && rx->payload_len >= 2) {
             s_held[rx->payload[0]] = rx->payload[1] != 0;
+            s_tap[rx->payload[0]] |= rx->payload[1] != 0;
         } else if (e == DM_DISP_RX_JUNK && !rx->binary) {
             command((const char *)rx->payload, rx->payload_len);
         }
@@ -198,17 +202,17 @@ void app_main(void)
     float x = 140, y = 80;
     int prev_x = -1, prev_y = -1;
     uint32_t frame = 0, t = 0, frames_s = 0;
-    int64_t last = esp_timer_get_time(), second = last, mode_at = 0;
+    int64_t last = esp_timer_get_time(), second = last;
     bool was_full = !s_full;
 
     for (;;) {
         poll_input(&s_rx_uart, false);
         poll_input(&s_rx_usb, true);
         int64_t now = esp_timer_get_time();
-        if (now - mode_at > 2000000 || was_full != s_full || send_mode_now) {
+        if (was_full != s_full || send_mode_now) {
+            /* not periodically: a whole frame takes 0.7 s at 921600 Bd, the keys would wait */
             send_mode_now = false;
-            send_mode(); /* now and then: a receiver that started late joins */
-            mode_at = now;
+            send_mode();
             prev_x = -1; /* everything again */
         }
         float dt = (float)(now - last) / 1e6f;
@@ -218,7 +222,9 @@ void app_main(void)
         x = x < 0 ? 0 : x > W - BOX_W ? W - BOX_W : x;
         y = y < 0 ? 0 : y > H - BOX_H ? H - BOX_H : y;
         int bx = (int)x, by = (int)y;
-        uint8_t colour = s_held[K_SPACE] ? 1 : 0;
+        uint8_t colour = (s_held[K_SPACE] || s_tap[K_SPACE]) ? 1 : 0;
+        memset(s_tap, 0, sizeof s_tap);
+        bool sent = true;
 
         if (s_full || prev_x < 0 || was_full != s_full) {
             draw_background(s_full ? t++ : 0);
@@ -229,13 +235,17 @@ void app_main(void)
             draw_box(bx, by, colour);
             send_rows(prev_y, prev_y + BOX_H);
             send_rows(by, by + BOX_H);
+        } else {
+            sent = false; /* nothing changed: no frame */
         }
         was_full = s_full;
         prev_x = bx;
         prev_y = by;
-        size_t n = dm_disp_frame((uint16_t)++frame, s_out, sizeof s_out);
-        emit(s_out, n);
-        frames_s++;
+        if (sent) {
+            size_t n = dm_disp_frame((uint16_t)++frame, s_out, sizeof s_out);
+            emit(s_out, n);
+            frames_s++;
+        }
 
         if (now - second >= 1000000) {
             float s = (float)(now - second) / 1e6f;
