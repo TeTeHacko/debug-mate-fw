@@ -62,6 +62,25 @@ small; resend the whole frame now and then.
 
 ## Sending it
 
-A sender needs COBS, CRC-16 and a write to the UART: about 60 lines of C. `tools/dmdisplay.py`
-holds a reference implementation in Python (`packet`, `hello`, `palette`, `pixels`, `frame`) and a demo
-sender (`dmctl display --demo`: colour bars, the arrows move a box, Space turns it white).
+A sender needs COBS, CRC-16 and a write to the UART. `components/dm_core/src/dm_display.c` (with
+`include/dm_display.h`; Apache-2.0 OR MIT, so a GPL program may copy it) is the C implementation:
+the encoder and the receiver's decoder, host-tested byte for byte against `tools/dmdisplay.py`.
+
+**`tools/display-sender/`** is a test sender for a XIAO ESP32-S3: a 320×200 picture to UART0
+(D6 / D7, the Mate's XIAO port) and to its own USB port (once the host there has written something:
+`dmctl display` does), the arrows move a box, Space colours it. Text commands, as a line between
+packets: `baud N`, `mode full` (every frame new: measures the link) or `mode rows` (only the changed
+rows), `fps N`.
+
+```bash
+tools/display-sender/run.sh /dev/serial/by-id/usb-Espressif_USB_JTAG_serial_debug_unit_…-if00   # build + flash
+dmctl display --port /dev/serial/by-id/usb-Espressif_…-if00   # its own USB, no Mate
+dmctl display                                                  # in the Mate's socket, D6 / D7
+dmctl display --measure 5 --sweep 921600,2000000,5000000       # no picture: frames / lost / errors per rate
+```
+
+`--measure S` prints one JSON line per rate (frames, frames lost, damaged packets, KiB/s and the
+sender's own report); `--sweep` tells the sender to switch (`baud N`) and follows it. Rates above
+4 Mbaud are set with termios2 (the Mate's UART takes up to 5 Mbaud).
+
+`dmctl display --demo` is a sender inside the viewer, for trying the terminal without hardware.

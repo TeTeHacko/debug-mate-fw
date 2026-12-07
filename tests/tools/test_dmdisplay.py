@@ -72,6 +72,10 @@ class Protocol(unittest.TestCase):
         bad = bytearray(good)
         bad[3] ^= 0x40
         d = dd.Decoder()
+        self.assertEqual(
+            d.feed(dd.pixels(0, b"\x99" * 50)[20:]), []
+        )  # joined mid-packet
+        self.assertEqual(d.errors, 0)
         got = d.feed(bytes(bad) + good)
         self.assertEqual([k for k, _ in got], [None, dd.T_FRAME])
         self.assertEqual(d.errors, 1)
@@ -91,6 +95,8 @@ class ScreenTest(unittest.TestCase):
     def test_apply(self) -> None:
         s = dd.Screen()
         self.assertFalse(s.apply(dd.T_FRAME, b"\1\0"))  # no mode yet
+        s.apply(dd.T_PIXELS, struct.pack("<IB", 0, 0) + b"\1")  # joined mid-stream
+        self.assertEqual((s.bad, s.frames), (0, 0))
         s.apply(dd.T_HELLO, struct.pack("<HHBBB", 4, 3, 0, 4, 3))
         self.assertEqual((s.w, s.h, s.aspect, len(s.pix)), (4, 3, (4, 3), 12))
         s.apply(dd.T_PALETTE, bytes([5]) + b"\x10\x20\x30\x40\x50\x60")
@@ -103,6 +109,9 @@ class ScreenTest(unittest.TestCase):
         self.assertEqual(s.bad, bad + 2)
         self.assertTrue(s.apply(dd.T_FRAME, struct.pack("<H", 42)))
         self.assertEqual((s.frames, s.last_frame), (1, 42))
+        s.apply(dd.T_FRAME, struct.pack("<H", 45))
+        s.apply(dd.T_FRAME, struct.pack("<H", 46))
+        self.assertEqual((s.frames, s.lost), (3, 2))  # 43 and 44 never came
         self.assertFalse(
             s.apply(0x7E, b"future")
         )  # unknown type: ignored, not an error

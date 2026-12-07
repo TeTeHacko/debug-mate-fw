@@ -366,7 +366,8 @@ options:
 
 ```
 usage: dmctl display [-h] [--port PORT | --demo] [--baud BAUD] [--colors {truecolor,256}]
-                     [--keys {auto,legacy}] [--hold S] [--fps FPS] [--target {xiao,grove}]
+                     [--keys {auto,legacy}] [--hold S] [--fps FPS] [--measure S] [--sweep BAUDS]
+                     [--target {xiao,grove}]
 
 options:
   -h, --help            show this help message and exit
@@ -377,6 +378,10 @@ options:
   --keys {auto,legacy}  auto: the kitty keyboard protocol when the terminal has it
   --hold S              legacy keys: how long a key stays down waiting for its first auto-repeat
   --fps FPS             redraw at most this often
+  --measure S           no picture: receive for S seconds, print frames / lost / errors / rate as
+                        JSON
+  --sweep BAUDS         with --measure: switch the sender (and the link) through these rates, e.g.
+                        921600,2000000
   --target {xiao,grove}
                         the UART the frames come from (default xiao: the board in the socket)
 ```

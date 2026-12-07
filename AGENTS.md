@@ -78,7 +78,8 @@ End-to-end SWD/GDB check: `tools/swd-selftest/run.sh` (destructive for the targe
 bridge, the power meter and the I2C tools: `tools/xiao-console/` (an interactive console, known current patterns
 and an I2C bus exerciser for a XIAO nRF52840; an application at 0x27000 beside the UF2 bootloader, identifying
 itself as `FW-ID: xiao-console <version>`; each release carries its `.uf2`; destructive for the target's
-firmware, see its header). After OpenOCD the nRF52 debug interface stays powered (~+1 mA, System OFF only
+firmware, see its header). Test sender of the display protocol (`docs/DISPLAY.md`, `dmctl display`):
+`tools/display-sender/` for a XIAO ESP32-S3 (`run.sh PORT` builds and flashes it over the XIAO's own USB). After OpenOCD the nRF52 debug interface stays powered (~+1 mA, System OFF only
 emulated) — `tools/xiao-console/run.sh` powers it down.
 
 Before a release: `TARGET_DEVICEID="…" tools/bench_test.py --soak 30 --rollback <older release>.zip` on the bench

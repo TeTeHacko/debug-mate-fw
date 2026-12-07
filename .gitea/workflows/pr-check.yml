@@ -84,7 +84,7 @@ jobs:
       - uses: actions/checkout@v7
       # The tree goes into the container as a tar stream: the job talks to the host's Docker daemon,
       # which does not see the job's paths.
-      - name: Build firmware + tools/eeprom_dump
+      - name: Build firmware + tools/eeprom_dump + tools/display-sender
         run: |
           set -euo pipefail
           # Exact version from the pin: espressif/idf tags x.y.0 as "vx.y" and patches as "vx.y.z".
@@ -97,4 +97,5 @@ jobs:
             mkdir /w && tar -x -C /w && cd /w
             tools/build.sh
             ls -l build/debug-mate-fw.bin
-            cd tools/eeprom_dump && idf.py set-target esp32s3 build >/dev/null && ls -l build/eeprom_dump.bin'
+            (cd tools/eeprom_dump && idf.py set-target esp32s3 build >/dev/null && ls -l build/eeprom_dump.bin)
+            cd tools/display-sender && idf.py build >/dev/null && ls -l build/display-sender.bin'

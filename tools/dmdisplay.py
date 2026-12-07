@@ -25,6 +25,7 @@ repeat); Ctrl / Shift / Alt alone cannot be seen there. Ctrl+C quits.
 from __future__ import annotations
 
 import argparse
+import json
 import math
 import os
 import re
@@ -121,6 +122,9 @@ class Decoder:
     def __init__(self) -> None:
         self.buf = bytearray()
         self.errors = 0
+        self.synced = (
+            False  # the first run may be the tail of a packet sent before we listened
+        )
 
     def feed(self, data: bytes) -> list[tuple[int | None, bytes]]:
         out: list[tuple[int | None, bytes]] = []
@@ -135,15 +139,27 @@ class Decoder:
         return out
 
     def _one(self, raw: bytes) -> list[tuple[int | None, bytes]]:
+        synced, self.synced = self.synced, True
         if not raw:
             return []
+        if not synced:
+            body = cobs_decode(raw)
+            if (
+                body is None
+                or len(body) < 3
+                or crc16(body[:-2]) != struct.unpack("<H", body[-2:])[0]
+            ):
+                return (
+                    [(None, raw)] if raw.isascii() else []
+                )  # a packet's tail: not an error
+            return [(body[0], body[1:-2])]
         body = cobs_decode(raw)
         if (
             body is None
             or len(body) < 3
             or crc16(body[:-2]) != struct.unpack("<H", body[-2:])[0]
         ):
-            if not raw.isascii() or not raw.strip():
+            if self.synced and (not raw.isascii() or not raw.strip()):
                 self.errors += 1  # binary garbage: a damaged packet
             return [(None, raw)]
         return [(body[0], body[1:-2])]
@@ -162,6 +178,7 @@ class Screen:
     pix: bytearray = field(default_factory=bytearray)
     frames: int = 0
     last_frame: int = -1
+    lost: int = 0  # frames whose FRAME never arrived (gaps in its counter)
     bad: int = 0  # packets that do not fit the mode
 
     def apply(self, kind: int, p: bytes) -> bool:
@@ -180,6 +197,8 @@ class Screen:
             for i in range(min((len(p) - 1) // 3, 256 - first)):
                 self.pal[first + i] = (p[1 + 3 * i], p[2 + 3 * i], p[3 + 3 * i])
             return False
+        if kind in (T_PIXELS, T_FRAME) and not self.w:
+            return False  # joined mid-stream: nothing to draw into until the next HELLO
         if kind == T_PIXELS and len(p) >= 5:
             off, enc = struct.unpack_from("<IB", p)
             data = p[5:]
@@ -189,8 +208,11 @@ class Screen:
             self.pix[off : off + len(data)] = data
             return False
         if kind == T_FRAME and len(p) >= 2 and self.w:
+            n = struct.unpack_from("<H", p)[0]
+            if self.last_frame >= 0:
+                self.lost += (n - self.last_frame - 1) & 0xFFFF
             self.frames += 1
-            self.last_frame = struct.unpack_from("<H", p)[0]
+            self.last_frame = n
             return True
         if kind not in (T_HELLO, T_PALETTE, T_PIXELS, T_FRAME):
             return False  # a newer sender's packet: ignored
@@ -575,16 +597,125 @@ def clean(text: bytes) -> str:
     return "".join(ch for ch in s if ch.isprintable()).strip()
 
 
+TCGETS2, TCSETS2 = 0x802C542A, 0x402C542B  # Linux (x86, arm): struct termios2, 44 bytes
+BOTHER, CBAUD = 0o010000, 0o010017
+TERMIOS2 = "<IIIIB19sII"
+
+
+def set_baud(ser, baud: int) -> None:  # type: ignore[no-untyped-def]
+    """Any baud rate: termios's B-constants end at 4 Mbaud and pyserial's arbitrary-rate path fails
+    with newer glibc; termios2 (TCSETS2 with BOTHER) sets it directly — for a CDC port such as the
+    Mate's it becomes the line coding, and the Mate's UART follows it."""
+    if getattr(termios, f"B{baud}", None) is not None:
+        ser.baudrate = baud
+        return
+    import fcntl
+
+    buf = bytearray(struct.calcsize(TERMIOS2))
+    fcntl.ioctl(ser.fileno(), TCGETS2, buf)
+    f = list(struct.unpack(TERMIOS2, buf))
+    f[2] = (f[2] & ~CBAUD) | BOTHER
+    f[6] = f[7] = baud
+    fcntl.ioctl(ser.fileno(), TCSETS2, struct.pack(TERMIOS2, *f))
+
+
+def open_port(port: str, baud: int):  # type: ignore[no-untyped-def]
+    import serial  # pyserial
+
+    ser = serial.Serial(
+        port, baud if getattr(termios, f"B{baud}", None) else 115200, timeout=0
+    )
+    set_baud(ser, baud)
+    return ser
+
+
+def command(text: str) -> bytes:
+    """A text command for the sender (a line between packets: tools/display-sender takes
+    "baud N", "mode full|rows", "fps N")."""
+    return b"\0" + text.encode() + b"\r\n\0"
+
+
+def measure(read: Callable[[], bytes], seconds: float) -> dict:
+    """Receive for `seconds` without a terminal: frames, lost frames, errors, the byte rate and
+    the sender's text lines."""
+    dec, scr = Decoder(), Screen()
+    texts: list[str] = []
+    rx = 0
+    t0 = time.monotonic()
+    while (now := time.monotonic()) - t0 < seconds:
+        data = read()
+        rx += len(data)
+        for kind, p in dec.feed(data):
+            if kind is None:
+                if t := clean(p):
+                    texts.append(t)
+            else:
+                scr.apply(kind, p)
+        if not data:
+            time.sleep(0.002)
+    dt = max(now - t0, 1e-9)
+    return {
+        "seconds": round(dt, 2),
+        "mode": f"{scr.w}x{scr.h}" if scr.w else "",
+        "frames": scr.frames,
+        "fps": round(scr.frames / dt, 2),
+        "lost": scr.lost,
+        "errors": dec.errors + scr.bad,
+        "KiB/s": round(rx / dt / 1024, 1),
+        "text": texts[-5:],
+    }
+
+
+def measure_main(args: argparse.Namespace) -> int:
+    """--measure / --sweep: the link's numbers, no terminal needed (tools/display-sender)."""
+    port = args.port or mate_port(args.serial)
+    ser = open_port(port, args.baud)
+    ser.write(
+        command("")
+    )  # "a receiver listens" (a sender on its own USB starts writing there)
+    bauds = [int(b) for b in args.sweep.split(",")] if args.sweep else [args.baud]
+    worst = 0
+    try:
+        current = args.baud
+        for b in bauds:
+            if b != current:
+                ser.write(
+                    command(f"baud {b}")
+                )  # the sender confirms at the old rate, then switches
+                ser.flush()
+                time.sleep(0.3)
+                set_baud(ser, b)
+                current = b
+            time.sleep(0.5)
+            ser.reset_input_buffer()
+
+            def read() -> bytes:
+                return ser.read(ser.in_waiting or 1)
+
+            r = {"baud": b, **measure(read, args.measure)}
+            print(json.dumps(r, ensure_ascii=False), flush=True)
+            worst = max(worst, r["lost"] + r["errors"] + (0 if r["frames"] else 1))
+    finally:
+        if args.sweep and bauds[-1] != args.baud:
+            ser.write(command(f"baud {args.baud}"))
+            ser.flush()
+        ser.close()
+    return 1 if worst else 0
+
+
 def run(args: argparse.Namespace) -> int:
+    if args.measure:
+        return measure_main(args)
     if args.demo:
         src: Demo | None = Demo()
         ser = None
         label = "demo"
     else:
-        import serial  # pyserial: any baud rate (termios2)
-
         port = args.port or mate_port(args.serial)
-        ser = serial.Serial(port, args.baud, timeout=0)
+        ser = open_port(port, args.baud)
+        ser.write(
+            command("")
+        )  # "a receiver listens" (a sender on its own USB starts writing there)
         src = None
         label = f"{os.path.basename(port)} {args.baud} Bd"
     fd_in, fd_out = sys.stdin.fileno(), sys.stdout.fileno()
@@ -669,7 +800,7 @@ def run(args: argparse.Namespace) -> int:
                 held = " ".join(sorted({name(u) for u in held_now})) or "-"
                 line = (
                     f" {label} │ {mode} │ {st.fps:4.1f} fps │ {st.rate / 1024:6.1f} KiB/s │ "
-                    f"errors {dec.errors + scr.bad} │ {keys_s} │ held {held} │ Ctrl+C quits │ {st.text}"
+                    f"lost {scr.lost} │ errors {dec.errors + scr.bad} │ {keys_s} │ held {held} │ Ctrl+C quits │ {st.text}"
                 )
                 out.write(
                     f"\x1b[{size.lines};1H\x1b[0m\x1b[7m{line[: size.columns].ljust(size.columns)}\x1b[0m"
@@ -720,6 +851,17 @@ def add_arguments(ap: argparse.ArgumentParser) -> None:
         help="legacy keys: how long a key stays down waiting for its first auto-repeat",
     )
     ap.add_argument("--fps", type=float, default=30, help="redraw at most this often")
+    ap.add_argument(
+        "--measure",
+        type=float,
+        metavar="S",
+        help="no picture: receive for S seconds, print frames / lost / errors / rate as JSON",
+    )
+    ap.add_argument(
+        "--sweep",
+        metavar="BAUDS",
+        help="with --measure: switch the sender (and the link) through these rates, e.g. 921600,2000000",
+    )
 
 
 def main(
