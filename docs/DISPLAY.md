@@ -36,7 +36,7 @@ All numbers are little-endian.
 |---|---|---|---|
 | `0x01` | HELLO | `w:u16 h:u16 format:u8 aspect_w:u8 aspect_h:u8` | the frame's size; format 0 = 8-bit palette indices. aspect = the shape the picture is shown at (Doom's 320×200 is 4:3); 0:0 = square pixels. Resets the frame buffer to index 0. Send it at start, whenever the mode changes and when a receiver joins (below). |
 | `0x02` | PALETTE | `first:u8 rgb[n×3]` | colours `first … first+n-1`, 8 bits per channel |
-| `0x03` | PIXELS | `offset:u32 encoding:u8 data` | encoding 0: `data` are indices written to the frame buffer from pixel `offset` (= y × w + x) on, across rows. Rows, a changed span, a whole frame in several packets — the sender chooses. Other encodings are reserved. |
+| `0x03` | PIXELS | `offset:u32 encoding:u8 data` | encoding 0: `data` are indices written to the frame buffer from pixel `offset` (= y × w + x) on, across rows. Rows, a changed span, a whole frame in several packets — the sender chooses. Encoding 1: `data` is raw DEFLATE (RFC 1951, no zlib header) of the indices, written from `offset` on (the ESP32's ROM has both ends, miniz `tdefl` / `tinfl`); a stream that does not inflate or would run past the frame is a damaged packet. Other encodings are reserved. |
 | `0x04` | FRAME | `n:u16` | the frame is complete: show it. A receiver shows only complete frames — what PIXELS / PALETTE / HELLO change after it waits for the next FRAME. `n` counts frames (wraps); a gap = frames lost. |
 
 A receiver ignores packet types it does not know (a newer sender), and pixels past the end of the
@@ -75,6 +75,9 @@ socket, whole 64 KB frames):
 | 3 Mbaud | 293 | 4.6 | 0 |
 | 4 Mbaud | 390 | 6.2 | 0 |
 | 5 Mbaud | 488 | 7.7 | 0 in 30 s |
+
+Doom (mate-doom) through the Mate at 5 Mbaud, the attract demo: 320×200 raw changed rows 54 KiB a frame
+(9 fps), RLE would make 40 KiB (12 fps), DEFLATE level 1 23 KiB (~21 fps); 160×100 raw 13.5 KiB (~35 fps).
 
 Up to 5 Mbaud the bridge passes everything (its UART interrupt fires at 64 of the FIFO's 128 bytes).
 More frames per second come from sending less: only the rows that changed, or a smaller frame

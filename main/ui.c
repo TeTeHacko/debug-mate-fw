@@ -1264,6 +1264,9 @@ static void render_page(void);
 static void render(void)
 {
     render_page();
+    if (s_corner_mask) { /* the display view passes the board's picture through as it is, corners too */
+        lv_obj_set_hidden(s_corner_mask, display_view());
+    }
     if (s_preview && lv_screen_active() != s_preview) {
         lv_obj_delete(s_preview);
         s_preview = NULL;

@@ -38,6 +38,7 @@ import sys
 import termios
 import time
 import tty
+import zlib
 from collections.abc import Callable
 from dataclasses import dataclass, field
 
@@ -46,6 +47,10 @@ from dataclasses import dataclass, field
 T_HELLO, T_PALETTE, T_PIXELS, T_FRAME = 0x01, 0x02, 0x03, 0x04
 T_KEY = 0x10
 FMT_INDEXED8 = 0
+ENC_RAW, ENC_DEFLATE = (
+    0,
+    1,
+)  # PIXELS encodings: palette indices / raw DEFLATE (RFC 1951)
 MAX_PACKET = 8192  # decoded bytes (type + payload + CRC); longer runs are junk
 DEFAULT_BAUD = 921_600  # the bridge's verified lossless rate; faster once measured
 
@@ -105,7 +110,14 @@ def palette(rgb: bytes, first: int = 0) -> bytes:
 
 
 def pixels(offset: int, data: bytes) -> bytes:
-    return packet(T_PIXELS, struct.pack("<IB", offset, 0) + data)
+    return packet(T_PIXELS, struct.pack("<IB", offset, ENC_RAW) + data)
+
+
+def pixels_deflate(offset: int, data: bytes) -> bytes:
+    c = zlib.compressobj(level=1, wbits=-15)
+    return packet(
+        T_PIXELS, struct.pack("<IB", offset, ENC_DEFLATE) + c.compress(data) + c.flush()
+    )
 
 
 def frame(n: int) -> bytes:
@@ -207,7 +219,20 @@ class Screen:
         if kind == T_PIXELS and len(p) >= 5:
             off, enc = struct.unpack_from("<IB", p)
             data = p[5:]
-            if enc != 0 or off + len(data) > len(self.pix):
+            if enc == ENC_DEFLATE and off <= len(self.pix):
+                d = zlib.decompressobj(-15)
+                try:
+                    data = d.decompress(data, len(self.pix) - off + 1)
+                    complete = d.eof
+                except zlib.error:
+                    complete = False
+                if not complete:
+                    self.bad += 1
+                    return False
+            elif enc != ENC_RAW:
+                self.bad += 1
+                return False
+            if off + len(data) > len(self.pix):
                 self.bad += 1
                 return False
             self.pix[off : off + len(data)] = data

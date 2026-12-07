@@ -16,6 +16,7 @@ import subprocess
 import sys
 import time
 import unittest
+import zlib
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -116,6 +117,40 @@ class ScreenTest(unittest.TestCase):
             s.apply(0x7E, b"future")
         )  # unknown type: ignored, not an error
         self.assertEqual(s.bad, bad + 2)
+
+    def _screen(self) -> dd.Screen:
+        s = dd.Screen()
+        s.apply(dd.T_HELLO, struct.pack("<HHBBB", 4, 3, 0, 4, 3))
+        return s
+
+    def _apply(self, s: dd.Screen, raw: bytes) -> None:
+        for kind, p in dd.Decoder().feed(raw):
+            s.apply(kind, p)
+
+    def test_deflate_round_trip(self) -> None:
+        s = self._screen()
+        self._apply(s, dd.pixels_deflate(4, bytes([1, 2, 3, 4] * 2)))
+        self.assertEqual(bytes(s.pix[4:12]), bytes([1, 2, 3, 4] * 2))
+        self.assertEqual(s.bad, 0)
+
+    def test_deflate_past_end(self) -> None:
+        s = self._screen()
+        self._apply(s, dd.pixels_deflate(8, bytes([9] * 5)))  # 5 > 4 left
+        self.assertEqual((s.bad, bytes(s.pix)), (1, bytes(12)))
+
+    def test_deflate_corrupt(self) -> None:
+        s = self._screen()
+        self._apply(
+            s, dd.packet(dd.T_PIXELS, struct.pack("<IB", 0, 1) + b"\xff\xff\xff\xff")
+        )
+        self.assertEqual((s.bad, bytes(s.pix)), (1, bytes(12)))
+
+    def test_deflate_truncated(self) -> None:
+        s = self._screen()
+        c = zlib.compressobj(level=1, wbits=-15)
+        z = c.compress(bytes(range(1, 9)) * 1) + c.flush()
+        self._apply(s, dd.packet(dd.T_PIXELS, struct.pack("<IB", 0, 1) + z[:-2]))
+        self.assertEqual((s.bad, bytes(s.pix)), (1, bytes(12)))
 
     def test_palette_clipped_at_255(self) -> None:
         s = dd.Screen()

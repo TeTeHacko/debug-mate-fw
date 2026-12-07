@@ -1,15 +1,32 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 #include "dm_display.h"
 
+#include <stdint.h>
 #include <string.h>
+
+/* CRC-16/CCITT-FALSE, a byte at a time: the receiver checks ~500 KB/s at 5 Mbaud */
+static uint16_t s_crc_tab[256];
+static bool s_crc_ready;
+
+static void crc_table(void)
+{
+    for (unsigned i = 0; i < 256; i++) {
+        uint16_t c = (uint16_t)(i << 8);
+        for (int b = 0; b < 8; b++) {
+            c = (c & 0x8000) ? (uint16_t)((c << 1) ^ 0x1021) : (uint16_t)(c << 1);
+        }
+        s_crc_tab[i] = c;
+    }
+    s_crc_ready = true; /* idempotent: two first callers compute the same table */
+}
 
 uint16_t dm_disp_crc16(const uint8_t *data, size_t n, uint16_t crc)
 {
+    if (!s_crc_ready) {
+        crc_table();
+    }
     for (size_t i = 0; i < n; i++) {
-        crc ^= (uint16_t)(data[i] << 8);
-        for (int b = 0; b < 8; b++) {
-            crc = (crc & 0x8000) ? (uint16_t)((crc << 1) ^ 0x1021) : (uint16_t)(crc << 1);
-        }
+        crc = (uint16_t)((crc << 8) ^ s_crc_tab[(crc >> 8) ^ data[i]]);
     }
     return crc;
 }
@@ -110,6 +127,13 @@ size_t dm_disp_pixels(uint32_t offset, const uint8_t *px, size_t n, uint8_t *out
     uint8_t p[5] = {(uint8_t)offset, (uint8_t)(offset >> 8), (uint8_t)(offset >> 16),
                     (uint8_t)(offset >> 24), 0};
     return dm_disp_packet(DM_DISP_PIXELS, p, sizeof p, px, n, out, cap);
+}
+
+size_t dm_disp_pixels_enc(uint32_t offset, uint8_t enc, const uint8_t *data, size_t n, uint8_t *out, size_t cap)
+{
+    uint8_t p[5] = {(uint8_t)offset, (uint8_t)(offset >> 8), (uint8_t)(offset >> 16),
+                    (uint8_t)(offset >> 24), enc};
+    return dm_disp_packet(DM_DISP_PIXELS, p, sizeof p, data, n, out, cap);
 }
 
 size_t dm_disp_frame(uint16_t n, uint8_t *out, size_t cap)
@@ -280,16 +304,22 @@ bool dm_disp_screen_apply(dm_disp_screen_t *s, uint8_t type, const uint8_t *p, s
         if (!s->w) {
             return false; /* joined mid-stream: nothing to draw into until the next HELLO */
         }
-        if (n < 5 || p[4] != 0) {
+        size_t total = (size_t)s->w * s->h;
+        if (n < 5 || get32(p) > total) {
             s->bad++;
             return false;
         }
         size_t off = get32(p), len = n - 5;
-        if (off > (size_t)s->w * s->h || len > (size_t)s->w * s->h - off) {
+        if (p[4] == DM_DISP_ENC_RAW && len <= total - off) {
+            memcpy(s->build + off, p + 5, len);
+        } else if (p[4] == DM_DISP_ENC_DEFLATE && s->inflate) {
+            if (s->inflate(p + 5, len, s->build + off, total - off) == SIZE_MAX) {
+                s->bad++; /* a broken stream, or one that runs past the frame: what it wrote is overdrawn
+                           * by the next frame */
+            }
+        } else {
             s->bad++;
-            return false;
         }
-        memcpy(s->build + off, p + 5, len);
         return false;
     }
     case DM_DISP_FRAME: {

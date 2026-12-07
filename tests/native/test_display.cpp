@@ -4,6 +4,8 @@
 #include <string>
 #include <vector>
 
+#include <zlib.h>
+
 #include "check.h"
 #include "dm_display.h"
 
@@ -235,8 +237,78 @@ static void test_fit_and_scale()
     CHECK(out[4] == 0xAAAA, "the stride's gap untouched");
 }
 
+static size_t zinflate(const uint8_t *in, size_t n, uint8_t *out, size_t cap)
+{
+    z_stream z{};
+    if (inflateInit2(&z, -15) != Z_OK) return SIZE_MAX;
+    z.next_in = const_cast<uint8_t *>(in);
+    z.avail_in = (uInt)n;
+    z.next_out = out;
+    z.avail_out = (uInt)cap;
+    int r = inflate(&z, Z_FINISH);
+    size_t got = cap - z.avail_out;
+    inflateEnd(&z);
+    return r == Z_STREAM_END ? got : SIZE_MAX;
+}
+
+static Bytes zdeflate(const Bytes &in)
+{
+    z_stream z{};
+    deflateInit2(&z, 1, Z_DEFLATED, -15, 8, Z_DEFAULT_STRATEGY);
+    Bytes out(in.size() + 64);
+    z.next_in = const_cast<uint8_t *>(in.data());
+    z.avail_in = (uInt)in.size();
+    z.next_out = out.data();
+    z.avail_out = (uInt)out.size();
+    deflate(&z, Z_FINISH);
+    out.resize(out.size() - z.avail_out);
+    deflateEnd(&z);
+    return out;
+}
+
+static void test_deflate()
+{
+    static uint8_t build[64], shown[64];
+    dm_disp_screen_t s;
+    dm_disp_screen_init(&s, build, shown, sizeof build);
+    uint8_t hello[7] = {8, 0, 8, 0, 0, 0, 0};
+    dm_disp_screen_apply(&s, DM_DISP_HELLO, hello, 7, true);
+    Bytes px(16);
+    for (size_t i = 0; i < px.size(); i++) px[i] = (uint8_t)(i / 4 + 1);
+    Bytes z = zdeflate(px);
+
+    // no inflate supplied: a bad packet
+    size_t n = dm_disp_pixels_enc(8, DM_DISP_ENC_DEFLATE, z.data(), z.size(), g_out, sizeof g_out);
+    apply_packet(&s, g_out, n);
+    CHECK(s.bad == 1 && build[8] == 0, "no inflate: bad");
+
+    s.inflate = zinflate;
+    apply_packet(&s, g_out, n);
+    CHECK(s.bad == 1 && std::memcmp(build + 8, px.data(), 16) == 0, "rows 1-2 inflated");
+
+    // a stream that would run past the frame's end
+    n = dm_disp_pixels_enc(56, DM_DISP_ENC_DEFLATE, z.data(), z.size(), g_out, sizeof g_out);
+    apply_packet(&s, g_out, n);
+    CHECK(s.bad == 2, "past the end: bad (%u)", (unsigned)s.bad);
+
+    // corrupt / cut streams
+    Bytes broken = z;
+    broken.resize(broken.size() / 2);
+    n = dm_disp_pixels_enc(0, DM_DISP_ENC_DEFLATE, broken.data(), broken.size(), g_out, sizeof g_out);
+    apply_packet(&s, g_out, n);
+    CHECK(s.bad == 3, "cut: bad (%u)", (unsigned)s.bad);
+    const uint8_t junk[] = {0xFF, 0xFF, 0xFF, 0xFF};
+    n = dm_disp_pixels_enc(0, DM_DISP_ENC_DEFLATE, junk, sizeof junk, g_out, sizeof g_out);
+    apply_packet(&s, g_out, n);
+    CHECK(s.bad == 4, "junk: bad (%u)", (unsigned)s.bad);
+    n = dm_disp_pixels_enc(0, 7, px.data(), px.size(), g_out, sizeof g_out);
+    apply_packet(&s, g_out, n);
+    CHECK(s.bad == 5, "unknown encoding: bad");
+}
+
 int main()
 {
+    test_deflate();
     test_screen();
     test_fit_and_scale();
     test_crc();

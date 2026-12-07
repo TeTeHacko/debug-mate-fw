@@ -24,6 +24,11 @@ enum {
     DM_DISP_KEY = 0x10,     /* usage:u8 state:u8 (1 down, 0 up) */
 };
 
+enum {
+    DM_DISP_ENC_RAW = 0,     /* PIXELS data = the indices */
+    DM_DISP_ENC_DEFLATE = 1, /* PIXELS data = raw DEFLATE (RFC 1951) of the indices */
+};
+
 #define DM_DISP_MAX_PACKET 8192u /* decoded: type + payload + CRC */
 /* the most bytes one packet takes on the wire: both delimiters and the COBS overhead */
 #define DM_DISP_WIRE_MAX(body) ((body) + (body) / 254u + 3u)
@@ -40,6 +45,8 @@ size_t dm_disp_packet(uint8_t type, const uint8_t *head, size_t head_n, const ui
 size_t dm_disp_hello(uint16_t w, uint16_t h, uint8_t aspect_w, uint8_t aspect_h, uint8_t *out,
                      size_t cap);
 size_t dm_disp_pixels(uint32_t offset, const uint8_t *px, size_t n, uint8_t *out, size_t cap);
+/* PIXELS with an encoding: `data` is already encoded (DM_DISP_ENC_DEFLATE: the sender's deflate) */
+size_t dm_disp_pixels_enc(uint32_t offset, uint8_t enc, const uint8_t *data, size_t n, uint8_t *out, size_t cap);
 size_t dm_disp_frame(uint16_t n, uint8_t *out, size_t cap);
 size_t dm_disp_key(uint8_t usage, bool down, uint8_t *out, size_t cap);
 
@@ -72,6 +79,10 @@ dm_disp_rx_event_t dm_disp_rx_byte(dm_disp_rx_t *r, uint8_t b);
 
 /* ── The receiver's frame (the Mate's display view) ──────────────────────────────────────── */
 
+/* Inflates raw DEFLATE `in` into `out` (at most `cap` bytes): the length, or SIZE_MAX if it fails
+ * or would not fit. Supplied by the platform (the ESP32-S3 ROM's tinfl, zlib on a host). */
+typedef size_t (*dm_disp_inflate_fn)(const uint8_t *in, size_t n, uint8_t *out, size_t cap);
+
 /* Packets build the next frame in `build` / `pal`; FRAME copies it to `shown` / `shown_pal`, which
  * is all a renderer looks at: a HELLO (it clears `build`) or the rows of the next frame never show
  * half done. Buffers come from the caller (PSRAM), `cap` pixels each. */
@@ -86,6 +97,7 @@ typedef struct {
     bool copy_pending;           /* FRAME came while `shown` was busy: dm_disp_screen_publish() */
     uint32_t frames, lost, bad;  /* frames shown, gaps in their counter, packets that did not fit */
     int32_t last_frame;          /* -1 = none yet */
+    dm_disp_inflate_fn inflate;  /* NULL: DEFLATE pixels are bad packets */
 } dm_disp_screen_t;
 
 void dm_disp_screen_init(dm_disp_screen_t *s, uint8_t *build, uint8_t *shown, size_t cap);

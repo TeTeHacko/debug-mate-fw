@@ -53,6 +53,10 @@ golden: $(BUILD)/gen_golden
 $(BUILD)/test_%: test_%.cpp check.h $(CORE_OBJS) | $(BUILD)
 	$(CXX) $(CXXFLAGS) $(INC) $< $(CORE_OBJS) -lm -o $@
 
+# test_display: zlib stands in for the ROM's inflate (DEFLATE-encoded pixels)
+$(BUILD)/test_display: test_display.cpp check.h $(CORE_OBJS) | $(BUILD)
+	$(CXX) $(CXXFLAGS) $(INC) $< $(CORE_OBJS) -lm -lz -o $@
+
 $(BUILD)/test_current: test_current.cpp check.h current_vectors.h golden_current.h $(CORE_OBJS) | $(BUILD)
 	$(CXX) $(CXXFLAGS) $(INC) $< $(CORE_OBJS) -lm -o $@
 
