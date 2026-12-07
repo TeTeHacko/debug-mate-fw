@@ -3,8 +3,10 @@
  * they become plain GPIOs. Grove has 10 kΩ pull-ups on both sides of its level shifter, so the
  * ESP's own pulls stay off; on the XIAO side nothing of ours is imposed on the target.
  *
- * I2C (Grove only): bit-banged master (dm_swi2c) on pin 1 = SCL (IO44) and pin 2 = SDA (IO43),
- * ~100 kHz. Every second: bus check (+ recovery of a stuck SDA), scan 0x08..0x77, identify new
+ * I2C master: bit-banged (dm_swi2c) on pin 1 = SCL (IO44) and pin 2 = SDA (IO43), ~100 kHz — on
+ * Grove, or as an explicit choice on the XIAO port (D6 = SCL, D7 = SDA: the board in the socket as an
+ * I2C slave, or a 3.3 V sensor on the header with the socket empty); there the internal pull-ups are
+ * on with it, and arriving in I2C on XIAO always starts as the sniffer (dm_port_enter). Every second: bus check (+ recovery of a stuck SDA), scan 0x08..0x77, identify new
  * devices and take one measurement of each sensor dm_i2cdev knows — an ACK alone says little
  * (a broken SHT41 still answers its address). Only identified devices get their documented
  * measurement commands; anything else is written only on request (dmctl i2c write).
@@ -81,11 +83,12 @@ static volatile uint32_t s_gen; /* bumped by every port_set (the task restarts i
 
 /* ── pins ─────────────────────────────────────────────────────────────── */
 
-static volatile bool s_pullup; /* port_set_pullups */
+static volatile bool s_pullup;   /* port_set_pullups */
+static volatile bool s_master_pu; /* the master on the XIAO port: open drain needs them */
 
 static bool pullups_on(void)
 {
-    return s_pullup && !bridge_get_grove();
+    return (s_pullup || s_master_pu) && !bridge_get_grove();
 }
 
 static void pins_config(gpio_mode_t mode)
@@ -1287,7 +1290,12 @@ void port_set(bool grove, dm_port_mode_t mode, dm_io_type_t io, dm_i2c_role_t ro
     if (!s_lock) {
         return;
     }
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    dm_port_mode_t was_mode = s_mode;
+    xSemaphoreGive(s_lock);
+    dm_port_enter(bridge_get_grove(), was_mode, grove, mode, &role); /* XIAO: arrive as the sniffer */
     dm_port_normalize(grove, &mode, &io, &role);
+    s_master_pu = !grove && mode == DM_PORT_I2C && role == DM_I2C_MASTER;
     if (grove || mode == DM_PORT_UART) {
         s_pullup = false; /* the pull-ups belong to the XIAO port's I2C / IO: off when it leaves them */
     }
@@ -1543,6 +1551,7 @@ bool port_get_pullups(void)
     xSemaphoreTake(s_lock, portMAX_DELAY);
     mode_ok = s_mode != DM_PORT_UART;
     xSemaphoreGive(s_lock);
+    /* the user's XIAO+PU choice (stored in the settings); the master on XIAO adds its own on top */
     return s_pullup && mode_ok && !bridge_get_grove();
 }
 

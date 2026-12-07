@@ -173,13 +173,13 @@ static void test_port_modes()
     CHECK(dm_ui_handle(&ui, DM_EV_CLICK) == DM_ACT_PORT_CHANGED && !ui.grove && ui.port_mode == DM_PORT_IO &&
               ui.io_type == DM_IO_LEVELS && rows_of(ui) == "port,mode,view",
           "XIAO: IO levels only (%s)", rows_of(ui).c_str());
-    // On XIAO: IO → UART → I2C (as the sniffer: the target is the master there) → IO.
+    // On XIAO: IO → UART → I2C (always arriving as the sniffer: nothing driven) → IO.
     dm_ui_handle(&ui, DM_EV_CW);
     dm_ui_handle(&ui, DM_EV_CLICK);
     CHECK(ui.port_mode == DM_PORT_UART, "IO → UART");
     dm_ui_handle(&ui, DM_EV_CLICK);
     CHECK(ui.port_mode == DM_PORT_I2C && ui.i2c_role == DM_I2C_SNIFF, "UART → I2C sniff on XIAO (%d)", ui.i2c_role);
-    // the role row: sniff → device → sniff (no master on XIAO)
+    // the role row: sniff → device → master (explicit choices on XIAO) → sniff
     dm_ui_handle(&ui, DM_EV_CW);
     dm_ui_handle(&ui, DM_EV_CLICK);
     CHECK(ui.i2c_role == DM_I2C_DEVICE && rows_of(ui) == "port,mode,role,device,view", "device: %s", rows_of(ui).c_str());
@@ -187,16 +187,30 @@ static void test_port_modes()
     CHECK(dm_ui_handle(&ui, DM_EV_CLICK) == DM_ACT_EMU_KIND && ui.i2c_emu == 1, "device kind → AHT20");
     dm_ui_handle(&ui, DM_EV_CCW);
     dm_ui_handle(&ui, DM_EV_CLICK);
-    CHECK(ui.i2c_role == DM_I2C_SNIFF, "skips master on XIAO");
+    CHECK(ui.i2c_role == DM_I2C_MASTER, "master on XIAO as an explicit choice (%d)", ui.i2c_role);
+    // leaving I2C and coming back: the sniffer again, not the master
     dm_ui_handle(&ui, DM_EV_CCW);
+    dm_ui_handle(&ui, DM_EV_CLICK);
+    CHECK(ui.port_mode == DM_PORT_IO, "I2C → IO");
+    dm_ui_handle(&ui, DM_EV_CLICK);
+    dm_ui_handle(&ui, DM_EV_CLICK);
+    CHECK(ui.port_mode == DM_PORT_I2C && ui.i2c_role == DM_I2C_SNIFF, "back in I2C on XIAO: sniff (%d)", ui.i2c_role);
     dm_ui_handle(&ui, DM_EV_CLICK);
     CHECK(ui.port_mode == DM_PORT_IO, "I2C → IO");
     // Grove I2C master, then the port goes to XIAO (e.g. dmctl target xiao): normalize → sniff.
     dm_port_mode_t m = DM_PORT_I2C;
     dm_io_type_t io = DM_IO_LEVELS;
     dm_i2c_role_t role = DM_I2C_MASTER;
-    CHECK(dm_port_normalize(false, &m, &io, &role) && m == DM_PORT_I2C && role == DM_I2C_SNIFF,
-          "I2C master on XIAO → sniff");
+    CHECK(!dm_port_normalize(false, &m, &io, &role) && role == DM_I2C_MASTER, "the master exists on XIAO");
+    CHECK(dm_port_enter(true, DM_PORT_I2C, false, DM_PORT_I2C, &role) && role == DM_I2C_SNIFF,
+          "Grove master moved to XIAO → sniff");
+    role = DM_I2C_DEVICE;
+    CHECK(dm_port_enter(false, DM_PORT_UART, false, DM_PORT_I2C, &role) && role == DM_I2C_SNIFF,
+          "UART → I2C on XIAO → sniff");
+    role = DM_I2C_MASTER;
+    CHECK(!dm_port_enter(false, DM_PORT_I2C, false, DM_PORT_I2C, &role) && role == DM_I2C_MASTER,
+          "chosen within I2C on XIAO: kept");
+    CHECK(!dm_port_enter(false, DM_PORT_UART, true, DM_PORT_I2C, &role) && role == DM_I2C_MASTER, "Grove: kept");
     m = DM_PORT_IO, io = DM_IO_OUTPUT;
     CHECK(dm_port_normalize(false, &m, &io, &role) && m == DM_PORT_IO && io == DM_IO_LEVELS, "output on XIAO → levels");
     CHECK(!dm_port_normalize(true, &m, &io, &role), "Grove allows everything");

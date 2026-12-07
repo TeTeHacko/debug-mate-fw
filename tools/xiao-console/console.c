@@ -21,6 +21,8 @@
  * shunt, bus), MAX17048 0x36 (VERSION, VCELL), anything else reg 0 → 2. Watch it with the Mate's I2C sniffer.
  * `i2cx`: the same with the lines crossed (SDA = D6, SCL = D7), like a board that wires its bus the
  * other way round — the Mate's sniffer has to find that out from the traffic.
+ * `i2cs`: an I2C slave at 0x42 (D6 SCL, D7 SDA) with a few registers, for the Mate's master on the
+ * XIAO port (dmctl i2c --xiao …).
  *
  * Bare metal, HFINT clock (±1.5 %), RTC1 at 32768 Hz on LFRC for time; an application at 0x27000
  * started by the UF2 bootloader (MBR + SoftDevice stay, the SoftDevice unused). It replaces the
@@ -106,6 +108,30 @@
 #define SHORTS_LASTTX_STARTRX (1u << 7)
 #define SHORTS_LASTTX_STOP (1u << 9)
 #define SHORTS_LASTRX_STOP (1u << 12)
+
+/* TWIS0: the same instance as an I2C slave (nRF52840 PS §6.32) */
+#define TWIS_RESUME REG(TWIM0 + 0x020)
+#define TWIS_PREPARERX REG(TWIM0 + 0x030)
+#define TWIS_PREPARETX REG(TWIM0 + 0x034)
+#define TWIS_STOPPED REG(TWIM0 + 0x104)
+#define TWIS_ERROR REG(TWIM0 + 0x124)
+#define TWIS_WRITE REG(TWIM0 + 0x164)
+#define TWIS_READ REG(TWIM0 + 0x168)
+#define TWIS_SHORTS REG(TWIM0 + 0x200) /* WRITE_SUSPEND bit 13, READ_SUSPEND bit 14 */
+#define TWIS_ERRORSRC REG(TWIM0 + 0x4D0)
+#define TWIS_ENABLE REG(TWIM0 + 0x500)
+#define TWIS_PSEL_SCL REG(TWIM0 + 0x508)
+#define TWIS_PSEL_SDA REG(TWIM0 + 0x50C)
+#define TWIS_RXD_PTR REG(TWIM0 + 0x534)
+#define TWIS_RXD_MAXCNT REG(TWIM0 + 0x538)
+#define TWIS_RXD_AMOUNT REG(TWIM0 + 0x53C)
+#define TWIS_TXD_PTR REG(TWIM0 + 0x544)
+#define TWIS_TXD_MAXCNT REG(TWIM0 + 0x548)
+#define TWIS_TXD_AMOUNT REG(TWIM0 + 0x54C)
+#define TWIS_ADDRESS0 REG(TWIM0 + 0x588)
+#define TWIS_CONFIG REG(TWIM0 + 0x594)
+#define TWIS_ORC REG(TWIM0 + 0x5C0)
+#define SLAVE_ADDR 0x42
 
 static const struct {
     char name;
@@ -340,6 +366,87 @@ static int twim_xfer(uint8_t addr, const uint8_t *w, uint32_t wn, uint8_t *r, ui
     return ok;
 }
 
+/* `i2cs`: an I2C slave at 0x42 on D6 SCL / D7 SDA for the Mate's I2C master on the XIAO port —
+ * registers like a small sensor: a pointer write, then reads / writes auto-increment (wrapping at
+ * 32); 0x00 = A5 (an id), 0x01 = reads so far, 0x10-0x1F read / write, the rest reads 00. */
+static void slave(void)
+{
+    puts_("I2C slave at 0x42 on D6 SCL / D7 SDA (0x00 = A5, 0x01 = reads, 0x10-0x1F read / write); "
+          "the UART stops now (reset to get it back)\n");
+    uart_off();
+    UART_PSEL_TXD = 0xFFFFFFFFu;
+    UART_PSEL_RXD = 0xFFFFFFFFu;
+    P1_PIN_CNF(TX_PIN) = (3u << 2) | (6u << 8); /* input connected, pull-up, S0D1 (open drain) */
+    P1_PIN_CNF(RX_PIN) = (3u << 2) | (6u << 8);
+    static uint8_t regs[32], rx[33], tx[32];
+    volatile uint8_t *r = regs; /* .bss is not zeroed here; volatile: no memset() call either */
+    for (unsigned i = 0; i < sizeof regs; i++) {
+        r[i] = 0;
+    }
+    regs[0] = 0xA5;
+    uint8_t ptr = 0;
+    int rx_pending = 0, tx_pending = 0;
+    TWIS_PSEL_SCL = 32 + TX_PIN;
+    TWIS_PSEL_SDA = 32 + RX_PIN;
+    TWIS_ADDRESS0 = SLAVE_ADDR;
+    TWIS_CONFIG = 1;
+    TWIS_ORC = 0xFF; /* read past the buffer */
+    TWIS_SHORTS = (1u << 13) | (1u << 14);
+    TWIS_RXD_PTR = (uint32_t)rx;
+    TWIS_RXD_MAXCNT = sizeof rx;
+    TWIS_TXD_PTR = (uint32_t)tx;
+    TWIS_TXD_MAXCNT = sizeof tx;
+    TWIS_ENABLE = 9;
+    TWIS_PREPARERX = 1;
+    for (;;) {
+        if (TWIS_WRITE) { /* addressed for a write (suspended): the RX buffer is ready */
+            TWIS_WRITE = 0;
+            TWIS_PREPARERX = 1;
+            rx_pending = 1;
+            TWIS_RESUME = 1;
+        }
+        int read = TWIS_READ != 0;
+        int stopped = TWIS_STOPPED != 0;
+        if (read || stopped) {
+            if (rx_pending) { /* the pointer (+ data) of the write that ended here */
+                uint32_t n = TWIS_RXD_AMOUNT;
+                if (n) {
+                    ptr = rx[0] & 31;
+                    for (uint32_t k = 1; k < n; k++, ptr = (ptr + 1) & 31) {
+                        if (ptr >= 0x10) {
+                            regs[ptr] = rx[k];
+                        }
+                    }
+                }
+                rx_pending = 0;
+            }
+            if (tx_pending && stopped) { /* the read that ended: the pointer moves on */
+                ptr = (uint8_t)((ptr + TWIS_TXD_AMOUNT) & 31);
+                tx_pending = 0;
+            }
+        }
+        if (read) { /* addressed for a read (suspended): the answer from the pointer */
+            TWIS_READ = 0;
+            regs[1]++;
+            for (unsigned k = 0; k < sizeof tx; k++) {
+                tx[k] = regs[(ptr + k) & 31];
+            }
+            TWIS_PREPARETX = 1;
+            tx_pending = 1;
+            TWIS_RESUME = 1;
+        }
+        if (stopped) {
+            TWIS_STOPPED = 0;
+            TWIS_PREPARERX = 1;
+        }
+        if (TWIS_ERROR) {
+            TWIS_ERROR = 0;
+            TWIS_ERRORSRC = TWIS_ERRORSRC; /* write-1-to-clear */
+            TWIS_PREPARERX = 1;
+        }
+    }
+}
+
 static void exerciser(int crossed)
 {
     puts_(crossed ? "I2C master on D6 SDA / D7 SCL (crossed), 100 kHz; the UART stops now (reset to get it back)\n"
@@ -410,6 +517,7 @@ static void help(void)
           "info:   help | info | uptime | temp\n"
           "i2c:    i2c (D6 / D7 become an I2C master scanning + reading the bus every 2 s, until reset),\n"
           "        i2cx (the same with SDA on D6, SCL on D7: a bus wired the other way round)\n"
+          "        i2cs (an I2C slave at 0x42 on D6 SCL / D7 SDA for the Mate's master, until reset)\n"
           "idle = CPU asleep with the UART receiver on\n");
 }
 
@@ -559,6 +667,8 @@ static void cmd(char *line)
         exerciser(0);
     } else if (streq(line, "i2cx")) {
         exerciser(1);
+    } else if (streq(line, "i2cs")) {
+        slave();
     } else if ((a = word(line, "echo"))) {
         puts_(a);
         puts_("\n");

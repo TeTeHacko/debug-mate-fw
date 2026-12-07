@@ -228,14 +228,15 @@ options:
   --type {levels,dht,ultrasonic,output}
                         IO mode
   --role {master,sniff,device}
-                        I2C mode
+                        I2C role (default: master on Grove, sniff on XIAO; master / device on XIAO
+                        drive D6 / D7)
   --pullups {on,off}    XIAO port, I2C / IO: the Mate's internal pull-ups on D6 / D7 (~45 kΩ)
 ```
 
 ## i2c
 
 ```
-usage: dmctl i2c [-h] [--at AT] [--temp TEMP] [--rh RH] [--press PRESS] [--volts VOLTS]
+usage: dmctl i2c [-h] [--xiao] [--at AT] [--temp TEMP] [--rh RH] [--press PRESS] [--volts VOLTS]
                  [--current CURRENT] [--shunt SHUNT] [--soc SOC] [--rate RATE] [--inputs INPUTS]
                  {scan,read,write,sniff,device} [addr] [bytes ...]
 
@@ -246,6 +247,9 @@ positional arguments:
 
 options:
   -h, --help            show this help message and exit
+  --xiao                scan / read / write as the master on the XIAO port (D6 SCL, D7 SDA): the
+                        board in the socket as a slave, or a 3.3 V sensor on the header (5V+ /
+                        5V−) with the socket empty
   --at AT               device: its address (e.g. 0x76, 0x45; default the usual one)
   --temp TEMP           device: °C
   --rh RH               device: % RH

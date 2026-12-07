@@ -32,7 +32,8 @@ dmctl version            # the Mate answers? (prints e.g. v0.3.0)
   unless the owner allows writing; back its flash up before overwriting
   (`openocd … -c init -c "dump_image backup/x.bin 0x0 0x100000" -c shutdown`).
 - **The XIAO port is a foreign board's pins.** UART, passive IO levels and the I2C sniffer are safe
-  there; the simulated I2C sensor (`i2c device`) drives the target's bus — only when asked for it.
+  there; the I2C master (`i2c … --xiao`) and the simulated sensor (`i2c device`) drive the target's
+  D6 / D7 — only when asked for it (a board in the socket as an I2C slave, or the socket empty).
 - **Grove is 5 V** (supply and 10 kΩ pull-ups): never wire a bare 3.3 V part or a target pin to it.
 - Serial ports only via `/dev/serial/by-id/`, never `/dev/ttyACM*`.
 - The Mate's calibration EEPROM is read-only by design; nothing here writes it.
@@ -89,6 +90,7 @@ dmctl i2c read 0x77 0xD0 1; dmctl i2c write 0x44 0xfd
 dmctl i2c sniff; dmctl log -f        # every transaction of the port's bus, decoded; nothing driven
 dmctl port                           # the current mode + the live view (devices with values)
 dmctl i2c device bmp280 --at 0x76 --temp 31 --press 990   # simulate a sensor (XIAO port: explicit!)
+dmctl i2c scan --xiao; dmctl i2c read 0x42 0x00 1 --xiao  # the master on D6 SCL / D7 SDA (explicit!)
 ```
 
 Simulated: ds3231, aht20, sht4x, bmp280, bme280, bmp388, ina226, max17048, pcf8574 (values per kind:

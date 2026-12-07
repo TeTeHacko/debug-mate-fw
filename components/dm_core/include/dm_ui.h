@@ -37,12 +37,13 @@ typedef enum { DM_PAGE_MENU, DM_PAGE_PORT, DM_PAGE_BAUD, DM_PAGE_POWER, DM_PAGE_
 typedef enum { DM_EV_CW, DM_EV_CCW, DM_EV_CLICK, DM_EV_LONG } dm_ev_t;
 typedef enum { DM_MENU_PORT = 0, DM_MENU_POWER = 1, DM_MENU_BOARD = 2, DM_MENU_ITEMS } dm_menu_item_t;
 
-/* What the bridge pins do. On the XIAO port (a foreign board's D6/D7) only UART, passive IO
- * levels and I2C sniffing — plus, as an explicit owner-approved mode, an emulated I2C device
- * (it answers its address on the target's bus). Nothing else is driven there. */
+/* What the bridge pins do. On the XIAO port (a foreign board's D6/D7) UART, passive IO levels and
+ * I2C sniffing — plus, as explicit choices, the I2C master (the board in the socket as an I2C
+ * slave, or a 3.3 V sensor on the header with the socket empty) and an emulated I2C device: both
+ * drive D6 / D7, so entering I2C on the XIAO port always starts as the sniffer (dm_port_enter). */
 typedef enum { DM_PORT_UART, DM_PORT_I2C, DM_PORT_IO, DM_PORT_MODES } dm_port_mode_t;
 typedef enum {
-    DM_I2C_MASTER, /* Grove only: the tester (scan, identify, measure) */
+    DM_I2C_MASTER, /* the tester (scan, identify, measure, raw transactions); XIAO: explicit */
     DM_I2C_SNIFF,  /* passive: every transaction on the bus as a log line */
     DM_I2C_DEVICE, /* an emulated sensor answering a master (+ the sniffer log) */
     DM_I2C_ROLES
@@ -78,9 +79,14 @@ extern const char *const dm_i2c_role_name[DM_I2C_ROLES];   /* "master", "sniff",
 
 /* Whether a mode / IO type / I2C role may run on the port (grove = Grove, else XIAO). */
 bool dm_port_allowed(bool grove, dm_port_mode_t mode, dm_io_type_t io, dm_i2c_role_t role);
-/* Falls back to what the port allows (XIAO: the I2C master → sniff, an active IO type → levels).
- * Returns true if anything changed. */
+/* Falls back to what the port allows (XIAO: an active IO type → levels). Returns true if anything
+ * changed. */
 bool dm_port_normalize(bool grove, dm_port_mode_t *mode, dm_io_type_t *io, dm_i2c_role_t *role);
+
+/* Arriving in I2C on the XIAO port (from another port or mode) starts passive: a master / device
+ * role becomes sniff — they drive the target's pins only when chosen in I2C mode. Returns true if
+ * the role changed. */
+bool dm_port_enter(bool was_grove, dm_port_mode_t was_mode, bool grove, dm_port_mode_t mode, dm_i2c_role_t *role);
 
 /* Actions for the surroundings (HW) that the state machine does not perform itself. */
 typedef enum {

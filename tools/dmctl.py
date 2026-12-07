@@ -662,12 +662,23 @@ def port_info(
     mode: str | None = None,
     io: str = "levels",
     role: str = "master",
+    explicit: bool = False,
 ) -> dict[str, str]:
     """The bridge pins' mode (DM_REQ_PORT); with `mode` set it first (the Mate falls back to what
-    the port allows: XIAO has UART and IO levels only)."""
+    the port allows: XIAO has IO levels only, and arriving in I2C there starts as the sniffer).
+    explicit: the I2C role was asked for — on XIAO the master / device role is then set in a
+    second step, within I2C (they drive the target's D6 / D7)."""
     w_value = 0xFFFF if mode is None else PORT_MODES.index(mode)
     w_index = IO_TYPES.index(io) | I2C_ROLES.index(role) << 8
     raw = bytes(dev.ctrl_transfer(REQ_IN, PORT, w_value, w_index, 5))
+    if (
+        explicit
+        and mode == "i2c"
+        and len(raw) > 3
+        and raw[0] == 1
+        and raw[3] != I2C_ROLES.index(role)
+    ):
+        raw = bytes(dev.ctrl_transfer(REQ_IN, PORT, w_value, w_index, 5))
     if len(raw) < 3:
         return {
             "mode": "uart",
@@ -718,15 +729,21 @@ def i2c_xfer(
     raise TimeoutError("no I2C result")
 
 
-def ensure_i2c(dev: usb.core.Device) -> bool:
-    """Switch the port to I2C (Grove) if needed; False if the port does not allow it."""
+def ensure_i2c(dev: usb.core.Device, xiao: bool = False) -> bool:
+    """The I2C master on Grove — or, with xiao, on the XIAO port (D6 SCL, D7 SDA: the board in
+    the socket as a slave, or a 3.3 V sensor on the header) — switched to if needed."""
     p = port_info(dev)
-    if p["mode"] == "i2c" and p["role"] == "master":
+    if p["mode"] == "i2c" and p["role"] == "master" and (p["port"] == "xiao") == xiao:
         return True
-    if p["port"] != "grove":
-        dev.ctrl_transfer(REQ_OUT, SET_TARGET, 1, 0)
-    p = port_info(dev, "i2c", role="master")
-    print("port: Grove I2C master", file=sys.stderr)
+    if (p["port"] == "xiao") != xiao:
+        dev.ctrl_transfer(REQ_OUT, SET_TARGET, 0 if xiao else 1, 0)
+    p = port_info(dev, "i2c", role="master", explicit=True)
+    print(
+        "port: XIAO I2C master (D6 SCL, D7 SDA, internal pull-ups on)"
+        if xiao
+        else "port: Grove I2C master",
+        file=sys.stderr,
+    )
     time.sleep(1.5)  # the first scan
     return p["mode"] == "i2c" and p["role"] == "master"
 
@@ -786,7 +803,7 @@ def i2c(dev: usb.core.Device, args: argparse.Namespace) -> int:
         except ValueError as e:
             print(f"device: {e}", file=sys.stderr)
             return 2
-        p = port_info(dev, "i2c", role="device")
+        p = port_info(dev, "i2c", role="device", explicit=True)
         dev.ctrl_transfer(REQ_OUT, EMU, 0, 0, data)
         time.sleep(0.3)
         print(f"{p['port']}: emulating {kind}")
@@ -799,7 +816,7 @@ def i2c(dev: usb.core.Device, args: argparse.Namespace) -> int:
             file=sys.stderr,
         )
         return 0
-    if not ensure_i2c(dev):
+    if not ensure_i2c(dev, args.xiao):
         print("could not switch the port to I2C", file=sys.stderr)
         return 1
     if args.op == "scan":
@@ -1757,7 +1774,12 @@ def make_web_server(
                     )
                 if "mode" in q:
                     port_info(
-                        dev, q["mode"], q.get("io", "levels"), q.get("role", "master")
+                        dev,
+                        q["mode"],
+                        q.get("io", "levels"),
+                        q.get("role", "master"),
+                        explicit="explicit"
+                        in q,  # the role chosen (XIAO: master / device drive D6 / D7)
                     )
                 if emu_data:  # the emulated I2C device; a DS3231 gets this PC's time
                     dev.ctrl_transfer(REQ_OUT, EMU, 0, 0, emu_data)
@@ -1845,6 +1867,12 @@ def build_parser() -> argparse.ArgumentParser:
     ic.add_argument("addr", nargs="?", default="0", help="7-bit address (read / write)")
     ic.add_argument("bytes", nargs="*", help="read: [REG…] N; write: bytes")
     ic.add_argument(
+        "--xiao",
+        action="store_true",
+        help="scan / read / write as the master on the XIAO port (D6 SCL, D7 SDA): the board in the "
+        "socket as a slave, or a 3.3 V sensor on the header (5V+ / 5V−) with the socket empty",
+    )
+    ic.add_argument(
         "--at", help="device: its address (e.g. 0x76, 0x45; default the usual one)"
     )
     for key, what in (
@@ -1864,7 +1892,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     po.add_argument("mode", nargs="?", choices=PORT_MODES)
     po.add_argument("--type", default="levels", choices=IO_TYPES, help="IO mode")
-    po.add_argument("--role", default="master", choices=I2C_ROLES, help="I2C mode")
+    po.add_argument(
+        "--role",
+        choices=I2C_ROLES,
+        help="I2C role (default: master on Grove, sniff on XIAO; master / device on XIAO drive D6 / D7)",
+    )
     po.add_argument(
         "--pullups",
         choices=("on", "off"),
@@ -2093,7 +2125,13 @@ def main() -> int:
     elif cmd == "i2c":
         return i2c(dev, args)
     elif cmd == "port":
-        p = port_info(dev, args.mode, args.type, args.role)
+        p = port_info(
+            dev,
+            args.mode,
+            args.type,
+            args.role or "master",
+            explicit=args.role is not None,
+        )
         if args.pullups:
             on = pullups(dev, args.pullups == "on")
             p["pullups"] = "on" if on else "off"
@@ -2106,10 +2144,11 @@ def main() -> int:
         if p["mode"] != "uart":
             time.sleep(1.5 if args.mode else 0)
             print(port_live(dev).rstrip())
-        want = {"io": args.type, "i2c": args.role}.get(args.mode or "", "")
+        want = {"io": args.type, "i2c": args.role or sub_mode}.get(args.mode or "", "")
         if args.mode and (p["mode"], sub_mode) != (args.mode, want):
             print(
-                "the XIAO port allows UART, IO levels and I2C sniff / device",
+                "the XIAO port starts I2C as the sniffer and allows IO levels only "
+                "(the master / device on XIAO: --role master|device; i2c --xiao)",
                 file=sys.stderr,
             )
             return 1

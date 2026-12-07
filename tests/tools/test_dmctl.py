@@ -250,6 +250,33 @@ class Update(unittest.TestCase):
 
         self.assertEqual(dmctl.coredump_info(Old()), {})
 
+    def test_port_explicit_role(self) -> None:
+        """On XIAO the Mate answers a master / device request arriving in I2C with the sniffer;
+        an explicit role is asked for a second time (within I2C)."""
+
+        class Xiao(FakeMate):
+            def __init__(self) -> None:
+                super().__init__()
+                self.port = [0, 0, 0, 0, 0]  # XIAO UART
+
+            def ctrl_transfer(self, req_type, req, w_value=0, w_index=0, data=None):
+                if req == dmctl.PORT and w_value != 0xFFFF:
+                    self.port_req.append((w_value, w_index))
+                    role = w_index >> 8
+                    if w_value == 1 and self.port[0] != 1:
+                        role = dmctl.I2C_ROLES.index("sniff")  # dm_port_enter
+                    self.port = [w_value, w_index & 0xFF, 0, role, 0]
+                    return bytes(self.port)
+                return super().ctrl_transfer(req_type, req, w_value, w_index, data)
+
+        mate = Xiao()
+        self.assertEqual(dmctl.port_info(mate, "i2c", role="master")["role"], "sniff")
+        mate = Xiao()
+        self.assertEqual(
+            dmctl.port_info(mate, "i2c", role="master", explicit=True)["role"], "master"
+        )
+        self.assertEqual(len(mate.port_req), 2)
+
     def test_emu_now(self) -> None:
         self.assertEqual(
             dmctl.emu_now("emulating BMP280 at 0x76: 22.00 °C  1013.25 hPa\n"),

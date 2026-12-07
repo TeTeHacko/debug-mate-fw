@@ -126,8 +126,8 @@ input[type=range]{accent-color:var(--power);flex:1;min-width:120px}
     <div class="row">
       <button class="u" data-t="grove">Grove</button><button class="u" data-t="xiao">XIAO</button>
       <span class="dim">·</span>
-      <button class="u" data-m="uart">UART</button><button class="u" data-m="i2c" title="Grove only">I2C</button><button class="u" data-m="io">IO</button>
-      <select id="role" title="I2C role (master: Grove only; device: the Mate answers as an emulated sensor)"><option>master</option><option>sniff</option><option>device</option></select>
+      <button class="u" data-m="uart">UART</button><button class="u" data-m="i2c" title="I2C (on XIAO it starts as the sniffer)">I2C</button><button class="u" data-m="io">IO</button>
+      <select id="role" title="I2C role — master: the tester (on XIAO: D6 SCL / D7 SDA, the board in the socket as a slave or a 3.3 V sensor with the socket empty); device: a simulated sensor"><option>master</option><option>sniff</option><option>device</option></select>
       <label id="pulabel" title="XIAO port, I2C / IO: the Mate's internal pull-ups on D6 / D7 (~45 kΩ) for a bus whose own are weak or missing"><input type="checkbox" id="pullups"> pull-ups</label>
       <select id="emu" title="emulated I2C device (a DS3231 gets this PC's time)"><option>ds3231</option></select>
       <span id="emuset" hidden><select id="emuat" title="its address"></select> <span id="emuvals"></span><button id="emugo" title="what the emulated device measures">Set</button></span>
@@ -592,7 +592,7 @@ $("auto").onclick = () => { set({baud: "auto"}); $("abres").textContent = "measu
 document.querySelectorAll("button[data-t]").forEach(e => e.onclick = () => set({target: e.dataset.t}));
 document.querySelectorAll("button[data-m]").forEach(e => e.onclick = () => set({mode: e.dataset.m, io: $("iotype").value, role: $("role").value}));
 $("iotype").onchange = () => set({mode: "io", io: $("iotype").value});
-$("role").onchange = () => set({mode: "i2c", role: $("role").value});
+$("role").onchange = () => set({mode: "i2c", role: $("role").value, explicit: 1});
 $("pullups").onchange = e => set({pullups: e.target.checked ? 1 : 0});
 /* the emulated I2C device: its kinds, addresses and values come from dmctl (/api/status) */
 let EMU = null;

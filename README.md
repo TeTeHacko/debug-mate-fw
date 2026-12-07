@@ -18,7 +18,8 @@ sniff, test or simulate sensors, a logic analyzer, and updates over USB.
 | measure a board's current / power | POWER: U I P, low power, statistics, graph | `dmctl status`, `stream --csv`, `plot`, Web UI | [Measuring power](docs/USAGE.md#measuring-power) |
 | see and talk to its UART | the port's live view + 20 000-line scrollback | serial port, `dmctl log`, `send`, `baud auto` | [UART bridge](docs/USAGE.md#talking-to-the-target-the-uart-bridge) |
 | flash and debug it over SWD | — | OpenOCD + GDB (CMSIS-DAP v2, ~140 KiB/s) | [SWD](docs/USAGE.md#flashing-and-debugging-swd) |
-| check an I2C sensor / module | Port → I2C master (Grove) | `dmctl i2c scan`, `read`, `write` | [I2C tester](docs/USAGE.md#the-two-ports-and-their-modes) |
+| check an I2C sensor / module | Port → I2C master (Grove; a 3.3 V sensor on the XIAO header) | `dmctl i2c scan`, `read`, `write` [`--xiao`] | [I2C tester](docs/USAGE.md#the-i2c-master-on-the-xiao-port) |
+| talk to the board's I2C slave firmware | Port → I2C master on XIAO | `dmctl i2c read 0x42 0x00 1 --xiao` | [I2C master on XIAO](docs/USAGE.md#the-i2c-master-on-the-xiao-port) |
 | watch a board's own I2C bus | Port → I2C sniff | `dmctl i2c sniff`, `log -f`, Web UI | [sniffer](docs/USAGE.md#the-two-ports-and-their-modes) |
 | develop a driver without the sensor | Port → I2C device | `dmctl i2c device bmp280 --temp 31 …` | [simulated sensors](docs/USAGE.md#simulated-i2c-sensors) |
 | see signals on two pins | Port → View → logic | `dmctl la -o cap.vcd --i2c`, Web UI | [logic analyzer](docs/USAGE.md#the-logic-analyzer) |

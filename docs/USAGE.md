@@ -117,7 +117,7 @@ The Mate's two bridge pins go through a switch either to the XIAO socket or to t
 
 | Port | Pin 1 | Pin 2 | Supply | What may run there |
 |---|---|---|---|---|
-| XIAO | D6 | D7 | the target's own 3.3 V | a foreign board's pins: UART, passive IO levels, the I2C sniffer and (explicitly) a simulated I2C sensor |
+| XIAO | D6 | D7 | the target's own 3.3 V | a foreign board's pins: UART, passive IO levels, the I2C sniffer; explicitly the I2C master and a simulated I2C sensor |
 | Grove | pin 1, yellow (SCL / RX / signal) | pin 2, white (SDA / TX) | **5 V**, always on | a BSS138 level shifter with **10 kΩ pull-ups to 5 V** on the module side; every mode |
 
 **Grove is 5 V.** Use Grove modules there (their own regulator and level shifter). A bare 3.3 V
@@ -129,7 +129,7 @@ The modes (`dmctl port uart|i2c|io [--role …] [--type …]`, the port settings
 | Mode | | Port | What it does |
 |---|---|---|---|
 | UART | | both | the bridge above |
-| I2C | **master** — the tester | Grove | bus check (+ recovery of a stuck SDA), scan 0x08–0x77 with hints, identification and one real measurement each of SHT4x / SHT3x, AHT20 / DHT20, BMP388 / BMP390, BMP280 / BME280, MAX17048; retries with SDA / SCL swapped and says so. `dmctl i2c scan`, `dmctl i2c read 0x77 0xD0 1`, `dmctl i2c write 0x44 0xfd` |
+| I2C | **master** — the tester | Grove; XIAO: explicit ([below](#the-i2c-master-on-the-xiao-port)) | bus check (+ recovery of a stuck SDA), scan 0x08–0x77 with hints, identification and one real measurement each of SHT4x / SHT3x, AHT20 / DHT20, BMP388 / BMP390, BMP280 / BME280, MAX17048; retries with SDA / SCL swapped and says so. `dmctl i2c scan`, `dmctl i2c read 0x77 0xD0 1`, `dmctl i2c write 0x44 0xfd` |
 | | **sniff** | both | logs every transaction (`0x40 W 00 \| R 41 27`, `0x38 R NACK`), decodes the known sensors' values, tells who answers and who stopped answering; nothing is driven. `dmctl i2c sniff`, then `dmctl log -f` |
 | | **device** — a simulated sensor | both (XIAO: explicit) | the Mate answers as a sensor with values you set, the sniffer keeps logging — [below](#simulated-i2c-sensors) |
 | IO | levels | both | level, rising edges and frequency of both pins (passive) |
@@ -148,6 +148,24 @@ swapped.
 ~45 kΩ pull-ups on D6 / D7 for a bus whose own are weak or missing (slow edges, sensors that miss
 their address, phantom answers). `dmctl port … --pullups on`, kept over a restart. Real 4.7 kΩ
 resistors to 3V3 are still the fix.
+
+### The I2C master on the XIAO port
+
+The tester also runs on the XIAO port — D6 = SCL, D7 = SDA, 3.3 V logic straight from the ESP32-S3
+(no level shifter), the Mate's internal pull-ups switched on with it — for two cases:
+
+- **The board in the socket is an I2C slave** (you develop its slave firmware): the Mate scans,
+  reads and writes it like a sensor. The board must not be a master on D6 / D7 itself.
+- **The socket is empty, a 3.3 V sensor on the header:** its 3V3 pin is dead without a XIAO (only a
+  pass-through), so power the sensor from **5V+** (a breakout with its own 3.3 V regulator) and its
+  ground from **5V−** — its current then flows through the Mate's shunt: the Mate measures the
+  sensor's consumption too. SCL to D6, SDA to D7. **Pull-ups to 3.3 V only**: a breakout pulling up
+  to 5 V would harm the ESP32-S3.
+
+It drives the target's pins, so it is an explicit choice: entering I2C on the XIAO port always
+starts as the sniffer, the master comes with `dmctl i2c scan|read|write … --xiao` (or `dmctl port
+i2c --role master`, the role row on the device, the Web UI's role select) and is never restored
+after a restart. `dmctl i2c read 0x42 0x00 1 --xiao`, `dmctl i2c write 0x42 0x10 0x55 --xiao`.
 
 ### Simulated I2C sensors
 

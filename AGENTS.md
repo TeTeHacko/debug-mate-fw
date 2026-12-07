@@ -90,8 +90,10 @@ calib.c read the EEPROM at boot — the EEPROM's IO1/IO2 are never touched), two
 ultrasonic). Edge interrupts cannot sniff I2C (critical sections mask them). The emulated device uses its own register-level
 slave (`main/i2cslave.c`), not the IDF driver: the S3 slave moves the next queued byte out ahead of time, so the
 FIFO holds one byte and the next comes on the "TX FIFO empty" stretch — any read length works, nothing is left behind.
-On the XIAO port (a foreign board's D6/D7) only UART and passive IO levels — nothing else is driven there. Pins
-are only ever driven low (open drain); Grove's level shifter has 10 kΩ pull-ups to 5 V.
+On the XIAO port (a foreign board's D6/D7) UART, passive IO levels and the I2C sniffer; the I2C master and the
+simulated device drive D6 / D7 and are explicit choices only (`dm_port_enter`: arriving in I2C there always starts
+as the sniffer; never restored at boot). Pins are only ever driven low (open drain); Grove's level shifter has
+10 kΩ pull-ups to 5 V; on XIAO the master switches the ESP's internal pull-ups on.
 
 **Display layout:** the red rounded frame of the calibration pattern (`dmctl pattern <radius>`, long press in the
 menu) outlines exactly the visible area of the enclosure cut-out (radius = calibrated `corner_r`, `dmctl corner`);

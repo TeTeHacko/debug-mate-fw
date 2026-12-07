@@ -376,7 +376,9 @@ class DmTui(App):
             )
         elif cmd == "role" and args and args[0] in dmctl.I2C_ROLES:
             role = args[0]
-            self.device_action(lambda d: dmctl.port_info(d, "i2c", role=role))
+            self.device_action(
+                lambda d: dmctl.port_info(d, "i2c", role=role, explicit=True)
+            )
         elif cmd == "pullups" and args and args[0] in ("on", "off"):
             on = args[0] == "on"
             self.device_action(lambda d: dmctl.pullups(d, on))
@@ -400,7 +402,7 @@ class DmTui(App):
                 return
             self.device_action(
                 lambda d: (
-                    dmctl.port_info(d, "i2c", role="device"),
+                    dmctl.port_info(d, "i2c", role="device", explicit=True),
                     d.ctrl_transfer(dmctl.REQ_OUT, dmctl.EMU, 0, 0, data),
                 )
             )

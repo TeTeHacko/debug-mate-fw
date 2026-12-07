@@ -29,8 +29,8 @@ bool dm_settings_sanitize(dm_settings_t *s)
         s->i2c_role = DM_I2C_MASTER;
         fixed = true;
     }
-    if (s->i2c_role == DM_I2C_DEVICE) {
-        s->i2c_role = DM_I2C_SNIFF;
+    if (s->i2c_role == DM_I2C_DEVICE || (s->i2c_role == DM_I2C_MASTER && !s->grove)) {
+        s->i2c_role = DM_I2C_SNIFF; /* what drives the XIAO port is never restored at boot */
         fixed = true;
     }
     dm_port_mode_t m = (dm_port_mode_t)s->port_mode;

@@ -24,6 +24,7 @@ Parts (each PASS / FAIL with what it saw; the exit code is the number of failure
   probe          an SWD probe while the device is emulated; the next reads still decode
   la             a logic-analyzer capture triggered on an I2C START, decoded
   crossed        the exerciser with SDA / SCL swapped: the sniffer and the device follow
+  xiao-master    the Mate's I2C master on the XIAO port against the console as a slave (i2cs)
   io             IO levels and the XIAO port's pull-ups
   stream         5 s of the sample stream: no frame lost
   screen         screenshot, a remote wheel turn and back
@@ -191,7 +192,7 @@ class Bench:
         time.sleep(0.3)
 
     def emulate(self, kind: str, addr: int = 0, **values: float) -> None:
-        dm.port_info(self.dev, "i2c", role="device")
+        dm.port_info(self.dev, "i2c", role="device", explicit=True)
         self.dev.ctrl_transfer(
             dm.REQ_OUT, dm.EMU, 0, 0, dm.emu_payload(kind, addr, values)
         )
@@ -425,6 +426,37 @@ def t_la(b: Bench, a: argparse.Namespace) -> str:
     return f"{len(samples)} samples, {len(dec)} I2C transactions decoded"
 
 
+def t_xiao_master(b: Bench, a: argparse.Namespace) -> str:
+    """The Mate's I2C master on the XIAO port against the console's slave (`i2cs`, 0x42)."""
+    b.console()
+    b.send("i2cs")
+    time.sleep(0.3)
+    dm.port_info(b.dev, "i2c", role="master")
+    check(
+        dm.port_info(b.dev)["role"] == "sniff",
+        "arriving in I2C on XIAO did not start as the sniffer",
+    )
+
+    def run(*argv: str) -> str:
+        r = subprocess.run(
+            DMCTL + ["i2c", *argv, "--xiao"],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        return r.stdout.strip()
+
+    scan = run("scan")
+    check("0x42" in scan, f"scan: {scan!r}")
+    check(run("read", "0x42", "0x00", "1") == "ok: a5", "id register")
+    check(run("write", "0x42", "0x10", "0x5a", "0xc3") == "ok", "write")
+    back = run("read", "0x42", "0x0f", "3")
+    check(back == "ok: 00 5a c3", f"read back across 0x0F/0x10: {back!r}")
+    check(dm.port_info(b.dev)["role"] == "master", "not the master")
+    return "slave 0x42 found, id read, 2 bytes written and read back"
+
+
 def t_crossed(b: Bench, a: argparse.Namespace) -> str:
     b.exerciser(crossed=True)
     b.emulate("bmp280", 0, temp=-12.0, press=1030)
@@ -489,7 +521,8 @@ def t_web(b: Bench, a: argparse.Namespace) -> str:
             "status",
         )
         req = urllib.request.Request(
-            base + "/api/set?mode=i2c&role=device&emu=sht4x&at=0x45&temp=30&rh=20",
+            base
+            + "/api/set?mode=i2c&role=device&explicit=1&emu=sht4x&at=0x45&temp=30&rh=20",
             method="POST",
         )
         with urllib.request.urlopen(req, timeout=10) as r:
@@ -658,6 +691,7 @@ PARTS: list[tuple[str, Callable[[Bench, argparse.Namespace], str]]] = [
     ("probe", t_probe),
     ("la", t_la),
     ("crossed", t_crossed),
+    ("xiao-master", t_xiao_master),
     ("io", t_io),
     ("stream", t_stream),
     ("screen", t_screen),

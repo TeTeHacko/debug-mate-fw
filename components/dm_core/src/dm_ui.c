@@ -87,6 +87,7 @@ const char *const dm_i2c_role_name[DM_I2C_ROLES] = {"master", "sniff", "device"}
 
 bool dm_port_allowed(bool grove, dm_port_mode_t mode, dm_io_type_t io, dm_i2c_role_t role)
 {
+    (void)role; /* every I2C role exists on both ports */
     if (grove) {
         return true;
     }
@@ -96,7 +97,7 @@ bool dm_port_allowed(bool grove, dm_port_mode_t mode, dm_io_type_t io, dm_i2c_ro
     case DM_PORT_IO:
         return io == DM_IO_LEVELS;
     case DM_PORT_I2C:
-        return role != DM_I2C_MASTER; /* the target is the master on its own bus */
+        return true; /* the master and the simulated device drive D6 / D7: explicit only (dm_port_enter) */
     default:
         return false;
     }
@@ -118,6 +119,16 @@ bool dm_port_normalize(bool grove, dm_port_mode_t *mode, dm_io_type_t *io, dm_i2
         changed = true;
     }
     return changed;
+}
+
+bool dm_port_enter(bool was_grove, dm_port_mode_t was_mode, bool grove, dm_port_mode_t mode, dm_i2c_role_t *role)
+{
+    bool arrives = was_grove || was_mode != DM_PORT_I2C;
+    if (!grove && mode == DM_PORT_I2C && arrives && *role != DM_I2C_SNIFF) {
+        *role = DM_I2C_SNIFF;
+        return true;
+    }
+    return false;
 }
 
 const char *const dm_port_view_name[DM_PORT_VIEWS] = {"main", "log", "logic"};
@@ -197,11 +208,16 @@ static dm_ui_act_t handle_port(dm_ui_t *ui, dm_ev_t ev)
             }
             ui->pullups = false;
             ui->grove = !ui->grove;
+            dm_port_enter(!ui->grove, ui->port_mode, ui->grove, ui->port_mode, &ui->i2c_role);
             dm_port_normalize(ui->grove, &ui->port_mode, &ui->io_type, &ui->i2c_role);
             return DM_ACT_PORT_CHANGED;
         case DM_ROW_MODE:
             /* every mode exists on both ports (in its allowed form) */
-            ui->port_mode = (dm_port_mode_t)((ui->port_mode + 1) % DM_PORT_MODES);
+            {
+                dm_port_mode_t was = ui->port_mode;
+                ui->port_mode = (dm_port_mode_t)((ui->port_mode + 1) % DM_PORT_MODES);
+                dm_port_enter(ui->grove, was, ui->grove, ui->port_mode, &ui->i2c_role);
+            }
             dm_port_normalize(ui->grove, &ui->port_mode, &ui->io_type, &ui->i2c_role);
             if (ui->port_mode == DM_PORT_UART) {
                 ui->pullups = false; /* the UART's TX drives, its RX has the driver's own pull-up */
