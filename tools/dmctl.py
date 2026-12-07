@@ -64,7 +64,10 @@ from typing import Any
 import usb.core
 import usb.util
 
-VID, PID = 0x303A, 0x4001
+# Espressif's VID with the PID allocated to this firmware; older builds used TinyUSB's default
+# 0x4001 and are still found (to update them), always together with the "Debug Mate" product name.
+VID, PID = 0x303A, 0x8440
+PIDS = (PID, 0x4001)
 REQ_OUT = 0x40  # vendor | device | host→device
 REQ_IN = 0xC0  # vendor | device | device→host
 (
@@ -167,7 +170,10 @@ def _product(d: usb.core.Device) -> str:
 def find_all(serial: str | None) -> list[usb.core.Device]:
     devs = [
         d
-        for d in usb.core.find(find_all=True, idVendor=VID, idProduct=PID)
+        for d in usb.core.find(
+            find_all=True,
+            custom_match=lambda d: d.idVendor == VID and d.idProduct in PIDS,
+        )
         if "Debug Mate" in _product(d)
     ]
     if serial:
