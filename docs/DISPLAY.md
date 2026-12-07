@@ -76,7 +76,7 @@ socket, whole 64 KB frames):
 | 4 Mbaud | 390 | 6.2 | 0 |
 | 5 Mbaud | 488 | 7.7 | 0 in 30 s |
 
-Doom (mate-doom) through the Mate at 5 Mbaud, the attract demo: 320×200 raw changed rows 54 KiB a frame
+Doom (a doomgeneric port on a XIAO ESP32-S3, sending this protocol) through the Mate at 5 Mbaud, the attract demo: 320×200 raw changed rows 54 KiB a frame
 (9 fps), RLE would make 40 KiB (12 fps), DEFLATE level 1 23 KiB (~21 fps); 160×100 raw 13.5 KiB (~35 fps).
 
 Up to 5 Mbaud the bridge passes everything (its UART interrupt fires at 64 of the FIFO's 128 bytes).
