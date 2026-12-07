@@ -19,7 +19,7 @@ enum { ITF_CDC = 0, ITF_CDC_DATA, ITF_DAP, ITF_STREAM, ITF_TOTAL };
 #define EP_CDC_IN 0x82
 #define EP_DAP_OUT 0x03
 #define EP_DAP_IN 0x83
-#define EP_STREAM_OUT 0x04 /* unused, the vendor descriptor macro needs a pair */
+#define EP_STREAM_OUT 0x04 /* firmware updates (ota.c) */
 #define EP_STREAM_IN 0x84
 
 enum { STR_LANG = 0, STR_MANUF, STR_PRODUCT, STR_SERIAL, STR_CDC, STR_DAP, STR_STREAM, STR_COUNT };

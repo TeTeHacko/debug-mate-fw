@@ -137,6 +137,125 @@ class FakeMate:
         raise AssertionError(f"unexpected request 0x{req:02x}")
 
 
+def app_image(
+    project: str = "debug-mate-fw", version: str = "v9.9.9", n: int = 10000
+) -> bytes:
+    """A minimal ESP32 app image: header, a segment header and esp_app_desc_t (magic, version at
+    +16, project name at +48), padded."""
+    img = bytearray(n)
+    img[0] = 0xE9
+    struct.pack_into("<II", img, 32, 0xABCD5432, 0)
+    img[48 : 48 + len(version)] = version.encode()
+    img[80 : 80 + len(project)] = project.encode()
+    return bytes(img)
+
+
+class FakeOta(FakeMate):
+    """The Mate's update protocol (dm_ota.h): begin, 4 KB bulk chunks into two buffers that the
+    "OTA task" (every status poll) writes one at a time, finish → done."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.state, self.size, self.received, self.written = 0, 0, 0, 0
+        self.image = bytearray()
+        self.finished = False
+
+    def ctrl_transfer(self, req_type, req, w_value=0, w_index=0, data=None):
+        d = dmctl
+        if req != d.OTA:
+            return super().ctrl_transfer(req_type, req, w_value, w_index, data)
+        if req_type == d.REQ_OUT:
+            assert w_value == 1
+            (self.size,) = struct.unpack("<I", bytes(data))
+            self.state, self.received, self.written = 1, 0, 0  # busy: erasing
+            return b""
+        if self.state == 1 and not self.finished:
+            self.state = 2  # begin done
+        elif self.written < self.received:
+            self.written = min(self.received, self.written + d.OTA_CHUNK)
+        if w_value == 2:
+            if self.written != self.size:
+                raise usb.core.USBError("STALL")
+            self.finished, self.state = True, 3
+        return struct.pack("<BBxxIII", self.state, 0, self.size, self.written, 0)
+
+    def write(self, ep: int, data: bytes, timeout: int = 0) -> int:
+        assert ep == dmctl.OTA_EP and self.state == 2
+        assert len(data) == min(dmctl.OTA_CHUNK, self.size - self.received)
+        assert self.received - self.written < 2 * dmctl.OTA_CHUNK, "both buffers full"
+        self.image += data
+        self.received += len(data)
+        return len(data)
+
+
+class Update(unittest.TestCase):
+    def test_image_info(self) -> None:
+        self.assertEqual(dmctl.image_info(app_image()), ("debug-mate-fw", "v9.9.9"))
+        for bad in (b"\0" * 300, app_image()[:100], b"\xe9" + b"\0" * 300):
+            with self.assertRaises(dmctl.UpdateError):
+                dmctl.image_info(bad)
+
+    def test_release_image_checks_sha256(self) -> None:
+        import hashlib
+        import io as iolib
+        import zipfile
+
+        img = app_image()
+        buf = iolib.BytesIO()
+        with zipfile.ZipFile(buf, "w") as z:
+            z.writestr("debug-mate-fw-v9.9.9/debug-mate-fw.bin", img)
+            z.writestr("debug-mate-fw-v9.9.9/flash_args", "")
+        zdata = buf.getvalue()
+        rel = {
+            "zip": "https://x/debug-mate-fw-v9.9.9.zip",
+            "sums": "https://x/SHA256SUMS",
+        }
+        good = f"{hashlib.sha256(zdata).hexdigest()}  debug-mate-fw-v9.9.9.zip\n00  m.bin\n"
+        files = {rel["zip"]: zdata, rel["sums"]: good.encode()}
+        with unittest.mock.patch.object(
+            dmctl, "http_get", side_effect=files.__getitem__
+        ):
+            self.assertEqual(dmctl.release_image(rel), img)
+        files[rel["sums"]] = ("0" * 64 + "  debug-mate-fw-v9.9.9.zip\n").encode()
+        with (
+            unittest.mock.patch.object(
+                dmctl, "http_get", side_effect=files.__getitem__
+            ),
+            self.assertRaises(dmctl.UpdateError),
+        ):
+            dmctl.release_image(rel)
+
+    def test_is_newer(self) -> None:
+        n = dmctl.is_newer
+        self.assertTrue(n("v0.3.0", "v0.2.0"))
+        self.assertTrue(n("v0.10.0", "v0.9.9"))
+        self.assertTrue(n("v0.2.1", "v0.2.0-5-gabc1234-dirty"))
+        self.assertTrue(n("v0.2.0", "9f5c966"))  # a build without a tag
+        self.assertFalse(n("v0.2.0", "v0.2.0"))
+        self.assertFalse(n("v0.2.0", "v0.2.0-5-gabc1234"))  # a build on top of it
+        self.assertFalse(n("v0.2.0", "v0.3.0"))
+        self.assertFalse(n("junk", "v0.1.0"))
+
+    def test_ota_send(self) -> None:
+        mate = FakeOta()
+        img = app_image(n=3 * dmctl.OTA_CHUNK + 123)
+        seen: list[int] = []
+        dmctl.ota_send(lambda fn: fn(mate), img, lambda done, total: seen.append(done))
+        self.assertEqual(bytes(mate.image), img)
+        self.assertTrue(mate.finished)
+        self.assertEqual(seen[-1], len(img))
+
+    def test_ota_old_firmware(self) -> None:
+        class Old(FakeMate):
+            def ctrl_transfer(self, req_type, req, *a, **kw):
+                if req == dmctl.OTA:
+                    raise usb.core.USBError("STALL")
+                return super().ctrl_transfer(req_type, req, *a, **kw)
+
+        with self.assertRaisesRegex(dmctl.UpdateError, "README"):
+            dmctl.ota_send(lambda fn: fn(Old()), app_image())
+
+
 def leaf_keys(d: dict, prefix: str = "") -> set[str]:
     out: set[str] = set()
     for k, v in d.items():

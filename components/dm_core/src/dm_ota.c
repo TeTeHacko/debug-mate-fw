@@ -1,0 +1,105 @@
+#include "dm_ota.h"
+
+#include <string.h>
+
+void dm_ota_init(dm_ota_t *o)
+{
+    memset(o, 0, sizeof *o);
+}
+
+bool dm_ota_begin(dm_ota_t *o, uint32_t size, uint32_t cap)
+{
+    if (o->state == DM_OTA_BUSY) {
+        return false;
+    }
+    dm_ota_init(o);
+    o->size = size;
+    if (size == 0 || size > cap) {
+        dm_ota_fail(o, DM_OTA_E_SIZE, 0);
+        return true; /* accepted, the status says why it failed */
+    }
+    o->state = DM_OTA_BUSY;
+    return true;
+}
+
+uint32_t dm_ota_expect(const dm_ota_t *o)
+{
+    if (o->state != DM_OTA_READY || o->received >= o->size ||
+        o->received - o->written >= DM_OTA_BUFFERS * DM_OTA_CHUNK) {
+        return 0;
+    }
+    uint32_t left = o->size - o->received;
+    return left < DM_OTA_CHUNK ? left : DM_OTA_CHUNK;
+}
+
+void dm_ota_received(dm_ota_t *o, uint32_t len)
+{
+    o->received += len;
+}
+
+void dm_ota_ready(dm_ota_t *o)
+{
+    o->state = DM_OTA_READY;
+}
+
+uint32_t dm_ota_to_write(const dm_ota_t *o)
+{
+    if (o->state != DM_OTA_READY || o->written >= o->received) {
+        return 0;
+    }
+    uint32_t left = o->received - o->written;
+    return left < DM_OTA_CHUNK ? left : DM_OTA_CHUNK;
+}
+
+void dm_ota_wrote(dm_ota_t *o, uint32_t len)
+{
+    o->written += len;
+}
+
+bool dm_ota_finish_ok(const dm_ota_t *o)
+{
+    return o->state == DM_OTA_READY && o->written == o->size;
+}
+
+void dm_ota_finishing(dm_ota_t *o)
+{
+    o->state = DM_OTA_BUSY;
+}
+
+void dm_ota_fail(dm_ota_t *o, dm_ota_err_t err, uint32_t esp_err)
+{
+    o->state = DM_OTA_ERROR;
+    o->err = (uint8_t)err;
+    o->esp_err = esp_err;
+}
+
+void dm_ota_done(dm_ota_t *o)
+{
+    o->state = DM_OTA_DONE;
+}
+
+void dm_ota_abort(dm_ota_t *o)
+{
+    if (o->state != DM_OTA_BUSY) {
+        dm_ota_init(o);
+    }
+}
+
+static uint8_t *put_u32(uint8_t *p, uint32_t v)
+{
+    p[0] = (uint8_t)v;
+    p[1] = (uint8_t)(v >> 8);
+    p[2] = (uint8_t)(v >> 16);
+    p[3] = (uint8_t)(v >> 24);
+    return p + 4;
+}
+
+void dm_ota_status_pack(const dm_ota_t *o, uint8_t out[DM_OTA_STATUS_SIZE])
+{
+    out[0] = o->state;
+    out[1] = o->err;
+    out[2] = out[3] = 0;
+    uint8_t *p = put_u32(out + 4, o->size);
+    p = put_u32(p, o->written);
+    put_u32(p, o->esp_err);
+}

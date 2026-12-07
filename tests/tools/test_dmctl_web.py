@@ -212,6 +212,38 @@ class Link(unittest.TestCase):
         self.assertEqual(len(made), 2)
 
 
+class WebUpdateApi(WebServer):
+    def test_update_info(self) -> None:
+        from unittest import mock
+
+        rel = {"tag": "v9.9.9", "url": "https://example/r", "zip": "z", "sums": "s"}
+        with mock.patch.object(dmctl, "latest_release", return_value=rel) as lr:
+            code, body = self.get("/api/update")
+            self.get("/api/update")  # cached: GitHub is asked once an hour
+            self.assertEqual(lr.call_count, 1)
+            self.get("/api/update?check=1")
+            self.assertEqual(lr.call_count, 2)
+        self.assertEqual(code, 200)
+        u = json.loads(body)
+        self.assertEqual(
+            (u["current"], u["latest"], u["error"]), ("9f5c966", "v9.9.9", "")
+        )
+        self.assertEqual(u["job"]["state"], "idle")
+        self.assertTrue(u["newer"])  # the fake Mate runs a build without a tag
+
+    def test_update_offline(self) -> None:
+        from unittest import mock
+
+        with mock.patch.object(
+            dmctl, "latest_release", side_effect=OSError("no network")
+        ):
+            u = json.loads(self.get("/api/update")[1])
+            self.assertEqual(u["latest"], "")
+            self.assertIn("no network", u["error"])
+            code, _body = self.get("/api/update", data=b"")
+        self.assertEqual(code, 400)
+
+
 class Cli(unittest.TestCase):
     def test_tui_starts_without_a_mate(self) -> None:
         """`dmctl tui` hands over to dmtui.py (which waits for the Mate) without needing one."""

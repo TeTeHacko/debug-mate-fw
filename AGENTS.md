@@ -40,6 +40,7 @@ tools/dmctl.py board [--probe] / pins [--watch] # the board in the XIAO socket; 
 tools/dmctl.py port uart|i2c|io / i2c scan|read|write / io levels|dht|ultrasonic|output   # bridge pins' mode (port.c)
 tools/dmctl.py tui                             # terminal UI (tools/dmtui.py, Textual): power, graph, UART log + console
 tools/dmctl.py web [--port 8080]               # Web UI (tools/web/index.html), its API mapped to vendor requests
+tools/dmctl.py update [--check] [FILE]         # firmware update over USB (main/ota.c): latest release, a zip or an app .bin
 ```
 
 Host tools are [uv](https://docs.astral.sh/uv/) scripts with exact PEP 723 pins; CI runs their tests with exactly

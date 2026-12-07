@@ -15,6 +15,7 @@
 #include "freertos/queue.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
+#include "ota.h"
 #include "stream.h"
 #include "tusb.h"
 #include "usb.h"
@@ -57,7 +58,11 @@ void tud_vendor_rx_cb(uint8_t idx, const uint8_t *buffer, uint16_t bufsize)
 void tud_vendor_rx_cb(uint8_t idx, const uint8_t *buffer, uint32_t bufsize)
 #endif
 {
-    if (idx != USB_VENDOR_DAP || bufsize == 0 || buffer == NULL) { /* stream OUT is unused */
+    if (idx == USB_VENDOR_STREAM && buffer && bufsize) {
+        ota_rx(buffer, bufsize); /* the stream interface's OUT endpoint carries firmware updates */
+        return;
+    }
+    if (idx != USB_VENDOR_DAP || bufsize == 0 || buffer == NULL) {
         return;
     }
     if (buffer[0] == ID_DAP_TransferAbort) {

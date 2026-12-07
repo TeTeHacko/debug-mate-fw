@@ -13,6 +13,7 @@
 #include "power.h"
 #include "remote.h"
 #include "ina228.h"
+#include "ota.h"
 #include "stream.h"
 #include "esp_system.h"
 #include "port.h"
@@ -99,6 +100,11 @@ bool tud_vendor_control_xfer_cb(uint8_t rhport, uint8_t stage, tusb_control_requ
     }
     if (stage == CONTROL_STAGE_DATA && req->bRequest == DM_REQ_I2C && req->bmRequestType_bit.direction == TUSB_DIR_OUT) {
         return port_i2c_request(s_buf[0], s_buf + 2, req->wLength - 2u, s_buf[1]);
+    }
+    if (stage == CONTROL_STAGE_DATA && req->bRequest == DM_REQ_OTA && req->bmRequestType_bit.direction == TUSB_DIR_OUT) {
+        uint32_t size;
+        memcpy(&size, s_buf, 4);
+        return ota_begin(size);
     }
     if (stage != CONTROL_STAGE_SETUP) {
         return true; /* DATA/ACK stage: nothing more to do */
@@ -246,6 +252,20 @@ bool tud_vendor_control_xfer_cb(uint8_t rhport, uint8_t stage, tusb_control_requ
         }
         return tud_control_xfer(rhport, req, chunk, (uint16_t)n);
     }
+    case DM_REQ_OTA:
+        if (req->bmRequestType_bit.direction == TUSB_DIR_OUT) {
+            if (req->wValue != 1 || req->wLength != 4) {
+                return false;
+            }
+            return tud_control_xfer(rhport, req, s_buf, 4); /* begin(size) in the DATA stage */
+        }
+        if ((req->wValue == 2 && !ota_finish())) {
+            return false;
+        }
+        if (req->wValue == 3) {
+            ota_abort();
+        }
+        return reply(rhport, req, s_buf, ota_status(s_buf));
     case DM_REQ_DIAG: {
         uint32_t d[2] = {(uint32_t)esp_reset_reason(), port_breadcrumb};
         memcpy(s_buf, d, sizeof d);

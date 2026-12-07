@@ -34,6 +34,10 @@ control from a Linux host.
 - **Remote control:** `tools/dmctl.py` over USB vendor requests — status, target, baud, views,
   stream, log, backlight, display screenshot, virtual wheel/button, bootloader, … — and flashing
   without pressing the BOOT button (`tools/flash.sh`).
+- **Firmware update over USB:** `dmctl.py update` (or the Web UI's Settings) downloads the latest
+  release, checks its SHA-256 and writes it into the Mate's second app slot while the firmware runs
+  (~12 s for 1 MB, the settings stay); a new firmware that resets before the PC enumerates it goes
+  back to the previous one.
 - **Terminal UI:** `dmctl.py tui` — power and statistics, a log-scale current sparkline, the UART
   log and a console line (commands for the Mate start with `/`), all over USB vendor requests, so
   it changes no baud rate and runs beside a terminal on the CDC port.
@@ -129,6 +133,21 @@ Always select serial ports via `/dev/serial/by-id/`, never raw `/dev/ttyACM*`.
 
 ## Install a release
 
+A Mate that already runs a release with the USB update (v0.3.0 and newer) updates itself:
+
+```bash
+tools/dmctl.py update            # the latest release (`--check` only compares the versions)
+tools/dmctl.py update debug-mate-fw-<tag>.zip   # or a downloaded release / build/debug-mate-fw.bin
+```
+
+The Web UI (`dmctl.py web`) offers the same under Settings → Firmware. It writes the app into the
+other app slot, verifies it (image checksum and SHA-256, project name) and only then reboots into it;
+the settings are kept. A new firmware confirms itself once the PC enumerates it; if it crashes or
+resets before that, the bootloader goes back to the previous one (with the bootloader of v0.3.0 or
+newer — installed by the esptool route below). Installing an older release than v0.3.0 this way
+works too, but as it does not confirm itself the Mate goes back at its next reset.
+
+The first install, a bootloader update or a Mate that does not start goes through the ROM bootloader.
 Every [release](https://github.com/TeTeHacko/debug-mate-fw/releases) carries the firmware of its tag,
 built with the pinned ESP-IDF (with `SHA256SUMS`):
 
@@ -179,6 +198,7 @@ tools/dmctl.py plot --duration 10 -o run.png
 tools/dmctl.py board / pins --watch      # the board in the XIAO socket, its pin state (nRF52840)
 tools/dmctl.py tui                       # full-screen terminal UI: power, graph, UART log + console
 tools/dmctl.py web                       # Web UI on http://localhost:8080/
+tools/dmctl.py update [--check]          # firmware update over USB from the latest release
 tools/dmctl.py --help                    # everything else
 ```
 

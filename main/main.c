@@ -16,6 +16,7 @@
 #include "stream.h"
 #include "usb.h"
 #include "bridge.h"
+#include "ota.h"
 #include "port.h"
 #include "dap.h"
 #include "target.h"
@@ -39,6 +40,7 @@ void app_main(void)
     bridge_init();
     port_init();
     target_init();
+    ota_start();
     usb_init();
     ui_start(input_start()); /* → bridge_start(): UART driver + CDC (needs TinyUSB installed) */
     remote_init();

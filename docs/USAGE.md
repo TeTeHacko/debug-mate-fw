@@ -133,6 +133,9 @@ runs is not the target's own.
 ## Troubleshooting
 
 - `dmctl.py diag`: the reason of the last reset (panic, watchdog, brownout, …).
+- `dmctl.py update` says the firmware cannot update itself over USB: it is older than v0.3.0 —
+  install a release once through the ROM bootloader (README, *Install a release*). An update that
+  fails half-way leaves the running firmware as it was; just run it again.
 - No UART text: port XIAO vs Grove, the baud (`dmctl.py baud auto` while the target talks), the
   mode (I2C / IO take the pins off the UART).
 - I2C tester says "bus stuck": a line held low — a crashed device mid-transfer (the tester

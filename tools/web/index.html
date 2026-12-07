@@ -96,6 +96,8 @@ input[type=range]{accent-color:var(--power);flex:1;min-width:120px}
     <div class="row"><label for="bl">Backlight</label><input type="range" id="bl" min="5" max="100"><span id="blv"></span></div>
     <div class="row"><label>Current conversion</label>
       <button data-c="stock">stock compensation</button><button data-c="raw">raw INA228</button></div>
+    <div class="row"><label>Firmware</label><span id="fwv">…</span><button id="fwup" hidden></button><button id="fwcheck" title="ask GitHub for the latest release">Check</button></div>
+    <p class="dim" id="fwst" hidden></p>
     <p class="dim" id="dev"></p>
   </section>
   <section id="s-logic">
@@ -659,6 +661,36 @@ $("tbs").replaceChildren(...TBS.map(([t, k]) => {
   b.classList.toggle("sel", k === 0);
   return b;
 }));
+
+/* ── firmware update over USB from the latest GitHub release (dmctl update) ── */
+let fwTimer = null;
+function fwRender(u) {
+  const j = u.job, run = j.state === "running";
+  $("fwv").textContent = u.current ? u.current + (u.latest ? (u.newer ? " · new: " + u.latest : " · latest release " + u.latest) : "") : "–";
+  const up = $("fwup");
+  up.hidden = run || !u.newer;
+  up.textContent = "Update to " + u.latest;
+  up.title = "write " + u.latest + " over USB (settings are kept; the Mate reboots)";
+  $("fwcheck").disabled = up.disabled = run;
+  const st = $("fwst");
+  const msg = run ? j.message + (j.total ? ` ${Math.floor(100 * j.done / j.total)} %` : "") + "…"
+    : j.state === "error" ? "update failed: " + j.message : j.state === "done" ? j.message : u.error;
+  st.hidden = !msg; st.textContent = msg || "";
+  clearTimeout(fwTimer);
+  if (run) fwTimer = setTimeout(fwPoll, 500);
+}
+async function fwPoll(check) {
+  try { fwRender(await get("/api/update" + (check ? "?check=1" : ""))); }
+  catch (e) { fwTimer = setTimeout(fwPoll, 1000); }
+}
+$("fwcheck").onclick = () => fwPoll(true);
+$("fwup").onclick = async () => {
+  $("fwup").disabled = true;
+  const r = await fetch("/api/update", {method: "POST"});
+  if (!r.ok) { $("fwst").hidden = false; $("fwst").textContent = "update failed: " + await r.text(); }
+  fwPoll();
+};
+fwPoll();
 
 /* Sequential polling: a slow link never piles up requests. */
 async function loop() {

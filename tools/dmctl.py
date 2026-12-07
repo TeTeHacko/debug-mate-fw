@@ -39,6 +39,7 @@ udev rule of OpenOCD (product "*CMSIS-DAP*" → uaccess).
     tools/dmctl.py tui                 # full-screen terminal UI: power, graph, UART log + console
     tools/dmctl.py web [--port 8080]  # the Web UI on http://localhost:8080, served over USB
     tools/dmctl.py backlight [5-100]   # display backlight in % (saved); without a value prints it
+    tools/dmctl.py update [--check] [FILE.zip|FILE.bin]   # firmware update over USB (latest release)
     tools/dmctl.py --serial A1B2C3D4E5F6 status   # a specific unit when there are several
 """
 
@@ -46,9 +47,12 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import hashlib
 import http.server
+import io as iolib
 import json
 import os
+import re
 import struct
 import subprocess
 import sys
@@ -56,6 +60,8 @@ import tempfile
 import threading
 import time
 import urllib.parse
+import urllib.request
+import zipfile
 import zlib
 from collections.abc import Callable
 from pathlib import Path
@@ -110,6 +116,20 @@ PORT_LIVE, I2C, I2C_RESULT, I2C_MAX, IO_OUT, DIAG, EMU = (
 )
 EMU_KINDS = ("ds3231", "aht20")  # dm_emu_kind_t
 LA, LA_READ, PULLUP = 0x28, 0x29, 0x2A
+OTA, OTA_EP, OTA_CHUNK = 0x2B, 0x04, 4096  # dm_ota.h: control + bulk OUT of interface 1
+OTA_STATES = ("idle", "busy", "ready", "done", "error")
+OTA_ERRORS = (
+    "",
+    "image too large for the app slot",
+    "cannot start the update",
+    "flash write failed",
+    "not a valid image (corrupted or another chip)",
+    "an image of another firmware",
+    "cannot switch the boot partition",
+    "data arrived when the Mate was not ready for it",
+)
+RELEASES = "https://api.github.com/repos/TeTeHacko/debug-mate-fw/releases/latest"
+PROJECT = "debug-mate-fw"
 LA_TRIGGERS = ("now", "edge", "start")  # dm_la_trigger_t
 LA_FMT = "<BBIIIII"  # state, trigger, len, trigger sample, rate Hz, block, capacity
 I2C_STATUS = ("ok", "no ACK", "data NACK", "bus stuck", "clock stretch timeout")
@@ -851,6 +871,208 @@ def la(dev: usb.core.Device, args: argparse.Namespace) -> int:
     return 0
 
 
+class UpdateError(RuntimeError):
+    pass
+
+
+def image_info(img: bytes) -> tuple[str, str]:
+    """(project, version) from an ESP32 app image (esp_app_desc_t right after the first segment
+    header); raises UpdateError for anything else (a merged image, a bootloader, junk)."""
+    if len(img) < 0x100 or img[0] != 0xE9:
+        raise UpdateError("not an ESP32 app image")
+    magic, _sv = struct.unpack_from("<II", img, 32)
+    if magic != 0xABCD5432:
+        raise UpdateError(
+            "not an app image (a merged .bin? use the release .zip or build/debug-mate-fw.bin)"
+        )
+
+    def text(off: int) -> str:
+        return img[off : off + 32].split(b"\0")[0].decode(errors="replace")
+
+    return text(80), text(48)
+
+
+def version_key(v: str) -> tuple[int, int, int] | None:
+    """(major, minor, patch) of "vX.Y.Z" or of a build on top of it ("vX.Y.Z-3-gabc-dirty")."""
+    m = re.match(r"v(\d+)\.(\d+)\.(\d+)", v)
+    return (int(m[1]), int(m[2]), int(m[3])) if m else None
+
+
+def is_newer(latest: str, current: str) -> bool:
+    """Is the release newer than what the Mate runs? A build without a version tag (a bare
+    commit hash) counts as older, a build on top of the release tag as not older."""
+    lk, ck = version_key(latest), version_key(current)
+    return lk is not None and (ck is None or lk > ck)
+
+
+def http_get(url: str) -> bytes:
+    req = urllib.request.Request(url, headers={"User-Agent": "dmctl"})
+    with urllib.request.urlopen(req, timeout=30) as r:
+        return r.read()
+
+
+def latest_release() -> dict:
+    """The newest public release: {"tag", "url", "zip", "sums"} (download URLs)."""
+    rel = json.loads(http_get(RELEASES))
+    tag = rel["tag_name"]
+    assets = {a["name"]: a["browser_download_url"] for a in rel.get("assets", [])}
+    zname = f"{PROJECT}-{tag}.zip"
+    if zname not in assets or "SHA256SUMS" not in assets:
+        raise UpdateError(f"release {tag} has no {zname} / SHA256SUMS")
+    return {
+        "tag": tag,
+        "url": rel.get("html_url", ""),
+        "zip": assets[zname],
+        "sums": assets["SHA256SUMS"],
+    }
+
+
+def app_from_zip(data: bytes) -> bytes:
+    with zipfile.ZipFile(iolib.BytesIO(data)) as z:
+        names = [n for n in z.namelist() if n.endswith(f"/{PROJECT}.bin")]
+        if len(names) != 1:
+            raise UpdateError(f"the zip has no {PROJECT}.bin")
+        return z.read(names[0])
+
+
+def release_image(rel: dict) -> bytes:
+    """The app image of a release, its zip checked against SHA256SUMS."""
+    data = http_get(rel["zip"])
+    zname = rel["zip"].rsplit("/", 1)[1]
+    sums: dict[str, str] = {}
+    for line in http_get(rel["sums"]).decode().splitlines():
+        if line.strip():
+            digest, name = line.split(None, 1)
+            sums[name.lstrip("*")] = digest
+    want = sums.get(zname)
+    if hashlib.sha256(data).hexdigest() != want:
+        raise UpdateError(f"{zname}: SHA-256 does not match SHA256SUMS")
+    return app_from_zip(data)
+
+
+def ota_status(dev: usb.core.Device) -> dict:
+    st, err, size, written, esp_err = struct.unpack(
+        "<BBxxIII", bytes(dev.ctrl_transfer(REQ_IN, OTA, 0, 0, 16))
+    )
+    return {
+        "state": OTA_STATES[st] if st < len(OTA_STATES) else str(st),
+        "error": OTA_ERRORS[err] if err < len(OTA_ERRORS) else f"error {err}",
+        "esp_err": esp_err,
+        "size": size,
+        "written": written,
+    }
+
+
+def ota_wait(
+    call: Callable[[Callable[[Any], Any]], Any],
+    ok: Callable[[dict], bool],
+    timeout: float = 30.0,
+) -> dict:
+    """Polls the update status until ok(status) in a state that is not busy."""
+    end = time.monotonic() + timeout
+    while True:
+        st = call(ota_status)
+        if st["state"] == "error":
+            raise UpdateError(
+                f"update failed: {st['error']} (esp_err 0x{st['esp_err']:x})"
+            )
+        if st["state"] in ("ready", "done") and ok(st):
+            return st
+        if time.monotonic() > end:
+            raise UpdateError(f"update: timed out ({st['state']})")
+        time.sleep(0.002)
+
+
+def ota_send(
+    call: Callable[[Callable[[Any], Any]], Any],
+    img: bytes,
+    progress: Callable[[int, int], None] = lambda done, total: None,
+) -> None:
+    """Writes the app image into the Mate's other slot and lets it reboot into it. call(fn) runs
+    fn(dev) (directly, or under the web server's lock: other requests go between the chunks)."""
+    try:
+        call(lambda d: d.ctrl_transfer(REQ_OUT, OTA, 1, 0, struct.pack("<I", len(img))))
+    except usb.core.USBError as e:
+        raise UpdateError(
+            "this firmware cannot update itself over USB (older than the OTA support): "
+            "install the release once as described in README, then `dmctl update` works"
+        ) from e
+    ota_wait(call, lambda st: True)
+    for off in range(0, len(img), OTA_CHUNK):
+        # two buffers in the Mate: a chunk may go when at most one earlier is not written yet
+        def free(st: dict, off: int = off) -> bool:
+            return bool(st["written"] + OTA_CHUNK >= off)
+
+        ota_wait(call, free)
+        chunk = img[off : off + OTA_CHUNK]
+
+        def send(d: Any, c: bytes = chunk) -> None:
+            d.write(OTA_EP, c, 5000)
+
+        call(send)
+        progress(off + len(chunk), len(img))
+    ota_wait(call, lambda st: st["written"] == len(img))
+    call(lambda d: d.ctrl_transfer(REQ_IN, OTA, 2, 0, 16))
+    # verified and made the boot partition; the Mate reboots a second later
+    ota_wait(call, lambda st: st["state"] == "done")
+
+
+def wait_for_mate(serial: str, timeout: float = 30.0) -> str:
+    """Waits until the Mate with this serial number is back (after the reboot): its version."""
+    end = time.monotonic() + timeout
+    time.sleep(1.5)
+    while time.monotonic() < end:
+        with contextlib.suppress(*LINK_ERRORS):
+            for d in find_all(serial):
+                v = bytes(d.ctrl_transfer(REQ_IN, GET_VERSION, 0, 0, 64)).decode()
+                usb.util.dispose_resources(d)
+                return v
+        time.sleep(0.5)
+    raise UpdateError("the Mate did not come back within 30 s: replug it")
+
+
+def update(dev: usb.core.Device, args: argparse.Namespace) -> int:
+    current = bytes(dev.ctrl_transfer(REQ_IN, GET_VERSION, 0, 0, 64)).decode()
+    serial = dev.serial_number or ""
+    try:
+        if args.source:
+            data = Path(args.source).read_bytes()
+            img = app_from_zip(data) if args.source.endswith(".zip") else data
+            label = args.source
+        else:
+            rel = latest_release()
+            print(f"Mate: {current}  latest release: {rel['tag']}  {rel['url']}")
+            newer = is_newer(rel["tag"], current)
+            if args.check:
+                return 10 if newer else 0
+            if not newer and not args.force:
+                print(
+                    "not older than the latest release (--force to install it anyway)"
+                )
+                return 0
+            img = release_image(rel)
+            label = rel["tag"]
+        project, version = image_info(img)
+        if project != PROJECT:
+            raise UpdateError(f"{label}: an image of {project!r}, not {PROJECT}")
+        print(f"updating {current} → {version} ({len(img) // 1024} KB) …")
+        t0 = time.monotonic()
+
+        def progress(done: int, total: int) -> None:
+            print(f"\r  {100 * done // total:3d} %", end="", flush=True)
+
+        ota_send(lambda fn: fn(dev), img, progress)
+        print(f"\r  written and verified in {time.monotonic() - t0:.1f} s, rebooting …")
+        usb.util.dispose_resources(dev)
+        now = wait_for_mate(serial)
+    except (UpdateError, OSError, zipfile.BadZipFile, KeyError) as e:
+        sys.exit(f"ERROR: {e}")
+    print(f"Mate: {now}")
+    if now != version:
+        sys.exit(f"ERROR: the Mate runs {now}, not {version} (rolled back?)")
+    return 0
+
+
 def web_status(dev: usb.core.Device) -> dict:
     """/api/status for the Web UI, assembled from USB vendor requests."""
     raw = bytes(dev.ctrl_transfer(REQ_IN, GET_STATUS, 0, 0, 64))
@@ -1017,6 +1239,80 @@ class MateLink:
         self.dev = None
 
 
+class WebUpdate:
+    """The Web UI's firmware update: the latest release (asked GitHub at most once an hour) and an
+    update running in a thread, its chunks going through the link between the page's requests."""
+
+    def __init__(self, link: MateLink) -> None:
+        self.link = link
+        self.rel: dict | None = None
+        self.rel_error = ""
+        self.rel_t = -1e9
+        self.job = {"state": "idle", "done": 0, "total": 0, "message": ""}
+        self.thread: threading.Thread | None = None
+
+    def release(self, check: bool = False) -> dict | None:
+        if check or time.monotonic() - self.rel_t > 3600:
+            self.rel_t = time.monotonic()
+            try:
+                self.rel, self.rel_error = latest_release(), ""
+            except (OSError, ValueError, KeyError, UpdateError) as e:
+                self.rel_error = f"cannot ask GitHub for the latest release: {e}"
+        return self.rel
+
+    def info(self, check: bool = False) -> dict:
+        rel = self.release(check)
+        current = ""
+        if self.job["state"] != "running":
+            with contextlib.suppress(*LINK_ERRORS):
+                current = self.link.call(
+                    lambda d: bytes(
+                        d.ctrl_transfer(REQ_IN, GET_VERSION, 0, 0, 64)
+                    ).decode()
+                )
+        return {
+            "current": current,
+            "latest": rel["tag"] if rel else "",
+            "newer": bool(rel and current and is_newer(rel["tag"], current)),
+            "url": rel["url"] if rel else "",
+            "error": self.rel_error,
+            "job": dict(self.job),
+        }
+
+    def start(self) -> None:
+        if self.thread and self.thread.is_alive():
+            raise RuntimeError("an update is already running")
+        rel = self.release()
+        if not rel:
+            raise RuntimeError(self.rel_error or "no release")
+        self.job = {"state": "running", "done": 0, "total": 0, "message": "downloading"}
+        self.thread = threading.Thread(target=self.run, args=(rel,), daemon=True)
+        self.thread.start()
+
+    def run(self, rel: dict) -> None:
+        job = self.job
+        try:
+            img = release_image(rel)
+            project, version = image_info(img)
+            if project != PROJECT:
+                raise UpdateError(f"the release has an image of {project!r}")
+            serial = self.link.call(lambda d: d.serial_number or "")
+            job["message"] = f"writing {version}"
+
+            def progress(done: int, total: int) -> None:
+                job["done"], job["total"] = done, total
+
+            ota_send(self.link.call, img, progress)
+            job["message"] = "rebooting"
+            self.link.drop()
+            now = wait_for_mate(serial)
+            if now != version:
+                raise UpdateError(f"the Mate runs {now}, not {version} (rolled back?)")
+            job.update(state="done", message=f"updated to {now}")
+        except Exception as e:  # noqa: BLE001 — reported to the page
+            job.update(state="error", message=str(e))
+
+
 class WebServer(http.server.HTTPServer):
     """One request at a time (the USB device is not shared between threads)."""
 
@@ -1034,6 +1330,7 @@ def make_web_server(
     (/api/status|chart|log|screen, POST /api/set|uart) mapped to USB vendor requests."""
     page = Path(__file__).resolve().parent / "web/index.html"
     link = MateLink(connect)
+    upd = WebUpdate(link)
 
     class Handler(http.server.BaseHTTPRequestHandler):
         def log_message(self, fmt: str, *a: object) -> None:  # quiet
@@ -1051,7 +1348,8 @@ def make_web_server(
             url = urllib.parse.urlsplit(self.path)
             q = dict(urllib.parse.parse_qsl(url.query))
             try:
-                fn(url.path, q)
+                with link.lock:  # an update runs in a thread between these requests
+                    fn(url.path, q)
             except MateMissing as e:
                 self.reply(f"{e}\n".encode(), "text/plain", 503)
             except usb.core.USBError as e:
@@ -1072,6 +1370,12 @@ def make_web_server(
                 return
             if not path.startswith("/api/"):
                 self.reply(b"not found\n", "text/plain", 404)
+                return
+            if (
+                path == "/api/update"
+            ):  # also while the Mate reboots into the new firmware
+                info = upd.info(check="check" in q)
+                self.reply(json.dumps(info).encode(), "application/json")
                 return
             dev = link.get()
             if path == "/api/status":
@@ -1121,6 +1425,10 @@ def make_web_server(
                 self.reply(b"body too large\n", "text/plain", 413)
                 return
             body = self.rfile.read(n) if n else b""
+            if path == "/api/update":
+                upd.start()
+                self.reply(b"OK\n", "text/plain")
+                return
             if path not in ("/api/uart", "/api/set"):
                 self.reply(b"not found\n", "text/plain", 404)
                 return
@@ -1325,6 +1633,12 @@ def main() -> int:
     wb.add_argument(
         "--bind", default="127.0.0.1", help="address (default localhost only)"
     )
+    up = sub.add_parser("update", help="firmware update over USB (latest release)")
+    up.add_argument("source", nargs="?", help="a release .zip or an app .bin instead")
+    up.add_argument("--check", action="store_true", help="only compare the versions")
+    up.add_argument(
+        "--force", action="store_true", help="install even the same version"
+    )
     bl = sub.add_parser("backlight", help="display backlight in %% (saved in the Mate)")
     bl.add_argument("percent", type=int, nargs="?", help="5-100; no value = print")
     vw = sub.add_parser(
@@ -1355,6 +1669,8 @@ def main() -> int:
             if not args.watch:
                 break
             time.sleep(args.watch)
+    elif cmd == "update":
+        return update(dev, args)
     elif cmd == "version":
         print(bytes(dev.ctrl_transfer(REQ_IN, GET_VERSION, 0, 0, 64)).decode())
     elif cmd == "diag":
