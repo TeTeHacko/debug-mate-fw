@@ -5,6 +5,7 @@
  * Montserrat fonts have no Czech diacritics → texts on the display are English/ASCII.
  */
 #include "ui.h"
+#include "dispview.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -198,6 +199,7 @@ static struct {
     lv_obj_t *lbl_uart_title, *prow[DM_PORT_ROWS_MAX], *prow_label[DM_PORT_ROWS_MAX], *prow_value[DM_PORT_ROWS_MAX],
         *lbl_uart_info, *monitor, *port_live;
     lv_obj_t *la_cv, *la_text, *la_names[2]; /* the port's logic view */
+    lv_obj_t *disp_cv, *disp_text;           /* the port's display view */
     /* baud */
     lv_obj_t *lbl_baud_prev, *lbl_baud_cur, *lbl_baud_next;
     /* power */
@@ -212,6 +214,7 @@ static struct {
 
 static uint16_t *s_graph_buf; /* RGB565 GRAPH_W × GRAPH_H */
 static uint16_t *s_la_buf;    /* RGB565 LA_W × LA_H (PSRAM) */
+static uint16_t *s_disp_buf;  /* RGB565 DISP_HRES × DISP_VRES (PSRAM): the board's picture */
 
 static const char *const k_power_views[DM_POWER_VIEWS] = {"POWER  U / I / P", "POWER  low power", "POWER  statistics",
                                                          "POWER  graph"};
@@ -387,6 +390,44 @@ static void build_uart(void)
     lv_obj_set_height(s_w.monitor, LV_SIZE_CONTENT); /* fixed width + content height = wrapping */
     lv_obj_align(s_w.monitor, LV_ALIGN_BOTTOM_LEFT, 0, 0);
     lv_obj_set_hidden(s_w.monitor, true);
+
+    /* Display view: the whole screen is the board's picture (dispview.c); a line while there is none. */
+    s_disp_buf = heap_caps_malloc(DISP_HRES * DISP_VRES * sizeof(uint16_t), MALLOC_CAP_SPIRAM);
+    s_w.disp_cv = lv_canvas_create(s_w.uart);
+    if (s_disp_buf) {
+        memset(s_disp_buf, 0, DISP_HRES * DISP_VRES * sizeof(uint16_t));
+        lv_canvas_set_buffer(s_w.disp_cv, s_disp_buf, DISP_HRES, DISP_VRES, LV_COLOR_FORMAT_RGB565);
+    }
+    lv_obj_set_pos(s_w.disp_cv, 0, 0);
+    lv_obj_set_hidden(s_w.disp_cv, true);
+    s_w.disp_text = make_label(s_w.uart, &s_font14, COL_DIM, "");
+    lv_obj_set_style_text_align(s_w.disp_text, LV_TEXT_ALIGN_CENTER, 0);
+    lv_obj_align(s_w.disp_text, LV_ALIGN_CENTER, 0, 0);
+    lv_obj_set_hidden(s_w.disp_text, true);
+}
+
+static bool display_view(void)
+{
+    return s_ui.page == DM_PAGE_PORT && s_ui.port_live && s_ui.port_view == DM_VIEW_DISPLAY &&
+           s_ui.port_mode == DM_PORT_UART;
+}
+
+/* The display view: the board's newest frame, or a line saying why there is none. */
+static void update_display_view(void)
+{
+    if (!display_view()) {
+        return;
+    }
+    if (s_disp_buf && dispview_render(s_disp_buf, DISP_HRES, DISP_VRES)) {
+        lv_obj_invalidate(s_w.disp_cv);
+    }
+    bool have = dispview_have_frame();
+    lv_obj_set_hidden(s_w.disp_text, have);
+    if (!have) {
+        char buf[96];
+        dispview_status(buf, sizeof buf);
+        lv_label_set_text(s_w.disp_text, buf);
+    }
 }
 
 static uint32_t current_baud(void)
@@ -1284,8 +1325,13 @@ static void render_page(void)
         }
         bool uart = port_shows_log(); /* the UART log, the raw I2C transactions: the scrollback */
         bool logic = s_ui.port_view == DM_VIEW_LOGIC;
-        lv_obj_set_hidden(s_w.monitor, !(s_ui.port_live && uart));
-        lv_obj_set_hidden(s_w.port_live, !(s_ui.port_live && !uart && !logic));
+        bool disp = display_view();
+        lv_obj_set_hidden(s_w.disp_cv, !disp);
+        lv_obj_set_hidden(s_w.disp_text, !disp || dispview_have_frame());
+        lv_obj_set_hidden(s_w.lbl_uart_title, disp);
+        lv_obj_set_hidden(s_w.lbl_uart_info, disp);
+        lv_obj_set_hidden(s_w.monitor, !(s_ui.port_live && uart && !disp));
+        lv_obj_set_hidden(s_w.port_live, !(s_ui.port_live && !uart && !logic && !disp));
         lv_obj_set_hidden(s_w.la_cv, !(s_ui.port_live && logic));
         lv_obj_set_hidden(s_w.la_text, !(s_ui.port_live && logic));
         lv_obj_set_hidden(s_w.la_names[0], !(s_ui.port_live && logic));
@@ -1374,6 +1420,12 @@ static void apply_action(dm_ui_act_t act)
     case DM_ACT_EMU_KIND:
         port_emu_set(s_ui.i2c_emu, 0, 0, NULL);
         break;
+    case DM_ACT_DISP_LEFT:
+        dispview_key_tap(0x50); /* HID Left */
+        break;
+    case DM_ACT_DISP_RIGHT:
+        dispview_key_tap(0x4F); /* HID Right */
+        break;
     case DM_ACT_NONE:
         break;
     }
@@ -1444,7 +1496,10 @@ static void ui_task(void *arg)
     for (;;) {
         dm_ev_t ev;
         /* a faster tick only while the logic view is drawn */
-        uint32_t tick = s_ui.page == DM_PAGE_PORT && s_ui.port_live && s_ui.port_view == DM_VIEW_LOGIC ? 20 : UI_TICK_MS;
+        bool fast = s_ui.page == DM_PAGE_PORT && s_ui.port_live &&
+                    (s_ui.port_view == DM_VIEW_LOGIC || s_ui.port_view == DM_VIEW_DISPLAY);
+        uint32_t tick = fast ? 10 : UI_TICK_MS;
+        dispview_set_active(display_view()); /* decode only while it is shown */
         if (xQueueReceive(q, &ev, pdMS_TO_TICKS(tick)) == pdTRUE && !handle_calibration(ev)) {
             dm_ui_act_t act = dm_ui_handle(&s_ui, ev);
             apply_action(act);
@@ -1486,7 +1541,14 @@ static void ui_task(void *arg)
                 lvgl_port_unlock();
                 continue;
             }
-            if (v == UI_VIEW_BOARD || v == UI_VIEW_PINS) {
+            if (v == UI_VIEW_DISPLAY) {
+                if (s_ui.port_mode == DM_PORT_UART) {
+                    s_ui.page = DM_PAGE_PORT;
+                    s_ui.port_live = true;
+                    s_ui.port_sel = -1;
+                    s_ui.port_view = DM_VIEW_DISPLAY;
+                }
+            } else if (v == UI_VIEW_BOARD || v == UI_VIEW_PINS) {
                 s_ui.page = DM_PAGE_BOARD;
                 s_ui.board_view = v == UI_VIEW_PINS ? DM_BOARD_VIEW_PINS : 0;
                 if (v == UI_VIEW_PINS) {
@@ -1568,6 +1630,7 @@ static void ui_task(void *arg)
             last_mon = esp_timer_get_time();
             update_uart_monitor();
         }
+        update_display_view();
         lvgl_port_unlock();
         update_leds();
     }

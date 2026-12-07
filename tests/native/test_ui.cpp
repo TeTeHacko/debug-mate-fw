@@ -260,6 +260,16 @@ static void test_port_views()
     dm_ui_handle(&ui, DM_EV_CLICK);
     CHECK(ui.port_view == DM_VIEW_LOGIC, "UART: main → logic (no separate raw log)");
     dm_ui_handle(&ui, DM_EV_CLICK);
+    CHECK(ui.port_view == DM_VIEW_DISPLAY && std::string(dm_ui_view_name(&ui)) == "display", "→ display");
+    // the display view: the wheel turns the board's game, click and long press keep the grammar
+    int sel = ui.port_sel;
+    dm_ui_handle(&ui, DM_EV_LONG); // live
+    CHECK(ui.port_live, "display live");
+    CHECK(dm_ui_handle(&ui, DM_EV_CW) == DM_ACT_DISP_RIGHT && dm_ui_handle(&ui, DM_EV_CCW) == DM_ACT_DISP_LEFT,
+          "wheel → Right / Left");
+    dm_ui_handle(&ui, DM_EV_CLICK); // back to the settings, on the view row
+    ui.port_sel = sel;
+    dm_ui_handle(&ui, DM_EV_CLICK);
     CHECK(ui.port_view == DM_VIEW_MAIN, "→ main");
     // I2C sniff: devices → log → logic
     ui.port_mode = DM_PORT_I2C, ui.i2c_role = DM_I2C_SNIFF;
@@ -269,6 +279,7 @@ static void test_port_views()
     CHECK(ui.port_view == DM_VIEW_LOG && std::string(dm_ui_view_name(&ui)) == "log", "the raw transactions");
     dm_ui_handle(&ui, DM_EV_CLICK);
     CHECK(ui.port_view == DM_VIEW_LOGIC, "logic");
+    CHECK(!dm_ui_view_allowed(&ui, DM_VIEW_DISPLAY), "no display view outside UART");
     // the logic view: the wheel picks the time base (CW longer), clamped
     dm_ui_handle(&ui, DM_EV_LONG); // live
     CHECK(ui.port_live, "live");

@@ -12,6 +12,7 @@
  *   their reset value on the S3 with an external signal and are only 12 bit — verified on HW.)
  */
 #include "bridge.h"
+#include "dispview.h"
 #include "ui.h"
 
 #include <string.h>
@@ -165,10 +166,14 @@ static void uart_to_usb_task(void *arg)
             continue;
         }
         s_rx += (uint32_t)n;
-        xSemaphoreTake(s_lock, portMAX_DELAY);
-        dm_monitor_append(&s_mon, buf, (size_t)n);
-        dm_sb_feed(&s_sb, buf, (size_t)n, (uint32_t)(esp_timer_get_time() / 1000));
-        xSemaphoreGive(s_lock);
+        if (dispview_active()) {
+            dispview_feed(buf, (size_t)n); /* frames, not text: the scrollback would fill with noise */
+        } else {
+            xSemaphoreTake(s_lock, portMAX_DELAY);
+            dm_monitor_append(&s_mon, buf, (size_t)n);
+            dm_sb_feed(&s_sb, buf, (size_t)n, (uint32_t)(esp_timer_get_time() / 1000));
+            xSemaphoreGive(s_lock);
+        }
         if (s_connected) {
             size_t off = 0;
             while (off < (size_t)n) {

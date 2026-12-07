@@ -219,6 +219,7 @@ VIEWS = {
     "graph": 3,
     "board": 0xFD,
     "pins": 0xFC,
+    "display": 0xFB,
     "menu": 0xFF,
     "splash": 0xFE,
 }

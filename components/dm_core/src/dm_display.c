@@ -204,3 +204,140 @@ dm_disp_rx_event_t dm_disp_rx_byte(dm_disp_rx_t *r, uint8_t b)
     r->payload_len = n;
     return DM_DISP_RX_JUNK;
 }
+
+/* ── the receiver's frame ─────────────────────────────────────────────────────────────────── */
+
+uint16_t dm_disp_rgb565(uint8_t r, uint8_t g, uint8_t b)
+{
+    return (uint16_t)((r >> 3) << 11 | (g >> 2) << 5 | (b >> 3));
+}
+
+void dm_disp_screen_init(dm_disp_screen_t *s, uint8_t *build, uint8_t *shown, size_t cap)
+{
+    memset(s, 0, sizeof *s);
+    s->build = build;
+    s->shown = shown;
+    s->cap = cap;
+    s->last_frame = -1;
+    for (int i = 0; i < 256; i++) {
+        s->pal[i] = dm_disp_rgb565((uint8_t)i, (uint8_t)i, (uint8_t)i);
+    }
+}
+
+bool dm_disp_screen_publish(dm_disp_screen_t *s)
+{
+    if (!s->copy_pending) {
+        return false;
+    }
+    memcpy(s->shown, s->build, (size_t)s->w * s->h);
+    memcpy(s->shown_pal, s->pal, sizeof s->pal);
+    s->have = true;
+    s->copy_pending = false;
+    return true;
+}
+
+static uint32_t get32(const uint8_t *p)
+{
+    return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24;
+}
+
+bool dm_disp_screen_apply(dm_disp_screen_t *s, uint8_t type, const uint8_t *p, size_t n, bool may_copy)
+{
+    switch (type) {
+    case DM_DISP_HELLO: {
+        if (n < 5) {
+            s->bad++;
+            return false;
+        }
+        uint16_t w = (uint16_t)(p[0] | p[1] << 8), h = (uint16_t)(p[2] | p[3] << 8);
+        if (p[4] != 0 || w == 0 || h == 0 || (size_t)w * h > s->cap) {
+            s->bad++;
+            return false;
+        }
+        if (w != s->w || h != s->h) {
+            s->have = false; /* `shown` is of the old size */
+        }
+        s->w = w;
+        s->h = h;
+        s->aspect_w = n >= 7 ? p[5] : 0;
+        s->aspect_h = n >= 7 ? p[6] : 0;
+        memset(s->build, 0, (size_t)w * h);
+        s->copy_pending = false;
+        return false;
+    }
+    case DM_DISP_PALETTE: {
+        if (n < 4 || (n - 1) % 3) {
+            s->bad++;
+            return false;
+        }
+        unsigned first = p[0];
+        for (size_t i = 0; i < (n - 1) / 3 && first + i < 256; i++) {
+            s->pal[first + i] = dm_disp_rgb565(p[1 + 3 * i], p[2 + 3 * i], p[3 + 3 * i]);
+        }
+        return false;
+    }
+    case DM_DISP_PIXELS: {
+        if (!s->w) {
+            return false; /* joined mid-stream: nothing to draw into until the next HELLO */
+        }
+        if (n < 5 || p[4] != 0) {
+            s->bad++;
+            return false;
+        }
+        size_t off = get32(p), len = n - 5;
+        if (off > (size_t)s->w * s->h || len > (size_t)s->w * s->h - off) {
+            s->bad++;
+            return false;
+        }
+        memcpy(s->build + off, p + 5, len);
+        return false;
+    }
+    case DM_DISP_FRAME: {
+        if (!s->w || n < 2) {
+            return false;
+        }
+        int32_t f = p[0] | p[1] << 8;
+        if (s->last_frame >= 0) {
+            s->lost += (uint32_t)((f - s->last_frame - 1) & 0xFFFF);
+        }
+        s->last_frame = f;
+        s->frames++;
+        s->copy_pending = true;
+        if (may_copy) {
+            dm_disp_screen_publish(s);
+        }
+        return true;
+    }
+    default:
+        return false; /* a newer sender's packet, or one for the other direction */
+    }
+}
+
+void dm_disp_fit(uint16_t w, uint16_t h, uint8_t aspect_w, uint8_t aspect_h, int dst_w, int dst_h,
+                 int *out_w, int *out_h)
+{
+    uint32_t aw = aspect_w && aspect_h ? aspect_w : w, ah = aspect_w && aspect_h ? aspect_h : h;
+    int ow = dst_w, oh = (int)((uint32_t)dst_w * ah / aw);
+    if (oh > dst_h) {
+        oh = dst_h;
+        ow = (int)((uint32_t)dst_h * aw / ah);
+    }
+    *out_w = ow < 1 ? 1 : ow;
+    *out_h = oh < 1 ? 1 : oh;
+}
+
+void dm_disp_scale565(const dm_disp_screen_t *s, uint16_t *dst, int dst_stride, int out_w, int out_h)
+{
+    if (!s->have || out_w <= 0 || out_h <= 0) {
+        return;
+    }
+    uint32_t sx_step = ((uint32_t)s->w << 16) / (uint32_t)out_w;
+    for (int y = 0; y < out_h; y++) {
+        const uint8_t *row = s->shown + (size_t)((uint32_t)y * s->h / (uint32_t)out_h) * s->w;
+        uint16_t *d = dst + (size_t)y * dst_stride;
+        uint32_t sx = 0;
+        for (int x = 0; x < out_w; x++, sx += sx_step) {
+            d[x] = s->shown_pal[row[sx >> 16]];
+        }
+    }
+}

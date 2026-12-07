@@ -70,6 +70,39 @@ void dm_disp_rx_init(dm_disp_rx_t *r);
 /* Feed one byte; an event's payload stays valid until the next call. */
 dm_disp_rx_event_t dm_disp_rx_byte(dm_disp_rx_t *r, uint8_t b);
 
+/* ── The receiver's frame (the Mate's display view) ──────────────────────────────────────── */
+
+/* Packets build the next frame in `build` / `pal`; FRAME copies it to `shown` / `shown_pal`, which
+ * is all a renderer looks at: a HELLO (it clears `build`) or the rows of the next frame never show
+ * half done. Buffers come from the caller (PSRAM), `cap` pixels each. */
+typedef struct {
+    uint8_t *build, *shown;
+    size_t cap;
+    uint16_t w, h;               /* the mode (0 = no HELLO yet) */
+    uint8_t aspect_w, aspect_h;  /* 0:0 = square pixels */
+    uint16_t pal[256];           /* RGB565 */
+    uint16_t shown_pal[256];
+    bool have;                   /* `shown` holds a complete frame of this mode */
+    bool copy_pending;           /* FRAME came while `shown` was busy: dm_disp_screen_publish() */
+    uint32_t frames, lost, bad;  /* frames shown, gaps in their counter, packets that did not fit */
+    int32_t last_frame;          /* -1 = none yet */
+} dm_disp_screen_t;
+
+void dm_disp_screen_init(dm_disp_screen_t *s, uint8_t *build, uint8_t *shown, size_t cap);
+/* Apply one packet. Returns true on FRAME: the frame is complete. With `may_copy` false (the
+ * renderer holds `shown`) the copy waits in copy_pending for dm_disp_screen_publish(). */
+bool dm_disp_screen_apply(dm_disp_screen_t *s, uint8_t type, const uint8_t *p, size_t n, bool may_copy);
+/* Copy a pending frame to `shown` (call when `shown` is free). Returns whether it copied. */
+bool dm_disp_screen_publish(dm_disp_screen_t *s);
+
+uint16_t dm_disp_rgb565(uint8_t r, uint8_t g, uint8_t b);
+/* The largest out_w × out_h within dst_w × dst_h at the display aspect (aspect_w:aspect_h, or the
+ * frame's own when 0:0). */
+void dm_disp_fit(uint16_t w, uint16_t h, uint8_t aspect_w, uint8_t aspect_h, int dst_w, int dst_h,
+                 int *out_w, int *out_h);
+/* `shown` scaled (nearest) to out_w × out_h in RGB565, written at dst (row stride dst_stride pixels). */
+void dm_disp_scale565(const dm_disp_screen_t *s, uint16_t *dst, int dst_stride, int out_w, int out_h);
+
 #ifdef __cplusplus
 }
 #endif

@@ -16,6 +16,7 @@
 #include "stream.h"
 #include "usb.h"
 #include "bridge.h"
+#include "dispview.h"
 #include "coredump.h"
 #include "ota.h"
 #include "port.h"
@@ -39,6 +40,7 @@ void app_main(void)
     /* Everything USB callbacks and vendor requests use exists before TinyUSB enumerates. */
     dap_start();
     bridge_init();
+    dispview_init();
     port_init();
     target_init();
     ota_start();

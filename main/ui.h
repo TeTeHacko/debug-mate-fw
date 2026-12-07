@@ -18,6 +18,7 @@ int ui_get_corner_radius(void);
 #define UI_VIEW_SPLASH 0xFE /* ui_request_view(): show the boot splash until the next navigation */
 #define UI_VIEW_BOARD 0xFD  /* ui_request_view(): the board summary page */
 #define UI_VIEW_PINS 0xFC   /* ui_request_view(): the board page, pins view */
+#define UI_VIEW_DISPLAY 0xFB /* ui_request_view(): the port's display view (UART: the board's picture) */
 void ui_request_view(int view, int tb);
 
 /* Screenshot over USB: request (async, UI task), poll ready, read RGB565 little-endian bytes. */

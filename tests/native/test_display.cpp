@@ -149,8 +149,96 @@ static void test_cobs_malformed()
     CHECK(dm_disp_cobs_decode(b, sizeof b, out) == -1, "a zero inside");
 }
 
+static void apply_packet(dm_disp_screen_t *sc, const uint8_t *wire, size_t n, bool may_copy = true)
+{
+    dm_disp_rx_t *r = (dm_disp_rx_t *)malloc(sizeof *r);
+    dm_disp_rx_init(r);
+    for (size_t i = 0; i < n; i++) {
+        if (dm_disp_rx_byte(r, wire[i]) == DM_DISP_RX_PACKET) {
+            dm_disp_screen_apply(sc, r->type, r->payload, r->payload_len, may_copy);
+        }
+    }
+    free(r);
+}
+
+static void test_screen()
+{
+    static uint8_t build[16], shown[16];
+    dm_disp_screen_t s;
+    dm_disp_screen_init(&s, build, shown, sizeof build);
+    uint8_t px[2] = {1, 1};
+    size_t n = dm_disp_pixels(0, px, 2, g_out, sizeof g_out);
+    apply_packet(&s, g_out, n);
+    n = dm_disp_frame(1, g_out, sizeof g_out);
+    apply_packet(&s, g_out, n);
+    CHECK(!s.have && s.frames == 0, "no mode yet: pixels and frames ignored, not errors (bad %u)", (unsigned)s.bad);
+
+    n = dm_disp_hello(4, 4, 0, 0, g_out, sizeof g_out);
+    apply_packet(&s, g_out, n);
+    const uint8_t pal[1 + 6] = {0, 0, 0, 0, 255, 0, 0}; /* 0 black, 1 red */
+    n = dm_disp_packet(DM_DISP_PALETTE, pal, sizeof pal, NULL, 0, g_out, sizeof g_out);
+    apply_packet(&s, g_out, n);
+    uint8_t row[8] = {1, 1, 1, 1, 0, 0, 0, 0};
+    n = dm_disp_pixels(0, row, 8, g_out, sizeof g_out);
+    apply_packet(&s, g_out, n);
+    CHECK(!s.have, "nothing shown before FRAME");
+    n = dm_disp_frame(7, g_out, sizeof g_out);
+    apply_packet(&s, g_out, n);
+    CHECK(s.have && s.frames == 1 && shown[0] == 1 && shown[4] == 0, "frame shown");
+    CHECK(s.shown_pal[1] == 0xF800, "red in RGB565: %04x", s.shown_pal[1]);
+
+    /* a HELLO clears what is being built, not what is shown */
+    n = dm_disp_hello(4, 4, 0, 0, g_out, sizeof g_out);
+    apply_packet(&s, g_out, n);
+    CHECK(s.have && shown[0] == 1 && build[0] == 0, "the shown frame stays");
+
+    /* the renderer holds `shown`: the copy waits */
+    n = dm_disp_frame(9, g_out, sizeof g_out);
+    apply_packet(&s, g_out, n, false);
+    CHECK(s.copy_pending && shown[0] == 1, "pending");
+    CHECK(s.lost == 1, "frame 8 lost: %u", (unsigned)s.lost);
+    CHECK(dm_disp_screen_publish(&s) && shown[0] == 0 && !s.copy_pending, "published");
+
+    /* out of bounds, a mode larger than the buffers */
+    uint32_t bad0 = s.bad;
+    n = dm_disp_pixels(14, row, 8, g_out, sizeof g_out);
+    apply_packet(&s, g_out, n);
+    n = dm_disp_hello(8, 8, 0, 0, g_out, sizeof g_out);
+    apply_packet(&s, g_out, n);
+    CHECK(s.bad == bad0 + 2 && s.w == 4, "rejected (%u)", (unsigned)(s.bad - bad0));
+}
+
+static void test_fit_and_scale()
+{
+    int w, h;
+    dm_disp_fit(320, 200, 4, 3, 296, 240, &w, &h);
+    CHECK(w == 296 && h == 222, "4:3 in 296x240: %dx%d", w, h);
+    dm_disp_fit(160, 100, 0, 0, 296, 240, &w, &h);
+    CHECK(w == 296 && h == 185, "16:10: %dx%d", w, h);
+    dm_disp_fit(100, 200, 0, 0, 296, 240, &w, &h);
+    CHECK(w == 120 && h == 240, "tall: %dx%d", w, h);
+
+    static uint8_t build[4], shown[4];
+    dm_disp_screen_t s;
+    dm_disp_screen_init(&s, build, shown, 4);
+    uint8_t hello[7] = {2, 0, 2, 0, 0, 0, 0};
+    dm_disp_screen_apply(&s, DM_DISP_HELLO, hello, 7, true);
+    const uint8_t px[5 + 4] = {0, 0, 0, 0, 0, 10, 20, 30, 40};
+    dm_disp_screen_apply(&s, DM_DISP_PIXELS, px, sizeof px, true);
+    const uint8_t f[2] = {0, 0};
+    dm_disp_screen_apply(&s, DM_DISP_FRAME, f, 2, true);
+    uint16_t out[4 * 4 + 4];
+    std::memset(out, 0xAA, sizeof out);
+    dm_disp_scale565(&s, out, 5, 4, 4); /* 2×2 → 4×4 into a 5-wide buffer */
+    CHECK(out[0] == s.shown_pal[10] && out[1] == s.shown_pal[10] && out[2] == s.shown_pal[20], "row 0");
+    CHECK(out[5 * 2] == s.shown_pal[30] && out[5 * 3 + 3] == s.shown_pal[40], "rows 2, 3");
+    CHECK(out[4] == 0xAAAA, "the stride's gap untouched");
+}
+
 int main()
 {
+    test_screen();
+    test_fit_and_scale();
     test_crc();
     test_vectors();
     test_limits();

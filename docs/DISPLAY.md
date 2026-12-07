@@ -1,9 +1,12 @@
 # The Mate display protocol
 
 A board sends frames over its UART; a receiver shows them and sends the keys back over the same UART.
-The receiver today is `dmctl display` on the PC: the board in the XIAO socket talks through the Mate's
-UART bridge, or a board on its own USB serial port talks to it directly (`--port`). A "display" port mode
-of the Mate itself, showing them on its screen, is planned and will speak the same protocol.
+Two receivers: `dmctl display` on the PC (the board in the XIAO socket talks through the Mate's
+UART bridge, or a board on its own USB serial port talks to it directly: `--port`), and the Mate itself —
+the port's **display view** (UART mode, Port → View → display, or `dmctl view display`) draws the
+board's frames on its screen, scaled to fit (296×222 for 4:3), while the PC still gets the same bytes, so
+both can show it at once. The Mate's wheel sends the board Left / Right key taps; the Mate's UART
+must run at the board's rate (`dmctl baud 5000000`).
 
 The protocol is small enough for any MCU: COBS framing, CRC-16, 8-bit indexed pixels at an offset.
 

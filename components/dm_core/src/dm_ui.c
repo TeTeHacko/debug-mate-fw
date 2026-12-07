@@ -53,6 +53,9 @@ static dm_ui_act_t handle_menu(dm_ui_t *ui, dm_ev_t ev)
 /* Port live view: the UART monitor's history; in IO output mode the wheel sets the level. */
 static dm_ui_act_t handle_monitor(dm_ui_t *ui, dm_ev_t ev)
 {
+    if (ui->port_view == DM_VIEW_DISPLAY && (ev == DM_EV_CW || ev == DM_EV_CCW)) {
+        return ev == DM_EV_CW ? DM_ACT_DISP_RIGHT : DM_ACT_DISP_LEFT; /* the board's game turns */
+    }
     if (ui->port_view == DM_VIEW_LOGIC && (ev == DM_EV_CW || ev == DM_EV_CCW)) {
         int z = ui->la_zoom + (ev == DM_EV_CW ? 1 : -1); /* right = a longer time base */
         ui->la_zoom = z < 0 ? 0 : z >= DM_LA_ZOOMS ? DM_LA_ZOOMS - 1 : z;
@@ -131,12 +134,15 @@ bool dm_port_enter(bool was_grove, dm_port_mode_t was_mode, bool grove, dm_port_
     return false;
 }
 
-const char *const dm_port_view_name[DM_PORT_VIEWS] = {"main", "log", "logic"};
+const char *const dm_port_view_name[DM_PORT_VIEWS] = {"main", "log", "logic", "display"};
 
 bool dm_ui_view_allowed(const dm_ui_t *ui, dm_port_view_t v)
 {
     if (v == DM_VIEW_LOG) { /* the raw transactions: only where the main view is not already a log */
         return ui->port_mode == DM_PORT_I2C && ui->i2c_role != DM_I2C_MASTER;
+    }
+    if (v == DM_VIEW_DISPLAY) { /* frames come over the UART */
+        return ui->port_mode == DM_PORT_UART;
     }
     return v < DM_PORT_VIEWS;
 }
@@ -145,6 +151,9 @@ const char *dm_ui_view_name(const dm_ui_t *ui)
 {
     if (ui->port_view == DM_VIEW_LOGIC) {
         return "logic";
+    }
+    if (ui->port_view == DM_VIEW_DISPLAY) {
+        return "display";
     }
     if (ui->port_view == DM_VIEW_LOG) {
         return "log";

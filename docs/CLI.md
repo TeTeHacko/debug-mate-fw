@@ -403,10 +403,10 @@ options:
 ## view
 
 ```
-usage: dmctl view [-h] {u,low,stats,graph,board,pins,menu,splash} [timebase]
+usage: dmctl view [-h] {u,low,stats,graph,board,pins,display,menu,splash} [timebase]
 
 positional arguments:
-  {u,low,stats,graph,board,pins,menu,splash}
+  {u,low,stats,graph,board,pins,display,menu,splash}
   timebase              graph: 0=2.4 s 1=12 s 2=60 s 3=5 min
 
 options:
