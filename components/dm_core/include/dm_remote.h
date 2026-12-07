@@ -52,7 +52,7 @@ enum {
     DM_REQ_I2C = 0x23,         /* OUT data: addr, rn, write bytes (≤ 32): a raw transaction on the Grove I2C bus (I2C mode) */
     DM_REQ_I2C_RESULT = 0x24,  /* IN: "<BBB" seq, status (dm_i2c_status_t, 0xFF pending), rn + the bytes read */
     DM_REQ_IO_OUT = 0x25,      /* wValue 1 = release pin 1 (high), 0 = drive it low (IO output mode) */
-    DM_REQ_EMU = 0x27,         /* OUT data "<BIff": emulated I2C device kind (0 DS3231, 1 AHT20), DS3231 Unix time (0 = keep), AHT20 T [°C], RH [%] (RH < 0 = keep) */
+    DM_REQ_EMU = 0x27,         /* OUT data "<BBI4f" (22 B): emulated I2C device kind (dm_emu_kind_t), address (0 = keep / default), DS3231 Unix time (0 = keep), its values (dm_emu_value_name order, NaN = keep) */
     DM_REQ_LA = 0x28,          /* IN: logic analyzer; wValue 1 = arm (wIndex = trigger 0 now / 1 edge / 2 I2C START | blocks of 16 KB << 8, 0 = all), 0 = query; returns "<BBIIIIII" state (0 idle 1 armed 2 capturing 3 done), trigger, len, trigger sample, rate Hz, block bytes, capacity, captures finished */
     DM_REQ_PULLUP = 0x2A,      /* IN: wValue 0 / 1 sets the internal pull-ups of the XIAO port's D6 / D7 (I2C / IO; 0xFFFF = only read); reply 1 byte: in effect */
     DM_REQ_LA_READ = 0x29,     /* IN: capture bytes from offset wValue | wIndex << 16, up to wLength (≤ 4096): 4 samples per byte, bit 1 = pin 2, bit 0 = pin 1 */

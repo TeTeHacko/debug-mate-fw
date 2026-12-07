@@ -129,8 +129,8 @@ input[type=range]{accent-color:var(--power);flex:1;min-width:120px}
       <button class="u" data-m="uart">UART</button><button class="u" data-m="i2c" title="Grove only">I2C</button><button class="u" data-m="io">IO</button>
       <select id="role" title="I2C role (master: Grove only; device: the Mate answers as an emulated sensor)"><option>master</option><option>sniff</option><option>device</option></select>
       <label id="pulabel" title="XIAO port, I2C / IO: the Mate's internal pull-ups on D6 / D7 (~45 kΩ) for a bus whose own are weak or missing"><input type="checkbox" id="pullups"> pull-ups</label>
-      <select id="emu" title="emulated I2C device (a DS3231 gets this PC's time)"><option>ds3231</option><option>aht20</option></select>
-      <span id="envset" hidden><input id="envt" type="number" step="0.1" value="22" style="width:5em" title="AHT20 °C"> °C <input id="envrh" type="number" step="0.1" value="45" style="width:5em" title="AHT20 % RH"> % <button id="envgo">Set</button></span>
+      <select id="emu" title="emulated I2C device (a DS3231 gets this PC's time)"><option>ds3231</option></select>
+      <span id="emuset" hidden><select id="emuat" title="its address"></select> <span id="emuvals"></span><button id="emugo" title="what the emulated device measures">Set</button></span>
       <select id="iotype" title="IO mode (DHT, ultrasonic, output: Grove only)"><option>levels</option><option>dht</option><option>ultrasonic</option><option>output</option></select>
       <button class="u" id="outhi" title="IO output: release pin 1 (high)">H</button><button class="u" id="outlo" title="IO output: drive pin 1 low">L</button>
       <span id="uartctl"><label for="baud">Baud</label>
@@ -347,7 +347,13 @@ function renderStatus(s) {
   $("emu").hidden = !(P.mode === "i2c" && P.role === "device");
   $("pulabel").hidden = P.port !== "xiao" || P.mode === "uart";
   $("pullups").checked = P.pullups === "on";
-  $("envset").hidden = $("emu").hidden || $("emu").value !== "aht20";
+  emuKinds(s.emu_kinds);
+  $("emuset").hidden = $("emu").hidden;
+  const em = $("emu");
+  if (P.emu && EMU && em.value !== P.emu && document.activeElement !== em && !$("emuset").contains(document.activeElement)) {
+    em.value = P.emu; emuFields();
+  }
+  if (P.emu_at && document.activeElement !== $("emuat")) $("emuat").value = P.emu_at;
   const B = s.board, brows = [["chip", B.chip || B.uart_chip], ["firmware", B.firmware || B.uart_firmware],
     ["bootloader", B.bootloader], ["SWD IDCODE", B.idcode !== "00000000" ? B.idcode : ""],
     ["device id", B.deviceid !== "0000000000000000" ? B.deviceid : ""],
@@ -588,7 +594,31 @@ document.querySelectorAll("button[data-m]").forEach(e => e.onclick = () => set({
 $("iotype").onchange = () => set({mode: "io", io: $("iotype").value});
 $("role").onchange = () => set({mode: "i2c", role: $("role").value});
 $("pullups").onchange = e => set({pullups: e.target.checked ? 1 : 0});
-$("envgo").onclick = () => set({emu: "aht20", t: $("envt").value, rh: $("envrh").value});
+/* the emulated I2C device: its kinds, addresses and values come from dmctl (/api/status) */
+let EMU = null;
+function emuKinds(k) {
+  if (EMU || !k) return;
+  EMU = k;
+  $("emu").replaceChildren(...Object.keys(k).map(n => Object.assign(document.createElement("option"), {textContent: n})));
+  emuFields();
+}
+function emuFields() {
+  const k = EMU && EMU[$("emu").value];
+  if (!k) return;
+  $("emuat").replaceChildren(...k.addrs.map(a => Object.assign(document.createElement("option"), {value: a, textContent: "0x" + a.toString(16).toUpperCase().padStart(2, "0")})));
+  $("emuat").hidden = k.addrs.length < 2;
+  $("emuvals").replaceChildren(...k.values.flatMap(([name, label, unit, lo, hi]) => {
+    const i = Object.assign(document.createElement("input"), {type: "number", step: "any", min: lo, max: hi, placeholder: label, title: `${label} ${lo}…${hi} ${unit}`});
+    i.dataset.v = name; i.style.width = "6em";
+    return [i, document.createTextNode(` ${unit} `)];
+  }));
+}
+function emuSet() {
+  const p = {emu: $("emu").value, at: $("emuat").value};
+  document.querySelectorAll("#emuvals input").forEach(i => { if (i.value !== "") p[i.dataset.v] = i.value; });
+  set(p);
+}
+$("emugo").onclick = emuSet;
 $("probe").onclick = () => set({probe: 1});
 /* ── the board's pins, drawn like the display's pins view ── */
 const PIN_TOP = ["5V", "GND", "3V3", "D10", "D9", "D8", "D7"], PIN_BOT = ["D0", "D1", "D2", "D3", "D4", "D5", "D6"];
@@ -648,7 +678,7 @@ $("pinwatch").onchange = e => {
   clearInterval(pinTimer); pinTimer = null;
   if (e.target.checked) { readPins(); pinTimer = setInterval(readPins, 2000); }
 };
-$("emu").onchange = () => set({emu: $("emu").value});
+$("emu").onchange = () => { emuFields(); emuSet(); };
 $("outhi").onclick = () => set({out: 1});
 $("outlo").onclick = () => set({out: 0});
 document.querySelectorAll("button[data-c]").forEach(e => e.onclick = () => set({comp: e.dataset.c}));

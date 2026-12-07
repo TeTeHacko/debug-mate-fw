@@ -28,7 +28,9 @@ size_t port_tile_text(char *out, size_t cap);
 
 /* I2C device role: which device the Mate emulates (dm_emu_kind_t), the DS3231's time (Unix s,
  * UTC; 0 = keep) and the AHT20's values. */
-void port_emu_set(int kind, uint32_t unix_s, float t_c, float rh);
+/* The emulated I2C device: kind (dm_emu_kind_t), address (0 = keep / the kind's default), DS3231 time
+ * (0 = keep) and its values (dm_emu_value_name order; NULL or NaN = keep). */
+void port_emu_set(int kind, int addr, uint32_t unix_s, const float v[4]);
 int port_emu_kind(void);
 /* The Mate's internal pull-ups (~45 kΩ) on the bridge pins: only on the XIAO port in I2C / IO (the
  * Grove side has 10 kΩ to 5 V). For a target bus whose own pull-ups are weak or missing. */

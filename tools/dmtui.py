@@ -49,7 +49,7 @@ RANGES = ["µA range", "mA range", "A range", "range ?"]
 TIMEBASES = ["2.4 s", "12 s", "60 s", "5 min"]
 HELP = (
     "commands: /target grove|xiao  /baud N|auto  /eol lf|cr|crlf|none  /reset  /clear  /ts  /tb 0-3\n"
-    "port: /mode uart|i2c|io  /role master|sniff|device  /emu ds3231|aht20 [T RH]  /pullups on|off  "
+    "port: /mode uart|i2c|io  /role master|sniff|device  /emu KIND [values]  /pullups on|off  "
     "/io levels|dht|ultrasonic|output  /out 0|1\n"
     "board: /board  /pins   logic: /la [edge|start|now] (a VCD + I2C in the log)\n"
     "device: /backlight 5-100  /comp raw|stock  /diag   /help\n"
@@ -390,19 +390,18 @@ class DmTui(App):
             )
         elif cmd == "emu" and args and args[0] in dmctl.EMU_KINDS:
             kind = args[0]
-            t = float(args[1]) if len(args) > 1 else 22.0
-            rh = float(args[2]) if len(args) > 2 else -1.0
-            unix = int(time.time()) if kind == "ds3231" else 0
+            try:  # the values in the device's order: /emu bmp280 21.5 1002
+                keys = [k for k, *_r in dmctl.EMU_VALUES[kind]]
+                data = dmctl.emu_payload(
+                    kind, 0, {k: float(v) for k, v in zip(keys, args[1:], strict=False)}
+                )
+            except ValueError as e:
+                self.write_log(f"emu: {e}")
+                return
             self.device_action(
                 lambda d: (
                     dmctl.port_info(d, "i2c", role="device"),
-                    d.ctrl_transfer(
-                        dmctl.REQ_OUT,
-                        dmctl.EMU,
-                        0,
-                        0,
-                        struct.pack("<BIff", dmctl.EMU_KINDS.index(kind), unix, t, rh),
-                    ),
+                    d.ctrl_transfer(dmctl.REQ_OUT, dmctl.EMU, 0, 0, data),
                 )
             )
         elif (

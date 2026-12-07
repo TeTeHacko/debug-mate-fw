@@ -35,7 +35,7 @@
 #include "dm_i2cemu.h"
 #include "dm_i2csniff.h"
 #include "dm_uartrx.h"
-#include "driver/i2c_slave.h"
+#include "i2cslave.h"
 #include "hal/i2c_ll.h"
 #include "soc/i2c_struct.h"
 #include "dm_io.h"
@@ -587,7 +587,7 @@ static dm_uartrx_t s_urx[2];
 /* The target's bus wired the other way round (its SDA on pin 1): found from the traffic
  * (dm_i2csniff_lines), the sampler's and the emulated device's lines follow it. */
 static volatile bool s_swap;
-static i2c_slave_dev_handle_t s_slave;          /* the emulated device (below) */
+static volatile bool s_slave;                   /* the emulated device answers (below) */
 static volatile bool s_emu_want, s_slave_restart;
 
 /* The camera's two data inputs from the bus pins: bit 0 of a sample = SCL, bit 1 = SDA. */
@@ -948,7 +948,7 @@ static void sniff_task(void *arg)
                 s_swap = !s_swap;
                 sn_route();
                 dm_i2csniff_init(&s_sn); /* what was decoded so far was the wrong way round */
-                s_slave_restart = s_slave != NULL;
+                s_slave_restart = s_slave;
                 bool grove = bridge_get_grove();
                 bridge_log_text(s_swap ? (grove ? "(i2c: SDA on pin 1, SCL on pin 2 here: decoding them that way)"
                                                 : "(i2c: SDA on D6, SCL on D7 here: decoding them that way)")
@@ -974,63 +974,50 @@ static void sniff_enable(bool on)
 
 /* ── I2C device (emulation): I2C0 as a slave ─────────────────────────────────
  * I2C0 only reads the calibration EEPROM at boot (calib.c deletes that bus), so it is free here and
- * gets other pins: SDA IO43, SCL IO44 — the EEPROM's IO1 / IO2 are never touched. The slave
- * stretches SCL until the task has written the answer (nRF52 TWIM and most masters wait). */
-typedef struct {
-    uint8_t kind; /* 0 = written data, 1 = a read request */
-    uint8_t n;
-    uint8_t d[32];
-} emu_ev_t;
-
-static QueueHandle_t s_emu_q;
-static TaskHandle_t s_emu_task;
+ * gets other pins: SDA IO43, SCL IO44 — the EEPROM's IO1 / IO2 are never touched. i2cslave.c answers
+ * in its interrupt, byte by byte, from dm_i2cemu (the slave stretches SCL meanwhile; nRF52 TWIM and
+ * most masters wait). s_emu is shared with that interrupt: s_emu_mux, held only for copies. */
 static dm_i2cemu_t s_emu;
+static portMUX_TYPE s_emu_mux = portMUX_INITIALIZER_UNLOCKED;
 static int s_emu_kind = DM_EMU_DS3231;
+static uint8_t s_emu_addr; /* 0 = the kind's default */
+static TaskHandle_t s_emu_task;
 
 static uint64_t now_s(void)
 {
     return (uint64_t)(esp_timer_get_time() / 1000000);
 }
 
-static bool emu_rx_cb(i2c_slave_dev_handle_t h, const i2c_slave_rx_done_event_data_t *ev, void *arg)
+static void emu_write(const uint8_t *d, size_t n, void *arg)
 {
-    (void)h;
     (void)arg;
-    emu_ev_t e = {.kind = 0, .n = (uint8_t)(ev->length < 32 ? ev->length : 32)};
-    memcpy(e.d, ev->buffer, e.n);
-    BaseType_t woken = pdFALSE;
-    xQueueSendFromISR(s_emu_q, &e, &woken);
-    return woken == pdTRUE;
+    portENTER_CRITICAL_ISR(&s_emu_mux);
+    dm_i2cemu_rx(&s_emu, d, n, now_s());
+    portEXIT_CRITICAL_ISR(&s_emu_mux);
 }
 
-/* The driver stretches SCL at every address match and calls this, also when the master is about
- * to *write* (a register pointer): then there is nothing to send — just let the bus go on. For a
- * read the hardware FIFO is emptied first (what a master did not read last time would otherwise
- * start this answer) and the task writes the answer, which ends the stretch. */
-static bool IRAM_ATTR emu_req_cb(i2c_slave_dev_handle_t h, const i2c_slave_request_event_data_t *ev, void *arg)
+static size_t emu_read(uint8_t *out, size_t cap, void *arg)
 {
-    (void)h;
-    (void)ev;
     (void)arg;
-    if (!I2C0.sr.slave_rw) {
-        i2c_ll_txfifo_rst(&I2C0); /* before the read that follows: it must find the FIFO empty */
-        i2c_ll_slave_clear_stretch(&I2C0);
-        return false;
-    }
-    i2c_ll_txfifo_rst(&I2C0);
-    emu_ev_t e = {.kind = 1};
-    BaseType_t woken = pdFALSE;
-    xQueueSendFromISR(s_emu_q, &e, &woken);
-    return woken == pdTRUE;
+    portENTER_CRITICAL_ISR(&s_emu_mux);
+    size_t n = dm_i2cemu_tx(&s_emu, out, cap, now_s());
+    portEXIT_CRITICAL_ISR(&s_emu_mux);
+    return n;
+}
+
+static void emu_done(size_t n, void *arg)
+{
+    (void)arg;
+    portENTER_CRITICAL_ISR(&s_emu_mux);
+    dm_i2cemu_read_done(&s_emu, n);
+    portEXIT_CRITICAL_ISR(&s_emu_mux);
 }
 
 static void emu_stop(void)
 {
     if (s_slave) {
-        i2c_del_slave_device(s_slave);
-        s_slave = NULL;
-        gpio_reset_pin(I2C_SDA);
-        gpio_reset_pin(I2C_SCL);
+        i2cs_stop();
+        s_slave = false;
         pins_config(GPIO_MODE_INPUT); /* nothing of ours drives the bus any more */
     }
 }
@@ -1038,113 +1025,101 @@ static void emu_stop(void)
 static void emu_start(void)
 {
     emu_stop();
-    xSemaphoreTake(s_lock, portMAX_DELAY);
-    if (s_emu.kind != (dm_emu_kind_t)s_emu_kind) {
-        uint32_t keep = s_emu.time_set ? dm_i2cemu_time(&s_emu, now_s()) : 0;
-        dm_i2cemu_init(&s_emu, (dm_emu_kind_t)s_emu_kind);
-        if (keep) {
-            dm_i2cemu_set_time(&s_emu, keep, now_s());
-        }
-    }
-    xSemaphoreGive(s_lock);
-    const i2c_slave_config_t cfg = {
-        .i2c_port = I2C_NUM_0,
-        .sda_io_num = s_swap ? I2C_SCL : I2C_SDA,
-        .scl_io_num = s_swap ? I2C_SDA : I2C_SCL,
-        .clk_source = I2C_CLK_SRC_DEFAULT,
-        .send_buf_depth = 64,
-        .receive_buf_depth = 64,
-        .slave_addr = dm_emu_addr[s_emu_kind],
-        .addr_bit_len = I2C_ADDR_BIT_LEN_7,
-    };
-    esp_err_t e = i2c_new_slave_device(&cfg, &s_slave);
-    if (e == ESP_OK) {
-        const i2c_slave_event_callbacks_t cbs = {.on_request = emu_req_cb, .on_receive = emu_rx_cb};
-        e = i2c_slave_register_event_callbacks(s_slave, &cbs, NULL);
-    }
+    portENTER_CRITICAL(&s_emu_mux);
+    uint8_t addr = s_emu.addr;
+    portEXIT_CRITICAL(&s_emu_mux);
+    esp_err_t e = i2cs_start(s_swap ? I2C_SCL : I2C_SDA, s_swap ? I2C_SDA : I2C_SCL, addr, pullups_on(), emu_write,
+                             emu_read, emu_done, NULL);
     if (e != ESP_OK) {
         ESP_LOGE(TAG, "I2C slave: %s", esp_err_to_name(e));
-        emu_stop();
         return;
     }
-    if (pullups_on()) { /* the slave driver configured the pads: add ours */
-        gpio_pullup_en(I2C_SDA);
-        gpio_pullup_en(I2C_SCL);
-    }
+    s_slave = true;
     /* the sniffer keeps listening: its inputs come from the same pads */
     sn_route();
-    ESP_LOGI(TAG, "emulating %s at 0x%02X", dm_emu_name[s_emu_kind], dm_emu_addr[s_emu_kind]);
+    ESP_LOGI(TAG, "emulating %s at 0x%02X", dm_emu_name[s_emu_kind], addr);
 }
 
 static void emu_task(void *arg)
 {
     (void)arg;
     for (;;) {
-        emu_ev_t e;
-        if (xQueueReceive(s_emu_q, &e, pdMS_TO_TICKS(100)) != pdTRUE) {
-            if (s_emu_want && (!s_slave || s_slave_restart)) {
-                s_slave_restart = false;
-                emu_start();
-            } else if (!s_emu_want && s_slave) {
-                emu_stop();
-            }
-            continue;
-        }
-        if (!s_slave) {
-            continue;
-        }
-        uint8_t out[32];
-        size_t n = 0;
-        xSemaphoreTake(s_lock, portMAX_DELAY);
-        if (e.kind == 0) {
-            dm_i2cemu_rx(&s_emu, e.d, e.n, now_s());
-        } else {
-            n = dm_i2cemu_tx(&s_emu, out, dm_i2cemu_tx_len(&s_emu), now_s());
-        }
-        xSemaphoreGive(s_lock);
-        if (n) {
-            uint32_t w = 0;
-            i2c_slave_write(s_slave, out, (uint32_t)n, &w, 50);
+        ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(100));
+        if (s_emu_want && (!s_slave || s_slave_restart)) {
+            s_slave_restart = false;
+            emu_start();
+        } else if (!s_emu_want && s_slave) {
+            emu_stop();
         }
     }
 }
 
 static void emu_enable(bool on)
 {
-    if (!s_emu_q) {
-        s_emu_q = xQueueCreate(16, sizeof(emu_ev_t));
-        xTaskCreatePinnedToCore(emu_task, "i2cemu", 4096, NULL, 6, &s_emu_task, 0);
+    if (!s_emu_task) {
+        xTaskCreatePinnedToCore(emu_task, "i2cemu", 3072, NULL, 6, &s_emu_task, 0);
     }
     s_emu_want = on;
     if (on && s_slave) { /* a new kind / address: restart */
         s_slave_restart = true;
     }
+    xTaskNotifyGive(s_emu_task);
 }
 
-void port_emu_set(int kind, uint32_t unix_s, float t_c, float rh)
+/* Values are set on a copy (the Bosch ones search raw values: ~1 ms, too long with interrupts off)
+ * and what that changed goes back into s_emu — the interrupt's pointer / command state stays. */
+void port_emu_set(int kind, int addr, uint32_t unix_s, const float v[DM_EMU_VALUES])
 {
+    static dm_i2cemu_t before, after; /* under s_lock */
     if (!s_lock || kind < 0 || kind >= DM_EMU_KINDS) {
         return;
     }
     xSemaphoreTake(s_lock, portMAX_DELAY);
-    bool restart = kind != s_emu_kind;
+    bool restart = kind != s_emu_kind || (addr > 0 && addr != s_emu_addr);
+    s_emu_addr = addr > 0 ? (uint8_t)addr : kind != s_emu_kind ? 0 : s_emu_addr; /* another kind: its default */
     s_emu_kind = kind;
     if (restart) {
+        portENTER_CRITICAL(&s_emu_mux);
         uint32_t keep = s_emu.time_set ? dm_i2cemu_time(&s_emu, now_s()) : 0;
-        dm_i2cemu_init(&s_emu, (dm_emu_kind_t)kind);
+        portEXIT_CRITICAL(&s_emu_mux);
+        dm_i2cemu_init(&after, (dm_emu_kind_t)kind, s_emu_addr);
         if (keep) {
-            dm_i2cemu_set_time(&s_emu, keep, now_s());
+            dm_i2cemu_set_time(&after, keep, now_s());
+        }
+        portENTER_CRITICAL(&s_emu_mux);
+        s_emu = after;
+        portEXIT_CRITICAL(&s_emu_mux);
+    }
+    portENTER_CRITICAL(&s_emu_mux);
+    before = s_emu;
+    portEXIT_CRITICAL(&s_emu_mux);
+    after = before;
+    if (unix_s && after.kind == DM_EMU_DS3231) {
+        dm_i2cemu_set_time(&after, unix_s, now_s());
+    }
+    for (int i = 0; v && i < DM_EMU_VALUES; i++) {
+        dm_i2cemu_set(&after, i, v[i]); /* NaN / unused: kept */
+    }
+    portENTER_CRITICAL(&s_emu_mux);
+    memcpy(s_emu.v, after.v, sizeof s_emu.v);
+    memcpy(s_emu.meas, after.meas, sizeof s_emu.meas);
+    for (size_t i = 0; i < sizeof s_emu.reg; i++) {
+        if (after.reg[i] != before.reg[i]) {
+            s_emu.reg[i] = after.reg[i];
         }
     }
-    if (unix_s && s_emu.kind == DM_EMU_DS3231) {
-        dm_i2cemu_set_time(&s_emu, unix_s, now_s());
+    for (size_t i = 0; i < 256; i++) {
+        if (after.w[i] != before.w[i]) {
+            s_emu.w[i] = after.w[i];
+        }
     }
-    if (s_emu.kind == DM_EMU_AHT20 && rh >= 0) {
-        dm_i2cemu_set_env(&s_emu, t_c, rh);
-    }
+    s_emu.offset_s = after.offset_s;
+    s_emu.time_set = after.time_set;
+    portEXIT_CRITICAL(&s_emu_mux);
     xSemaphoreGive(s_lock);
     if (restart && s_emu_want) {
         s_slave_restart = true;
+        xTaskNotifyGive(s_emu_task);
     }
 }
 
@@ -1301,7 +1276,7 @@ void port_init(void)
 {
     s_lock = xSemaphoreCreateMutex();
     s_la_lock = xSemaphoreCreateMutex();
-    dm_i2cemu_init(&s_emu, (dm_emu_kind_t)s_emu_kind);
+    dm_i2cemu_init(&s_emu, (dm_emu_kind_t)s_emu_kind, 0);
     counters_init();
     xTaskCreatePinnedToCore(port_task, "port", 4096, NULL, 3, NULL, 0);
 }
@@ -1321,6 +1296,7 @@ void port_set(bool grove, dm_port_mode_t mode, dm_io_type_t io, dm_i2c_role_t ro
         /* the emulator's task releases the pins (gpio reset): wait for it before anything else
          * takes them, or it would reset them under the UART / the next mode */
         s_emu_want = false;
+        xTaskNotifyGive(s_emu_task);
         for (int i = 0; i < 30 && s_slave; i++) {
             vTaskDelay(pdMS_TO_TICKS(10));
         }
@@ -1438,16 +1414,23 @@ size_t port_live_text(char *out, size_t cap)
     switch (s_mode) {
     case DM_PORT_I2C:
         if (s_role == DM_I2C_DEVICE) {
-            PUT("emulating %s at 0x%02X: %lu reads, %lu writes\n", dm_emu_name[s_emu.kind], dm_emu_addr[s_emu.kind],
-                (unsigned long)s_emu.reads, (unsigned long)s_emu.writes);
-            if (s_emu.kind == DM_EMU_DS3231) {
+            static dm_i2cemu_t e; /* under s_lock */
+            portENTER_CRITICAL(&s_emu_mux);
+            e = s_emu;
+            portEXIT_CRITICAL(&s_emu_mux);
+            char line[96];
+            dm_i2cemu_text(&e, line, sizeof line);
+            PUT("emulating %s\n", line);
+            if (e.kind == DM_EMU_DS3231) {
                 dm_civil_t c;
-                dm_civil_from_unix(dm_i2cemu_time(&s_emu, now_s()), &c);
+                dm_civil_from_unix(dm_i2cemu_time(&e, now_s()), &c);
                 PUT("%04d-%02d-%02d %02d:%02d:%02d UTC%s\n", c.year, c.month, c.day, c.hour, c.min, c.sec,
-                    s_emu.time_set ? "" : " (not set: dmctl i2c device ds3231)");
-            } else {
-                PUT("%.1f °C  %.1f %%\n", s_emu.t_c, s_emu.rh);
+                    e.time_set ? "" : " (not set: dmctl i2c device ds3231)");
             }
+            i2cs_stats_t st;
+            i2cs_get_stats(&st);
+            PUT("%lu reads (%lu bytes), %lu writes%s\n", (unsigned long)st.reads, (unsigned long)st.bytes_read,
+                (unsigned long)st.writes, st.overruns ? ", read past the answer" : "");
         }
         if (s_role != DM_I2C_MASTER) {
             size_t before = n;

@@ -31,7 +31,9 @@ udev rule of OpenOCD (product "*CMSIS-DAP*" → uaccess).
     tools/dmctl.py port [uart|i2c|io] [--type levels|dht|ultrasonic|output]   # the bridge pins' mode
     tools/dmctl.py i2c scan            # Grove I2C: devices, identification, one reading each
     tools/dmctl.py i2c sniff           # log every transaction on the port's I2C bus (XIAO: the target's)
-    tools/dmctl.py i2c device ds3231   # emulate a DS3231 RTC (time from this PC) / aht20 --temp 23 --rh 45
+    tools/dmctl.py i2c device ds3231   # emulate a DS3231 (time from this PC), aht20 --temp 23 --rh 45,
+                                       # sht4x, bmp280 --press 990, bme280, bmp388, ina226 --at 0x45
+                                       # --volts 12 --current 0.3, max17048 --soc 50, pcf8574 --inputs 0xF0
     tools/dmctl.py i2c read 0x77 0x00 1 / i2c write 0x44 0xfd   # raw transactions (switch to I2C)
     tools/dmctl.py io [levels|dht|ultrasonic|output] [--set 0|1] [--watch]   # IO mode (pin 1 / pin 2)
     tools/dmctl.py la [--trigger now|edge|start] [--ms 50] [-o cap.vcd] [--i2c]   # logic analyzer, 2 pins
@@ -114,7 +116,51 @@ PORT_LIVE, I2C, I2C_RESULT, I2C_MAX, IO_OUT, DIAG, EMU = (
     0x26,
     0x27,
 )
-EMU_KINDS = ("ds3231", "aht20")  # dm_emu_kind_t
+EMU_KINDS = (  # dm_emu_kind_t
+    "ds3231",
+    "aht20",
+    "sht4x",
+    "bmp280",
+    "bme280",
+    "bmp388",
+    "ina226",
+    "max17048",
+    "pcf8574",
+)
+# What each emulated device measures, in the firmware's order (dm_emu_value_name):
+# (option / query key, label, unit, lowest, highest).
+_T, _RH = ("temp", "T", "°C", -40.0, 85.0), ("rh", "RH", "%", 0.0, 100.0)
+_P = ("press", "p", "hPa", 300.0, 1100.0)
+EMU_VALUES: dict[str, tuple[tuple[str, str, str, float, float], ...]] = {
+    "ds3231": (_T,),
+    "aht20": (_T, _RH),
+    "sht4x": (("temp", "T", "°C", -40.0, 125.0), _RH),
+    "bmp280": (_T, _P),
+    "bme280": (_T, _P, _RH),
+    "bmp388": (_T, ("press", "p", "hPa", 300.0, 1250.0)),
+    "ina226": (
+        ("volts", "bus", "V", 0.0, 40.95),
+        ("current", "I", "A", -8.0, 8.0),
+        ("shunt", "shunt", "Ω", 0.001, 100.0),
+    ),
+    "max17048": (
+        ("volts", "cell", "V", 0.0, 5.12),
+        ("soc", "SoC", "%", 0.0, 255.0),
+        ("rate", "rate", "%/h", -6815.0, 6815.0),
+    ),
+    "pcf8574": (("inputs", "inputs", "", 0.0, 255.0),),
+}
+EMU_ADDRS: dict[str, tuple[int, ...]] = {  # the first one is the default
+    "ds3231": (0x68,),
+    "aht20": (0x38,),
+    "sht4x": (0x44, 0x45, 0x46),
+    "bmp280": (0x77, 0x76),
+    "bme280": (0x77, 0x76),
+    "bmp388": (0x77, 0x76),
+    "ina226": tuple(range(0x40, 0x50)),
+    "max17048": (0x36,),
+    "pcf8574": tuple(range(0x20, 0x28)) + tuple(range(0x38, 0x40)),
+}
 LA, LA_READ, PULLUP = 0x28, 0x29, 0x2A
 OTA, OTA_EP, OTA_CHUNK = 0x2B, 0x04, 4096  # dm_ota.h: control + bulk OUT of interface 1
 OTA_STATES = ("idle", "busy", "ready", "done", "error")
@@ -674,22 +720,63 @@ def ensure_i2c(dev: usb.core.Device) -> bool:
     return p["mode"] == "i2c" and p["role"] == "master"
 
 
+def number(text: str) -> float:
+    """A float, or an integer in any base Python reads ("0xF5", "0b1010")."""
+    try:
+        return float(text)
+    except ValueError:
+        return float(int(text, 0))
+
+
+def emu_payload(
+    kind: str, addr: int = 0, values: dict[str, float] | None = None
+) -> bytes:
+    """DM_REQ_EMU data "<BBI4f": kind, address (0 = keep / default), DS3231 time (this PC's),
+    the values in the firmware's order (NaN = keep). Raises ValueError for what the device
+    cannot have."""
+    if kind not in EMU_KINDS:
+        raise ValueError(f"emulated device: one of {', '.join(EMU_KINDS)}")
+    if addr and addr not in EMU_ADDRS[kind]:
+        allowed = ", ".join(f"0x{a:02X}" for a in EMU_ADDRS[kind])
+        raise ValueError(f"{kind}: address one of {allowed}")
+    v = [float("nan")] * 4
+    known = {key: i for i, (key, *_r) in enumerate(EMU_VALUES[kind])}
+    for key, val in (values or {}).items():
+        if key not in known:
+            raise ValueError(f"{kind} has no {key} (it has: {', '.join(known) or '-'})")
+        _k, label, unit, lo, hi = EMU_VALUES[kind][known[key]]
+        if not lo <= val <= hi:
+            raise ValueError(f"{kind}: {label} {lo:g}..{hi:g} {unit}".rstrip())
+        v[known[key]] = val
+    unix = int(time.time()) if kind == "ds3231" else 0
+    return struct.pack("<BBI4f", EMU_KINDS.index(kind), addr, unix, *v)
+
+
 def i2c(dev: usb.core.Device, args: argparse.Namespace) -> int:
     if args.op == "device":  # emulate a device on the port's bus (XIAO: owner-approved)
         kind = (args.addr if args.addr != "0" else "ds3231").lower()
-        if kind not in EMU_KINDS:
-            print(f"device: one of {', '.join(EMU_KINDS)}", file=sys.stderr)
+        given = {
+            key: getattr(args, key)
+            for key in (
+                "temp",
+                "rh",
+                "press",
+                "volts",
+                "current",
+                "shunt",
+                "soc",
+                "rate",
+                "inputs",
+            )
+            if getattr(args, key) is not None
+        }
+        try:
+            data = emu_payload(kind, int(args.at, 0) if args.at else 0, given)
+        except ValueError as e:
+            print(f"device: {e}", file=sys.stderr)
             return 2
         p = port_info(dev, "i2c", role="device")
-        unix = int(time.time()) if kind == "ds3231" else 0
-        rh = args.rh if args.rh is not None else -1.0
-        dev.ctrl_transfer(
-            REQ_OUT,
-            EMU,
-            0,
-            0,
-            struct.pack("<BIff", EMU_KINDS.index(kind), unix, args.temp, rh),
-        )
+        dev.ctrl_transfer(REQ_OUT, EMU, 0, 0, data)
         time.sleep(0.3)
         print(f"{p['port']}: emulating {kind}")
         print(port_live(dev).rstrip())
@@ -1073,6 +1160,14 @@ def update(dev: usb.core.Device, args: argparse.Namespace) -> int:
     return 0
 
 
+def emu_now(live: str) -> dict:
+    """The emulated device the live view names ("emulating BMP280 at 0x76: …"): its kind, address."""
+    m = re.match(r"emulating (\S+) at 0x([0-9A-Fa-f]{2})", live)
+    if not m or m[1].lower() not in EMU_KINDS:
+        return {"emu": "", "emu_at": 0}
+    return {"emu": m[1].lower(), "emu_at": int(m[2], 16)}
+
+
 def web_status(dev: usb.core.Device) -> dict:
     """/api/status for the Web UI, assembled from USB vendor requests."""
     raw = bytes(dev.ctrl_transfer(REQ_IN, GET_STATUS, 0, 0, 64))
@@ -1118,8 +1213,12 @@ def web_status(dev: usb.core.Device) -> dict:
             "autobaud": ab[0],
             "autobaud_measured": ab[1],
         },
+        "emu_kinds": {
+            k: {"addrs": EMU_ADDRS[k], "values": EMU_VALUES[k]} for k in EMU_KINDS
+        },
         "port": (pi := port_info(dev))
-        | {"live": port_live(dev) if pi["mode"] != "uart" else ""},
+        | (live := {"live": port_live(dev) if pi["mode"] != "uart" else ""})
+        | emu_now(live["live"]),
         "board": {
             "summary": board_text(b := board_info(dev)),
             "chip": b.get("chip", ""),
@@ -1437,11 +1536,20 @@ def make_web_server(
             choice(q, "mode", PORT_MODES)
             choice(q, "io", IO_TYPES)
             choice(q, "role", I2C_ROLES)
-            choice(q, "emu", EMU_KINDS)
-            emu_t = float(q.get("t", 22.0))
-            emu_rh = float(q.get("rh", -1.0))
-            if not (-40 <= emu_t <= 85 and (emu_rh == -1.0 or 0 <= emu_rh <= 100)):
-                raise ValueError("t must be -40..85 °C, rh 0..100 %")
+            emu = choice(q, "emu", EMU_KINDS)
+            emu_data = (
+                emu_payload(
+                    emu,
+                    int(q["at"], 0) if q.get("at") else 0,
+                    {
+                        key: float(q[key])
+                        for key, *_r in EMU_VALUES[emu]
+                        if q.get(key, "") != ""
+                    },
+                )
+                if emu
+                else b""
+            )
             choice(q, "out", ("0", "1"))
             choice(q, "pullups", ("0", "1"))
             choice(q, "comp", ("raw", "stock"))
@@ -1466,18 +1574,8 @@ def make_web_server(
                     port_info(
                         dev, q["mode"], q.get("io", "levels"), q.get("role", "master")
                     )
-                if "emu" in q:  # the emulated I2C device; a DS3231 gets this PC's time
-                    kind = q["emu"]
-                    unix = int(time.time()) if kind == "ds3231" else 0
-                    dev.ctrl_transfer(
-                        REQ_OUT,
-                        EMU,
-                        0,
-                        0,
-                        struct.pack(
-                            "<BIff", EMU_KINDS.index(kind), unix, emu_t, emu_rh
-                        ),
-                    )
+                if emu_data:  # the emulated I2C device; a DS3231 gets this PC's time
+                    dev.ctrl_transfer(REQ_OUT, EMU, 0, 0, emu_data)
                 if "probe" in q:  # identify the board in the socket again
                     dev.ctrl_transfer(REQ_IN, TARGET_INFO, 1, 0, 512)
                 if "out" in q:
@@ -1554,8 +1652,21 @@ def main() -> int:
     ic.add_argument("op", choices=("scan", "read", "write", "sniff", "device"))
     ic.add_argument("addr", nargs="?", default="0", help="7-bit address (read / write)")
     ic.add_argument("bytes", nargs="*", help="read: [REG…] N; write: bytes")
-    ic.add_argument("--temp", type=float, default=22.0, help="device aht20: °C")
-    ic.add_argument("--rh", type=float, help="device aht20: %% RH")
+    ic.add_argument(
+        "--at", help="device: its address (e.g. 0x76, 0x45; default the usual one)"
+    )
+    for key, what in (
+        ("temp", "°C"),
+        ("rh", "%% RH"),
+        ("press", "hPa"),
+        ("volts", "INA226 bus / MAX17048 cell V"),
+        ("current", "INA226 A"),
+        ("shunt", "INA226 shunt Ω"),
+        ("soc", "MAX17048 %%"),
+        ("rate", "MAX17048 %%/h"),
+        ("inputs", "PCF8574 input levels 0-255"),
+    ):
+        ic.add_argument(f"--{key}", type=number, help=f"device: {what}")
     po = sub.add_parser("port", help="mode of the bridge pins: UART, I2C (Grove), IO")
     po.add_argument("mode", nargs="?", choices=PORT_MODES)
     po.add_argument("--type", default="levels", choices=IO_TYPES, help="IO mode")

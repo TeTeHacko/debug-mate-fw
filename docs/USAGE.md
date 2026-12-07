@@ -67,7 +67,7 @@ the settings, `dmctl.py baud N|auto`, or the host's line coding. The Mate keeps 
 |---|---|---|
 | master | Grove | the **tester**: bus check (+ recovery of a stuck SDA), scan 0x08–0x77, identification and one real measurement each of SHT4x / SHT3x, AHT20 / DHT20, BMP388 / BMP390, BMP280 / BME280, MAX17048; when nothing answers it retries with SDA / SCL swapped and says so. Raw transactions: `dmctl.py i2c read 0x77 0xD0 1`, `dmctl.py i2c write 0x44 0xfd` |
 | sniff | both | logs every transaction of the bus (`0x40 W 00 \| R 41 27`, `0x38 R NACK`) and who answers / stopped answering; nothing is driven |
-| device | both (XIAO: explicit) | the Mate answers as a **DS3231** RTC (0x68; `dmctl.py i2c device ds3231` sets the PC's time) or an **AHT20** (0x38; `… aht20 --temp 23.4 --rh 45`), the sniffer keeps logging |
+| device | both (XIAO: explicit) | the Mate answers as one **simulated sensor** with the values you set, the sniffer keeps logging (below) |
 
 Which pin is SCL the sniffer finds from the traffic (the clock has twice the edges of the data
 line): a board with SDA on D6 / pin 1 is decoded the other way round, the log says so and the
@@ -99,6 +99,29 @@ Pin 1 / pin 2 as plain IO:
 | DHT | Grove | a DHT11 / DHT22 on pin 1, every 2 s |
 | ultrasonic | Grove | a Grove ultrasonic ranger on pin 1 (distance in cm) |
 | output | Grove | pin 1 open drain: low driven, high by the module's pull-up; the wheel in the live view (CW high, CCW low) or `dmctl.py io output --set 0\|1` |
+
+### The simulated I2C device
+
+The I2C role **device** makes the Mate one of these, answering a master on the port's bus the way
+the chip does (register pointer, auto-increment, commands, reset, CRCs, calibration) with values set
+from the PC — for developing or checking a driver without the sensor in hand:
+
+| `dmctl.py i2c device …` | Addresses | Values (options) |
+|---|---|---|
+| `ds3231` | 0x68 | the time is this PC's (set at every call); `--temp` |
+| `aht20` | 0x38 | `--temp --rh` |
+| `sht4x` | 0x44-0x46 | `--temp --rh` (measure commands, serial number) |
+| `bmp280` / `bme280` | 0x77, 0x76 | `--temp --press` (hPa) / + `--rh`; forced and normal mode |
+| `bmp388` | 0x77, 0x76 | `--temp --press`; PWR_CTRL forced and normal mode |
+| `ina226` | 0x40-0x4F | `--volts` (bus) `--current` (A) `--shunt` (Ω); current and power follow the CALIBRATION the master writes |
+| `max17048` | 0x36 | `--volts` (cell) `--soc` (%) `--rate` (%/h) |
+| `pcf8574` | 0x20-0x27, 0x38-0x3F (A) | `--inputs` (what pulls the pins low outside, e.g. `0xF0`); a read is the written latch & inputs |
+
+`--at 0x76` picks the address (another kind starts at its default), values not given stay; on the
+Mate the port's Mode page switches the kind. The Bosch sensors carry a fixed plausible calibration
+and the raw values that compensate to what you set; the sniffer decodes the traffic, so its view
+shows what the master really got. Only one device at a time (the ESP32-S3 has one free I2C
+controller), and it stretches SCL for a moment at each address byte (most masters wait for it).
 
 ## Logic analyzer
 

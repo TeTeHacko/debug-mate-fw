@@ -75,8 +75,9 @@ of the sniffer and the logic analyzer: a camera that never ends a frame, its D0/
 GPIO matrix, no pads; continuous into a 1 MB PSRAM ring; PCLK from LEDC timer 1 / channel 1 looped back through the NC
 pad IO46, VSYNC from the NC pad IO45 — a strapping pin, so it stays low), I2C0 (the emulated device; free after
 calib.c read the EEPROM at boot — the EEPROM's IO1/IO2 are never touched), two PCNT units (IO levels), RMT RX (DHT,
-ultrasonic). Edge interrupts cannot sniff I2C (critical sections mask them). The ESP32-S3 I2C slave preloads the byte
-after the last one read: an emulated answer must be exactly as long as the read (`dm_i2cemu_tx_len`).
+ultrasonic). Edge interrupts cannot sniff I2C (critical sections mask them). The emulated device uses its own register-level
+slave (`main/i2cslave.c`), not the IDF driver: the S3 slave moves the next queued byte out ahead of time, so the
+FIFO holds one byte and the next comes on the "TX FIFO empty" stretch — any read length works, nothing is left behind.
 On the XIAO port (a foreign board's D6/D7) only UART and passive IO levels — nothing else is driven there. Pins
 are only ever driven low (open drain); Grove's level shifter has 10 kΩ pull-ups to 5 V.
 

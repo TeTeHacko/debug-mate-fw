@@ -91,11 +91,10 @@ bool tud_vendor_control_xfer_cb(uint8_t rhport, uint8_t stage, tusb_control_requ
     }
     if (stage == CONTROL_STAGE_DATA && req->bRequest == DM_REQ_EMU && req->bmRequestType_bit.direction == TUSB_DIR_OUT) {
         uint32_t t;
-        float tc, rh;
-        memcpy(&t, s_buf + 1, 4);
-        memcpy(&tc, s_buf + 5, 4);
-        memcpy(&rh, s_buf + 9, 4);
-        port_emu_set(s_buf[0], t, tc, rh);
+        float v[4];
+        memcpy(&t, s_buf + 2, 4);
+        memcpy(v, s_buf + 6, sizeof v);
+        port_emu_set(s_buf[0], s_buf[1], t, v);
         return true;
     }
     if (stage == CONTROL_STAGE_DATA && req->bRequest == DM_REQ_I2C && req->bmRequestType_bit.direction == TUSB_DIR_OUT) {
@@ -220,10 +219,10 @@ bool tud_vendor_control_xfer_cb(uint8_t rhport, uint8_t stage, tusb_control_requ
         return reply(rhport, req, s_buf, n < (int)sizeof s_buf ? (size_t)n : sizeof s_buf - 1);
     }
     case DM_REQ_EMU:
-        if (req->wLength != 13) {
+        if (req->wLength != 22) {
             return false;
         }
-        return tud_control_xfer(rhport, req, s_buf, 13);
+        return tud_control_xfer(rhport, req, s_buf, 22);
     case DM_REQ_LA: {
         port_la_host();
         if (req->wValue == 1 &&

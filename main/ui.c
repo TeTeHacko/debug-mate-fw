@@ -1370,7 +1370,7 @@ static void apply_action(dm_ui_act_t act)
         port_io_out(s_ui.io_out);
         break;
     case DM_ACT_EMU_KIND:
-        port_emu_set(s_ui.i2c_emu, 0, 0, -1);
+        port_emu_set(s_ui.i2c_emu, 0, 0, NULL);
         break;
     case DM_ACT_NONE:
         break;

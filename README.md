@@ -74,10 +74,13 @@ control from a Linux host.
   **Logic analyzer** on the port's two pins (4 MS/s, up to 0.5 s, trigger now / edge / I2C START):
   the Web UI's Logic card with the I2C decoded over the traces, `dmctl.py la -o cap.vcd --i2c`
   (PulseView), the TUI's `/la`, and live on the display (the port's View → logic).
-  **I2C device:** the Mate answers as a DS3231 RTC (0x68, time from the PC:
-  `dmctl.py i2c device ds3231`) or an AHT20 (0x38, `… aht20 --temp T --rh RH`) on the bus
-  while the sniffer keeps logging — on the XIAO port this drives the target's bus, so it is an
-  explicit mode.
+  **I2C device simulator:** the Mate answers as one sensor — DS3231 RTC (time from the PC),
+  AHT20, SHT4x, BMP280, BME280, BMP388, INA226, MAX17048 or PCF8574, at any of its addresses —
+  with the values you set (`dmctl.py i2c device bmp280 --at 0x76 --temp 31 --press 990`, the
+  Web UI), so a driver can be developed and checked without the hardware in hand; reads of any
+  length work (the answer goes out byte by byte as the master clocks it) and the sniffer keeps
+  logging and decoding what the master got — on the XIAO port this drives the target's bus, so
+  it is an explicit mode.
 - **No WiFi / BLE:** the board has no antenna (the ESP32-S3 `LNA_IN` pin is not connected,
   `docs/HARDWARE.md` §9), so the radio is not used.
 

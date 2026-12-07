@@ -225,6 +225,37 @@ class Update(unittest.TestCase):
         ):
             dmctl.release_image(rel)
 
+    def test_emu_now(self) -> None:
+        self.assertEqual(
+            dmctl.emu_now("emulating BMP280 at 0x76: 22.00 °C  1013.25 hPa\n"),
+            {"emu": "bmp280", "emu_at": 0x76},
+        )
+        self.assertEqual(dmctl.emu_now("0x44 SHT4x 23 C"), {"emu": "", "emu_at": 0})
+
+    def test_emu_payload(self) -> None:
+        import math
+
+        kind, addr, unix, *v = struct.unpack(
+            "<BBI4f", dmctl.emu_payload("bme280", 0x76, {"press": 990.5, "rh": 61})
+        )
+        self.assertEqual((kind, addr, unix), (dmctl.EMU_KINDS.index("bme280"), 0x76, 0))
+        self.assertTrue(math.isnan(v[0]) and math.isnan(v[3]))  # T kept, slot 4 unused
+        self.assertAlmostEqual(v[1], 990.5, places=3)
+        self.assertAlmostEqual(v[2], 61.0)
+        self.assertGreater(
+            struct.unpack("<BBI4f", dmctl.emu_payload("ds3231"))[2], 1.7e9
+        )
+        for bad in (
+            ("nope", 0, {}),
+            ("sht4x", 0x40, {}),  # an address it cannot have
+            ("ina226", 0, {"rh": 50}),  # a value it does not measure
+            ("aht20", 0, {"rh": 120}),  # out of range
+        ):
+            with self.assertRaises(ValueError):
+                dmctl.emu_payload(*bad)
+        self.assertEqual(set(dmctl.EMU_VALUES), set(dmctl.EMU_KINDS))
+        self.assertEqual(set(dmctl.EMU_ADDRS), set(dmctl.EMU_KINDS))
+
     def test_is_newer(self) -> None:
         n = dmctl.is_newer
         self.assertTrue(n("v0.3.0", "v0.2.0"))
@@ -433,7 +464,13 @@ class WebApi(unittest.TestCase):
         used |= {"stats." + m for m in re.findall(r"\bS\.(\w+)", body)}
         used |= {"uart." + m for m in re.findall(r"\bu\.(\w+)", body)}
         used |= {"port." + m for m in re.findall(r"\bP\.(\w+)", body)}
-        used -= {"stats", "uart", "board", "port"}  # the objects themselves
+        used -= {
+            "stats",
+            "uart",
+            "board",
+            "port",
+            "emu_kinds",
+        }  # the objects themselves
         self.assertGreater(len(used), 20, "the page parser found the keys")
         self.assertFalse(used - keys, "page reads keys dmctl web does not provide")
 
