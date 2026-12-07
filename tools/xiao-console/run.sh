@@ -51,6 +51,9 @@ if [ "${1:-}" = "--build" ]; then
   exit 0
 fi
 
+# another session holding the Mate (dmctl lock): no SWD under it (exit 75)
+"$FW_DIR/tools/dmctl.py" lock check || exit 75
+
 ocd_dirs=("${HOME}"/.espressif/tools/openocd-esp32/*/openocd-esp32)
 OCD_DIR="${ocd_dirs[-1]}" # newest
 OCD=("$OCD_DIR/bin/openocd" -s "$OCD_DIR/share/openocd/scripts" -f "$FW_DIR/tools/openocd/debug-mate.cfg"

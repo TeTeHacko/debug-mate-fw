@@ -7,10 +7,12 @@ Run with the script's own pinned dependencies:
 from __future__ import annotations
 
 import importlib.util
+import os
 import re
 import struct
 import sys
 import tempfile
+import time
 import unittest
 import unittest.mock
 import zlib
@@ -276,6 +278,84 @@ class Update(unittest.TestCase):
             dmctl.port_info(mate, "i2c", role="master", explicit=True)["role"], "master"
         )
         self.assertEqual(len(mate.port_req), 2)
+
+    def test_lock_lease(self) -> None:
+        with (
+            tempfile.TemporaryDirectory() as d,
+            unittest.mock.patch.dict(os.environ, {"XDG_RUNTIME_DIR": d}),
+        ):
+            path = dmctl.lock_path("0a1b2c3d4e5f")
+            self.assertEqual(path.name, "debug-mate-0A1B2C3D4E5F.lock")
+            self.assertIsNone(dmctl.lock_state(path))
+            dmctl.lock_guard(path, None)  # free: anyone may
+            tok = dmctl.lock_take(path, "agent A", 0.5)
+            self.assertEqual(dmctl.lock_state(path)["who"], "agent A")
+            with self.assertRaises(dmctl.LockHeld):
+                dmctl.lock_guard(path, None)
+            with self.assertRaises(dmctl.LockHeld):
+                dmctl.lock_take(path, "agent B", None, "other")
+            dmctl.lock_guard(path, tok)  # the holder: renewed
+            self.assertEqual(dmctl.lock_take(path, "ignored", None, tok), tok)
+            self.assertEqual(
+                dmctl.lock_state(path)["ttl_min"], 0.5, "a renewal keeps the lease time"
+            )
+            with self.assertRaises(dmctl.LockHeld):
+                dmctl.lock_release(path, "other")
+            self.assertEqual(dmctl.lock_release(path, tok)["who"], "agent A")
+            self.assertIsNone(dmctl.lock_state(path))
+            # an expired lease is free
+            dmctl.lock_take(path, "agent C", 0.5)
+            with unittest.mock.patch.object(
+                dmctl.time, "time", return_value=time.time() + 31
+            ):
+                self.assertIsNone(dmctl.lock_state(path))
+                dmctl.lock_guard(path, None)
+            # someone else's, released by force
+            dmctl.lock_take(path, "agent D", 30)
+            self.assertEqual(
+                dmctl.lock_release(path, None, force=True)["who"], "agent D"
+            )
+
+    def test_lock_serial_without_libusb(self) -> None:
+        """No USB backend (CI) or no Mate: the lock of "any" Mate, not a crash."""
+        args = dmctl.build_parser().parse_args(["tui"])
+        with unittest.mock.patch.object(
+            dmctl,
+            "find_all",
+            side_effect=usb.core.NoBackendError("No backend available"),
+        ):
+            self.assertEqual(dmctl.lock_serial(args), "")
+        args = dmctl.build_parser().parse_args(["--serial", "0a:1b:2c:3d:4e:5f", "tui"])
+        self.assertEqual(dmctl.lock_serial(args), "0A1B2C3D4E5F")
+
+    def test_lock_read_only(self) -> None:
+        ap = dmctl.build_parser()
+
+        def ro(*argv: str) -> bool:
+            args = ap.parse_args(argv)
+            return dmctl.lock_read_only(args.cmd, args)
+
+        for argv in (
+            ["status"],
+            ["log", "-n", "5"],
+            ["port"],
+            ["board"],
+            ["coredump"],
+            ["update", "--check"],
+            ["backlight"],
+        ):
+            self.assertTrue(ro(*argv), argv)
+        for argv in (
+            ["port", "uart"],
+            ["board", "--probe"],
+            ["coredump", "--erase"],
+            ["update"],
+            ["backlight", "50"],
+            ["send", "x"],
+            ["pins"],
+            ["i2c", "scan"],
+        ):
+            self.assertFalse(ro(*argv), argv)
 
     def test_emu_now(self) -> None:
         self.assertEqual(

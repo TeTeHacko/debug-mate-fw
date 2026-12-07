@@ -136,23 +136,30 @@ static const dm_swi2c_t s_bus = {hw_scl, hw_sda, hw_get_scl, hw_get_sda, hw_half
  * way round" (a device answering on the swapped bus has its SDA / SCL crossed). */
 static const dm_swi2c_t s_bus_swapped = {hw_sda, hw_scl, hw_get_sda, hw_get_scl, hw_half, NULL};
 
-/* No device on the normal bus: does one answer with SDA / SCL swapped? Returns its address or 0. */
+/* The master's bus: normal, or — on the XIAO port, where a board's own wiring decides (the owner's
+ * boards have SDA on D6) — swapped once only the swapped one answers. Back to normal on every
+ * port_set. On Grove the cable fixes the pinout: a swapped answer there is a wiring fault. */
+static const dm_swi2c_t *volatile s_mbus = &s_bus;
+
+/* No device on the master's bus: does one answer with SDA / SCL the other way round? Returns its
+ * address or 0. */
 static uint8_t swapped_probe(void)
 {
-    if (dm_swi2c_recover(&s_bus_swapped, NULL, NULL) != DM_I2C_OK) {
+    const dm_swi2c_t *other = s_mbus == &s_bus ? &s_bus_swapped : &s_bus;
+    if (dm_swi2c_recover(other, NULL, NULL) != DM_I2C_OK) {
         return 0;
     }
     uint8_t hit = 0;
     for (uint8_t a = 0x08; a <= 0x77 && !hit; a++) {
-        if (dm_swi2c_xfer(&s_bus_swapped, a, NULL, 0, NULL, 0) == DM_I2C_OK) {
+        if (dm_swi2c_xfer(other, a, NULL, 0, NULL, 0) == DM_I2C_OK) {
             hit = a;
         }
     }
-    dm_swi2c_recover(&s_bus, NULL, NULL); /* leave the normal bus idle */
+    dm_swi2c_recover(s_mbus, NULL, NULL); /* leave the master's bus idle */
     return hit;
 }
 
-typedef enum { DEV_OTHER, DEV_SHT4X, DEV_SHT3X, DEV_AHT20, DEV_BMP3, DEV_BMP280, DEV_MAX17048 } dev_kind_t;
+typedef enum { DEV_OTHER, DEV_SHT4X, DEV_SHT3X, DEV_AHT20, DEV_BMP3, DEV_BMP280, DEV_MAX17048, DEV_INA226 } dev_kind_t;
 
 typedef struct {
     uint8_t addr;
@@ -177,7 +184,7 @@ static struct {
 
 static dm_i2c_status_t xfer(uint8_t addr, const uint8_t *w, size_t wn, uint8_t *r, size_t rn)
 {
-    return dm_swi2c_xfer(&s_bus, addr, w, wn, r, rn);
+    return dm_swi2c_xfer(s_mbus, addr, w, wn, r, rn);
 }
 
 static bool reg_read(uint8_t addr, uint8_t reg, uint8_t *r, size_t n)
@@ -227,6 +234,13 @@ static void identify(i2c_found_t *d)
             }
             snprintf(d->name, sizeof d->name, "%s",
                      id == 0x58 ? "BMP280" : id == 0x60 ? "BME280" : id == 0x55 ? "BMP180" : dm_i2c_hint(d->addr));
+        }
+    } else if (d->addr >= 0x40 && d->addr <= 0x4F) {
+        /* INA226: manufacturer "TI" (0xFE) and die id 0x226x (0xFF) — read-only registers */
+        if (reg_read(d->addr, 0xFE, b, 2) && b[0] == 0x54 && b[1] == 0x49 && reg_read(d->addr, 0xFF, b, 2) &&
+            (b[0] << 4 | b[1] >> 4) == 0x226) {
+            d->kind = DEV_INA226;
+            snprintf(d->name, sizeof d->name, "INA226");
         }
     } else if (d->addr == 0x36) {
         if (reg_read(d->addr, 0x08, b, 2) && (b[0] == 0x00) && (b[1] & 0xF0) == 0x10) {
@@ -293,6 +307,15 @@ static void measure(i2c_found_t *d)
         }
         break;
     }
+    case DEV_INA226: { /* bus 1.25 mV / LSB, shunt 2.5 µV / LSB: its own continuous conversions */
+        uint8_t sh[2];
+        ok = reg_read(d->addr, 0x02, b, 2) && reg_read(d->addr, 0x01, sh, 2);
+        if (ok) {
+            snprintf(d->value, sizeof d->value, "%.3f V  shunt %.3f mV", (b[0] << 8 | b[1]) * 1.25e-3,
+                     (int16_t)(sh[0] << 8 | sh[1]) * 2.5e-3);
+        }
+        break;
+    }
     case DEV_OTHER:
         return;
     }
@@ -300,7 +323,7 @@ static void measure(i2c_found_t *d)
         snprintf(d->value, sizeof d->value, "answers, measurement failed");
     } else if (d->kind == DEV_BMP3 || d->kind == DEV_BMP280) {
         snprintf(d->value, sizeof d->value, "%.1f °C  %.1f hPa", t, p / 100.0);
-    } else if (d->kind != DEV_MAX17048) {
+    } else if (d->kind != DEV_MAX17048 && d->kind != DEV_INA226) {
         snprintf(d->value, sizeof d->value, "%.1f °C  %.0f %%", t, h);
     }
 }
@@ -327,7 +350,7 @@ static void i2c_cycle(uint32_t gen)
     int n = 0;
     char note[64] = "";
     bool sda_low = false, scl_low = false;
-    dm_i2c_status_t st = dm_swi2c_recover(&s_bus, &sda_low, &scl_low);
+    dm_i2c_status_t st = dm_swi2c_recover(s_mbus, &sda_low, &scl_low);
     if (st != DM_I2C_OK) {
         snprintf(note, sizeof note, "bus stuck: %s held low", scl_low ? "SCL" : "SDA");
     } else {
@@ -367,7 +390,11 @@ static void i2c_cycle(uint32_t gen)
             measure(&found[i]);
         }
         uint8_t sw = n == 0 ? swapped_probe() : 0;
-        if (sw) {
+        if (sw && !bridge_get_grove()) {
+            s_mbus = s_mbus == &s_bus ? &s_bus_swapped : &s_bus; /* follow the board's wiring */
+            snprintf(note, sizeof note, "0x%02X answers with SDA on D%d: using it that way", sw,
+                     s_mbus == &s_bus ? 7 : 6);
+        } else if (sw) {
             snprintf(note, sizeof note, "0x%02X answers with SDA/SCL SWAPPED: check the wiring", sw);
         }
     }
@@ -1296,6 +1323,7 @@ void port_set(bool grove, dm_port_mode_t mode, dm_io_type_t io, dm_i2c_role_t ro
     dm_port_enter(bridge_get_grove(), was_mode, grove, mode, &role); /* XIAO: arrive as the sniffer */
     dm_port_normalize(grove, &mode, &io, &role);
     s_master_pu = !grove && mode == DM_PORT_I2C && role == DM_I2C_MASTER;
+    s_mbus = &s_bus; /* the wiring is found again */
     if (grove || mode == DM_PORT_UART) {
         s_pullup = false; /* the pull-ups belong to the XIAO port's I2C / IO: off when it leaves them */
     }
@@ -1462,8 +1490,13 @@ size_t port_live_text(char *out, size_t cap)
         if (s_bus_note[0]) {
             PUT("%s\n", s_bus_note);
         }
-        if (s_ndev == 0 && !strstr(s_bus_note, "stuck")) {
-            PUT("no device answers 0x08-0x77\n(pin 1 SCL, pin 2 SDA, 100 kHz)");
+        if (s_ndev == 0 && !strstr(s_bus_note, "stuck") && !strstr(s_bus_note, "using it")) {
+            PUT("no device answers 0x08-0x77\n");
+        }
+        if (!bridge_get_grove()) {
+            PUT("(SCL = D%d, SDA = D%d, 100 kHz)\n", s_mbus == &s_bus ? 6 : 7, s_mbus == &s_bus ? 7 : 6);
+        } else if (s_ndev == 0) {
+            PUT("(pin 1 SCL, pin 2 SDA, 100 kHz)\n");
         }
         for (int i = 0; i < s_ndev; i++) {
             const i2c_found_t *d = &s_dev[i];

@@ -44,6 +44,11 @@ tools/dmctl.py update [--check] [FILE]         # firmware update over USB (main/
 tools/dmctl.py coredump [-o F] [--erase]       # the last crash's core dump (main/coredump.c): reason + backtrace
 ```
 
+**The Mate is shared between sessions:** `dmctl lock take --who …` before changing anything on it, the token with
+every command (`--lock T` / `DMCTL_LOCK`), `dmctl lock release` after; exit 75 = someone else holds it (do not
+force it). Commands that change the Mate check it; scripts that drive it (flash.sh, xiao-console/run.sh,
+bench_test.py) too.
+
 Documentation: `docs/USAGE.md` is the guide by task, `docs/CLI.md` every `dmctl` command — **generated**
 (`tools/dmctl.py docs > docs/CLI.md` after changing a command; a test checks it), `README.md` the overview with
 its "What it does" table (a new feature gets a row there and a section in USAGE). `skills/debug-mate/SKILL.md`

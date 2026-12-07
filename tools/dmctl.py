@@ -50,12 +50,14 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import fcntl
 import hashlib
 import http.server
 import io as iolib
 import json
 import os
 import re
+import secrets
 import struct
 import subprocess
 import sys
@@ -739,7 +741,7 @@ def ensure_i2c(dev: usb.core.Device, xiao: bool = False) -> bool:
         dev.ctrl_transfer(REQ_OUT, SET_TARGET, 0 if xiao else 1, 0)
     p = port_info(dev, "i2c", role="master", explicit=True)
     print(
-        "port: XIAO I2C master (D6 SCL, D7 SDA, internal pull-ups on)"
+        "port: XIAO I2C master (SCL D6 / SDA D7, or the other way round as the board is wired; internal pull-ups on)"
         if xiao
         else "port: Grove I2C master",
         file=sys.stderr,
@@ -1369,6 +1371,190 @@ def coredump(dev: usb.core.Device, args: argparse.Namespace) -> int:
     return 0
 
 
+# ── the Mate shared between sessions: a lease (several coding agents work on one desk) ─────────
+#
+# A lock per Mate (its USB serial) in $XDG_RUNTIME_DIR: who holds it, a token, until when. A
+# session takes it (`dmctl lock take --who …`), passes the token with every command (`--lock TOKEN`
+# or DMCTL_LOCK) — each use renews the lease — and releases it. Commands that change the Mate or
+# drive the target refuse (exit 75) while someone else holds it; reading always works, and with
+# nobody holding it everything works as before (a person at the desk does nothing special).
+LOCK_EXIT = 75
+LOCK_TTL_MIN = 30.0
+# What may run while another session holds the Mate: it only reads.
+LOCK_FREE = {
+    "status",
+    "version",
+    "diag",
+    "log",
+    "monitor",
+    "screenshot",
+    "ina-read",
+    "docs",
+    "lock",
+}
+
+
+def lock_read_only(cmd: str, args: argparse.Namespace) -> bool:
+    """Whether this invocation only reads (runs while another session holds the Mate)."""
+    if cmd in LOCK_FREE:
+        return True
+    get = args.__dict__.get
+    return {
+        "port": not get("mode") and not get("pullups"),
+        "board": not get("probe"),
+        "coredump": not get("erase") and not get("crash_test"),
+        "update": bool(get("check")),
+        "backlight": get("percent") is None,
+        "corner": get("radius") is None,
+    }.get(cmd, False)
+
+
+class LockHeld(Exception):
+    pass
+
+
+def lock_dir() -> Path:
+    return Path(os.environ.get("XDG_RUNTIME_DIR") or tempfile.gettempdir())
+
+
+def lock_path(serial: str) -> Path:
+    return lock_dir() / f"debug-mate-{(serial or 'any').upper()}.lock"
+
+
+@contextlib.contextmanager
+def _lock_file(path: Path):  # type: ignore[no-untyped-def]
+    """The lock's JSON under an flock (read-modify-write by several processes)."""
+    with open(path, "a+", encoding="utf-8") as f:
+        fcntl.flock(f, fcntl.LOCK_EX)
+        try:
+            f.seek(0)
+            text = f.read().strip()
+            try:
+                state = json.loads(text) if text else None
+            except ValueError:
+                state = None
+            if state and state.get("until", 0) < time.time():
+                state = None  # expired: its holder stopped renewing it
+            box: dict[str, dict | None] = {"state": state}
+            yield box
+            f.seek(0)
+            f.truncate()
+            if box["state"]:
+                f.write(json.dumps(box["state"]))
+        finally:
+            fcntl.flock(f, fcntl.LOCK_UN)
+
+
+def lock_state(path: Path) -> dict | None:
+    with _lock_file(path) as box:
+        return box["state"]
+
+
+def lock_describe(st: dict) -> str:
+    since = time.strftime("%H:%M", time.localtime(st["since"]))
+    until = time.strftime("%H:%M", time.localtime(st["until"]))
+    return f"{st['who']} (since {since}, until {until} unless renewed)"
+
+
+def lock_take(
+    path: Path, who: str, ttl_min: float | None = None, token: str | None = None
+) -> str:
+    """The lease for `who`; renewed when `token` is the holder's. Raises LockHeld otherwise."""
+    with _lock_file(path) as box:
+        st = box["state"]
+        if st and st["token"] != token:
+            raise LockHeld(st)
+        now = time.time()
+        if ttl_min is None:  # a renewal keeps the holder's lease time
+            ttl_min = float(st.get("ttl_min", LOCK_TTL_MIN)) if st else LOCK_TTL_MIN
+        box["state"] = {
+            "who": who if not st else st["who"],
+            "token": st["token"] if st else (token or secrets.token_hex(4)),
+            "since": st["since"] if st else now,
+            "until": now + ttl_min * 60,
+            "ttl_min": ttl_min,
+        }
+        return str(box["state"]["token"])
+
+
+def lock_guard(path: Path, token: str | None) -> None:
+    """Before a command that changes the Mate: free, or held with this token (renewed)."""
+    with _lock_file(path) as box:
+        st = box["state"]
+        if not st:
+            return
+        if st["token"] != token:
+            raise LockHeld(st)
+        st["until"] = time.time() + st.get("ttl_min", LOCK_TTL_MIN) * 60
+
+
+def lock_release(path: Path, token: str | None, force: bool = False) -> dict | None:
+    """Releases it (the holder, or force); returns the state it had."""
+    with _lock_file(path) as box:
+        st = box["state"]
+        if st and st["token"] != token and not force:
+            raise LockHeld(st)
+        box["state"] = None
+        return st
+
+
+def lock_held_message(st: dict) -> str:
+    return (
+        f"the Mate is in use by {lock_describe(st)} — wait for it (`dmctl lock` shows it), ask that "
+        "session, or `dmctl lock release --force` if it is gone"
+    )
+
+
+def lock_main(args: argparse.Namespace, serial: str) -> int:
+    path = lock_path(serial)
+    token = args.lock or os.environ.get("DMCTL_LOCK")
+    try:
+        if args.op == "take":
+            tok = lock_take(path, args.who, args.ttl, token)
+            st = lock_state(path) or {}
+            print(tok)
+            print(
+                f"held: {lock_describe(st)}; pass --lock {tok} (or DMCTL_LOCK={tok})",
+                file=sys.stderr,
+            )
+        elif args.op == "release":
+            had = lock_release(path, token, args.force)
+            print(f"released ({lock_describe(had)})" if had else "it was free")
+        elif args.op == "check":
+            lock_guard(path, token)
+        elif args.op == "run":
+            if not args.command:
+                sys.exit("usage: dmctl lock run --who TEXT -- COMMAND …")
+            mine = token is not None and (lock_state(path) or {}).get("token") == token
+            tok = lock_take(path, args.who, args.ttl, token)
+            try:
+                cmd = args.command
+                return subprocess.run(
+                    cmd, env=os.environ | {"DMCTL_LOCK": tok}, check=False
+                ).returncode
+            finally:
+                if not mine:  # taken for this command only
+                    lock_release(path, tok)
+        else:  # show
+            now = lock_state(path)
+            print(f"held by {lock_describe(now)}" if now else "free")
+    except LockHeld as e:
+        print(lock_held_message(e.args[0]), file=sys.stderr)
+        return LOCK_EXIT
+    return 0
+
+
+def lock_serial(args: argparse.Namespace) -> str:
+    """The Mate whose lock it is: --serial, else the one connected; "" without one."""
+    if args.serial:
+        return str(args.serial).upper().replace(":", "")
+    try:
+        devs = find_all(None)
+    except (usb.core.NoBackendError, usb.core.USBError):
+        return ""  # no libusb / no access: the lock of "any" Mate (`tui`, `web` start without one)
+    return (devs[0].serial_number or "") if len(devs) == 1 else ""
+
+
 def web_status(dev: usb.core.Device) -> dict:
     """/api/status for the Web UI, assembled from USB vendor requests."""
     raw = bytes(dev.ctrl_transfer(REQ_IN, GET_STATUS, 0, 0, 64))
@@ -1836,6 +2022,11 @@ def build_parser() -> argparse.ArgumentParser:
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
     ap.add_argument("--serial", help="USB serial number (MAC) of a specific Mate")
+    ap.add_argument(
+        "--lock",
+        metavar="TOKEN",
+        help="the lease token from `dmctl lock take` (or DMCTL_LOCK): needed while a session holds the Mate",
+    )
     sub = ap.add_subparsers(dest="cmd")
     st = sub.add_parser(
         "status", help="measurement, UART and sampler state (default command)"
@@ -1964,6 +2155,30 @@ def build_parser() -> argparse.ArgumentParser:
     pl.add_argument("--title", help="plot title")
     sub.add_parser("tui", help="full-screen terminal UI (tools/dmtui.py)")
     sub.add_parser("docs", help="print docs/CLI.md (this reference, generated)")
+    lk = sub.add_parser(
+        "lock",
+        help="share the Mate between sessions: take / release a lease, check, run a command under it",
+    )
+    lk.add_argument(
+        "op",
+        nargs="?",
+        default="show",
+        choices=("show", "take", "release", "check", "run"),
+    )
+    lk.add_argument(
+        "--who",
+        default=f"{os.environ.get('USER', '?')} pid {os.getpid()}",
+        help="who holds it, what for",
+    )
+    lk.add_argument(
+        "--ttl",
+        type=float,
+        help=f"minutes without use until it expires (default {LOCK_TTL_MIN:g}; a renewal keeps it)",
+    )
+    lk.add_argument(
+        "--force", action="store_true", help="release: also someone else's lease"
+    )
+    lk.epilog = "run: dmctl lock run --who TEXT -- COMMAND …  (the command after --)"
     bo = sub.add_parser("board", help="the board in the XIAO socket: chip and firmware")
     bo.add_argument("--probe", action="store_true", help="probe it now over SWD")
     bo.add_argument("-v", "--verbose", action="store_true", help="all fields")
@@ -2049,6 +2264,7 @@ def cli_markdown(ap: argparse.ArgumentParser) -> str:
             "screenshot",
             "backlight",
         ],
+        "Sharing the Mate between sessions": ["lock"],
         "Firmware, crashes, recovery": [
             "version",
             "update",
@@ -2080,11 +2296,26 @@ def cli_markdown(ap: argparse.ArgumentParser) -> str:
 
 def main() -> int:
     ap = build_parser()
-    args = ap.parse_args()
+    argv = sys.argv[1:]
+    cut = (
+        argv.index("--") if "--" in argv else len(argv)
+    )  # lock run: the command after --
+    args = ap.parse_args(argv[:cut])
+    args.command = argv[cut + 1 :]
     cmd = args.cmd or "status"
     if cmd == "docs":
         print(cli_markdown(ap))
         return 0
+    if cmd == "lock":
+        return lock_main(args, lock_serial(args))
+    if not lock_read_only(cmd, args):
+        try:
+            lock_guard(
+                lock_path(lock_serial(args)), args.lock or os.environ.get("DMCTL_LOCK")
+            )
+        except LockHeld as e:
+            print(lock_held_message(e.args[0]), file=sys.stderr)
+            return LOCK_EXIT
     if cmd == "web":
         return web(args)  # finds (and re-finds) the Mate itself
     if cmd == "tui":  # likewise: starts without a Mate and waits for it

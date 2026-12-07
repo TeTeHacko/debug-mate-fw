@@ -28,6 +28,20 @@ dmctl version            # the Mate answers? (prints e.g. v0.3.0)
 
 ## Rules
 
+- **Take the lock before you change anything — other sessions share this Mate.**
+
+  ```bash
+  dmctl lock                     # free?  else: who holds it — wait, or ask the person
+  T=$(dmctl lock take --who "<agent> <project>: <what>")   # e.g. "claude MeshCore-fw: repeater current"
+  dmctl --lock "$T" …            # pass the token with EVERY command (or DMCTL_LOCK=$T …)
+  dmctl --lock "$T" lock release # when done
+  ```
+
+  Exit code 75 = someone else holds it: do not work around it (no `--force`) unless the person says
+  so. OpenOCD and other tools that use the Mate: `dmctl --lock "$T" lock run -- openocd …`. Reading
+  (`status`, `log`, `version`, `diag`, `screenshot`) needs no lock. When the person says the Mate is
+  busy or "I'll tell you when it is free", do not touch it at all until they do.
+
 - **The target board belongs to someone.** Over SWD only read (identify, `pins`, `mdw`, `dump_image`)
   unless the owner allows writing; back its flash up before overwriting
   (`openocd … -c init -c "dump_image backup/x.bin 0x0 0x100000" -c shutdown`).

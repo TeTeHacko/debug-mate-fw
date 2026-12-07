@@ -726,6 +726,25 @@ def main() -> int:
     )
     a = ap.parse_args()
 
+    # the Mate for this run: under the caller's lease (DMCTL_LOCK) or one of its own
+    serial = dm.lock_serial(a)
+    lock = dm.lock_path(serial)
+    token = os.environ.get("DMCTL_LOCK")
+    mine = token is not None and (dm.lock_state(lock) or {}).get("token") == token
+    try:
+        token = dm.lock_take(lock, "bench_test.py", None, token)
+    except dm.LockHeld as e:
+        print(dm.lock_held_message(e.args[0]), file=sys.stderr)
+        return dm.LOCK_EXIT
+    os.environ["DMCTL_LOCK"] = token  # the dmctl / run.sh it starts
+    try:
+        return run_parts(a)
+    finally:
+        if not mine:
+            dm.lock_release(lock, token)
+
+
+def run_parts(a: argparse.Namespace) -> int:
     want = os.environ.get("TARGET_DEVICEID", "")
     tid = target_id()
     if not tid or tid != want:

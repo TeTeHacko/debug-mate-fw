@@ -52,6 +52,12 @@ The guide to what each feature is for: [`USAGE.md`](USAGE.md).
 | [`screenshot`](#screenshot) | save the display as PNG |
 | [`backlight`](#backlight) | display backlight in percent (saved in the Mate) |
 
+**Sharing the Mate between sessions**
+
+| Command | What |
+|---|---|
+| [`lock`](#lock) | share the Mate between sessions: take / release a lease, check, run a command under it |
+
 **Firmware, crashes, recovery**
 
 | Command | What |
@@ -382,6 +388,23 @@ positional arguments:
 
 options:
   -h, --help  show this help message and exit
+```
+
+## lock
+
+```
+usage: dmctl lock [-h] [--who WHO] [--ttl TTL] [--force] [{show,take,release,check,run}]
+
+positional arguments:
+  {show,take,release,check,run}
+
+options:
+  -h, --help            show this help message and exit
+  --who WHO             who holds it, what for
+  --ttl TTL             minutes without use until it expires (default 30; a renewal keeps it)
+  --force               release: also someone else's lease
+
+run: dmctl lock run --who TEXT -- COMMAND … (the command after --)
 ```
 
 ## version

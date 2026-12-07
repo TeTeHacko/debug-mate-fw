@@ -27,6 +27,7 @@ sniff, test or simulate sensors, a logic analyzer, and updates over USB.
 | know what is in the socket | BOARD: chip, firmware, bootloader, pins | `dmctl board`, `pins` | [the board](docs/USAGE.md#the-board-in-the-xiao-socket) |
 | use it from a browser / terminal | — | `dmctl web` (localhost:8080), `dmctl tui` | [getting around](docs/USAGE.md#getting-around) |
 | update it, inspect a crash | — | `dmctl update`, `dmctl coredump` | [updates, crashes](docs/USAGE.md#updates-crashes-and-troubleshooting) |
+| share it between agents / scripts | — | `dmctl lock take --who …`, `--lock T`, `lock release` | [sharing](docs/USAGE.md#sharing-the-mate-between-sessions) |
 
 Every `dmctl` command: [`docs/CLI.md`](docs/CLI.md). For coding agents (Claude Code, opencode):
 [`skills/debug-mate/SKILL.md`](skills/debug-mate/SKILL.md), installed with `tools/install-agent.sh`.

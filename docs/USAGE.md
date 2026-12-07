@@ -10,6 +10,7 @@ A guide by task: what the Mate can do for you, where to find it on the device, i
 - [The two ports and their modes](#the-two-ports-and-their-modes) — I2C tester, sniffer, simulated
   sensors, IO, the logic analyzer
 - [The board in the XIAO socket](#the-board-in-the-xiao-socket) — chip, firmware, pin state
+- [Sharing the Mate between sessions](#sharing-the-mate-between-sessions) — the lock for agents and scripts
 - [Updates, crashes and troubleshooting](#updates-crashes-and-troubleshooting)
 
 `dmctl` below is `tools/dmctl.py` (or `dmctl` on the PATH after `tools/install-agent.sh`).
@@ -151,16 +152,20 @@ resistors to 3V3 are still the fix.
 
 ### The I2C master on the XIAO port
 
-The tester also runs on the XIAO port — D6 = SCL, D7 = SDA, 3.3 V logic straight from the ESP32-S3
-(no level shifter), the Mate's internal pull-ups switched on with it — for two cases:
+The tester also runs on the XIAO port — D6 = SCL, D7 = SDA, or the other way round (when only the
+swapped bus answers it uses it that way and says so: `SCL = D7, SDA = D6`), 3.3 V logic straight from
+the ESP32-S3 (no level shifter), the Mate's internal pull-ups switched on with it — for two cases:
 
 - **The board in the socket is an I2C slave** (you develop its slave firmware): the Mate scans,
   reads and writes it like a sensor. The board must not be a master on D6 / D7 itself.
-- **The socket is empty, a 3.3 V sensor on the header:** its 3V3 pin is dead without a XIAO (only a
-  pass-through), so power the sensor from **5V+** (a breakout with its own 3.3 V regulator) and its
-  ground from **5V−** — its current then flows through the Mate's shunt: the Mate measures the
-  sensor's consumption too. SCL to D6, SDA to D7. **Pull-ups to 3.3 V only**: a breakout pulling up
-  to 5 V would harm the ESP32-S3.
+- **The socket is empty, a sensor on the header:** its 3V3 pin is dead without a XIAO (only a
+  pass-through) — a bare 3.3 V breakout there is unpowered and its pull-ups hold both lines low
+  ("bus stuck"). Power it from **5V+** if it has its own 3.3 V regulator, or from another board's
+  3.3 V; its ground to the header's **GND (5V−)** — its current then flows through the Mate's shunt
+  and the Mate measures the sensor's consumption too (if that other board is powered from the same
+  PC, its ground is common through USB; else join the grounds too, which bypasses the shunt).
+  **Pull-ups to 3.3 V only**: a breakout pulling up to 5 V would harm the ESP32-S3. Identified and
+  measured: SHT4x / SHT3x, AHT20, BMP280 / BME280, BMP388 / BMP390, INA226, MAX17048.
 
 It drives the target's pins, so it is an explicit choice: entering I2C on the XIAO port always
 starts as the sniffer, the master comes with `dmctl i2c scan|read|write … --xiao` (or `dmctl port
@@ -216,6 +221,27 @@ A ready-made test target: `xiao-console-<tag>.uf2` from each release for a XIAO 
 RESET, copy it to the `XIAO-SENSE` drive) — a UART console (`help`), known current patterns (`busy`,
 `sleep`, `pulse`, `off`), UART bursts and baud switching, and `i2c`: an I2C bus exerciser on D6 / D7
 that reads the usual sensors — e.g. the Mate's simulated ones.
+
+## Sharing the Mate between sessions
+
+Several sessions (coding agents, scripts, a person) on one desk must not drive the Mate at the same
+time — a firmware update, a port mode or a reset in the middle of someone else's test spoils it. A
+session that works with the Mate takes a lease:
+
+```bash
+T=$(dmctl lock take --who "claude MeshCore-fw: current of the repeater")  # prints the token
+dmctl --lock "$T" port i2c …            # every command with the token (or DMCTL_LOCK=$T) renews it
+dmctl --lock "$T" lock release          # done
+dmctl lock run --who "openocd flash" -- openocd …   # or: take, run one command, release
+dmctl lock                              # who holds it, since when, until when
+```
+
+While someone else holds it, every command that changes the Mate or drives the target refuses
+(exit 75, saying who holds it); reading (`status`, `log`, `version`, `diag`, `screenshot`) always
+works. A lease expires after 30 minutes without use (`--ttl`), so a session that died does not block
+the Mate for ever; `dmctl lock release --force` breaks one that is stale. `tools/flash.sh`,
+`tools/xiao-console/run.sh` and `tools/bench_test.py` respect it. Nobody holding it = everything
+works as without it.
 
 ## Updates, crashes and troubleshooting
 
