@@ -56,9 +56,14 @@ ocd=(~/.espressif/tools/openocd-esp32/*/openocd-esp32); O="${ocd[-1]}"
 ```
 
 End-to-end SWD/GDB check: `tools/swd-selftest/run.sh` (destructive for the target). Test target for the UART
-bridge and the power meter: `tools/xiao-console/` (an interactive console + known current patterns for a
-XIAO nRF52840; destructive for the target, see its header). After OpenOCD the nRF52 debug interface stays
-powered (~+1 mA, System OFF only emulated) — `tools/xiao-console/run.sh` powers it down.
+bridge, the power meter and the I2C tools: `tools/xiao-console/` (an interactive console, known current patterns
+and an I2C bus exerciser for a XIAO nRF52840; an application at 0x27000 beside the UF2 bootloader, identifying
+itself as `FW-ID: xiao-console <version>`; each release carries its `.uf2`; destructive for the target's
+firmware, see its header). After OpenOCD the nRF52 debug interface stays powered (~+1 mA, System OFF only
+emulated) — `tools/xiao-console/run.sh` powers it down.
+
+Before a release: `TARGET_DEVICEID="…" tools/bench_test.py --soak 30 --rollback <older release>.zip` on the bench
+(the test XIAO in the socket running the console): every port mode, the simulator, OTA and rollback, a soak.
 
 The firmware identifies itself as `XIAO Debug Mate` (`/dev/serial/by-id/usb-*_XIAO_Debug_Mate_<MAC>-if00`, CDC = UART
 bridge to the target); the ROM bootloader as `usb-Espressif_USB_JTAG_serial_debug_unit_<MAC with colons>-if00`.

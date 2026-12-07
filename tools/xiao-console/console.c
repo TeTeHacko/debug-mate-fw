@@ -22,8 +22,10 @@
  * `i2cx`: the same with the lines crossed (SDA = D6, SCL = D7), like a board that wires its bus the
  * other way round — the Mate's sniffer has to find that out from the traffic.
  *
- * Bare metal, HFINT clock (±1.5 %), RTC1 at 32768 Hz on LFRC for time. It overwrites the target's
- * firmware: back it up first. Build + flash: tools/xiao-console/run.sh (see its header).
+ * Bare metal, HFINT clock (±1.5 %), RTC1 at 32768 Hz on LFRC for time; an application at 0x27000
+ * started by the UF2 bootloader (MBR + SoftDevice stay, the SoftDevice unused). It replaces the
+ * target's firmware: back it up first. Build, UF2, install over SWD: tools/xiao-console/run.sh.
+ * The banner carries "FW-ID: xiao-console <version>", which the Mate shows as the firmware.
  */
 #include <stdint.h>
 
@@ -567,8 +569,22 @@ static void cmd(char *line)
     }
 }
 
+#ifndef CONSOLE_VERSION
+#define CONSOLE_VERSION "dev"
+#endif
+/* What the Mate reports for this board: printed in the banner, found in flash over SWD too. */
+static const char k_fwid[] = "FW-ID: xiao-console " CONSOLE_VERSION;
+
+#define NVIC_ICER0 REG(0xE000E180)
+#define NVIC_ICER1 REG(0xE000E184)
+
 int main(void)
 {
+    /* Started by the bootloader: whatever interrupt it left enabled would be forwarded (MBR →
+     * SoftDevice) to this image's two-entry vector table. Nothing here uses interrupts (events
+     * with SEVONPEND wake the WFE), so all of them off. */
+    NVIC_ICER0 = 0xFFFFFFFFu;
+    NVIC_ICER1 = 0xFFFFFFFFu;
     s_wraps = 0; /* no C runtime start-up here: .bss is not zeroed */
     uint32_t reset_reason = POWER_RESETREAS;
     POWER_RESETREAS = reset_reason; /* write-1-to-clear */
@@ -595,6 +611,8 @@ int main(void)
     uart_on();
 
     puts_(reset_reason & RESETREAS_OFF ? "\nXIAO woke from System OFF\n" : "\nXIAO test console\n");
+    puts_(k_fwid);
+    puts_("\n");
     puts_("type help\nxiao> ");
     char line[80];
     unsigned n = 0;

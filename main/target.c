@@ -263,7 +263,7 @@ static void probe_job(void *arg)
                 if (from == 0) {
                     end = 0; /* nothing to scan */
                 }
-                for (uint32_t addr = from; addr < end && !vs.version[0] && !interrupted; addr += sizeof buf) {
+                for (uint32_t addr = from; addr < end && !dm_verscan_found(&vs) && !interrupted; addr += sizeof buf) {
                     if (dap_host_waiting()) {
                         interrupted = true;
                         break;
@@ -278,7 +278,7 @@ static void probe_job(void *arg)
                 if (from == 0) {
                     snprintf(r->firmware, sizeof r->firmware, "own image at 0x0 (no MBR)");
                 }
-                r->interrupted = interrupted && !vs.version[0];
+                r->interrupted = interrupted && !dm_verscan_found(&vs);
             }
         }
     }

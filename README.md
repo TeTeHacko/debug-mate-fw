@@ -136,6 +136,10 @@ Always select serial ports via `/dev/serial/by-id/`, never raw `/dev/ttyACM*`.
 
 ## Install a release
 
+Each release also carries `xiao-console-<tag>.uf2`: a test target for a XIAO nRF52840 in the Mate's socket
+(an interactive UART console, known current patterns and an I2C bus exerciser; it identifies itself to the
+Mate). Double-tap the XIAO's RESET and copy it to the `XIAO-SENSE` drive; the bootloader stays.
+
 A Mate that already runs a release with the USB update (v0.3.0 and newer) updates itself:
 
 ```bash

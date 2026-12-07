@@ -143,6 +143,32 @@ static int match_uf2(const char *s, size_t n, size_t *len)
     return *len && is_digit(s[kl]) && *len <= DM_VERSCAN_MAX - 4 ? (int)kl : 0;
 }
 
+/* "FW-ID: <name> <version>" at s: like match_uf2 (printable characters up to a NUL / CR / LF). */
+static int match_fwid(const char *s, size_t n, size_t *len)
+{
+    static const char key[] = "FW-ID: ";
+    size_t kl = sizeof key - 1, i = 0;
+    for (; i < kl; i++) {
+        if (i == n) {
+            return -1;
+        }
+        if (s[i] != key[i]) {
+            return 0;
+        }
+    }
+    while (i < n && s[i] >= 0x20 && s[i] < 0x7F) {
+        i++;
+    }
+    if (i == n) {
+        return -1;
+    }
+    if (s[i] != 0 && s[i] != '\r' && s[i] != '\n') {
+        return 0;
+    }
+    *len = i - kl;
+    return *len && *len <= DM_VERSCAN_FWID ? (int)kl : 0;
+}
+
 static void scan(dm_verscan_t *v, const char *s, size_t n)
 {
     static const char mc[] = "MeshCore";
@@ -151,6 +177,9 @@ static void scan(dm_verscan_t *v, const char *s, size_t n)
         int at;
         if (!v->bootloader[0] && s[i] == 'U' && (at = match_uf2(s + i, n - i, &bl)) > 0) {
             snprintf(v->bootloader, sizeof v->bootloader, "UF2 %.*s", (int)bl, s + i + at);
+        }
+        if (!v->fwid[0] && s[i] == 'F' && (at = match_fwid(s + i, n - i, &bl)) > 0) {
+            snprintf(v->fwid, sizeof v->fwid, "%.*s", (int)bl, s + i + at);
         }
         if (!v->meshcore && n - i >= sizeof mc - 1 && memcmp(s + i, mc, sizeof mc - 1) == 0) {
             v->meshcore = true;
@@ -190,7 +219,9 @@ void dm_verscan_result(const dm_verscan_t *v, char *out, size_t cap)
     if (cap == 0) {
         return;
     }
-    if (v->version[0]) {
+    if (v->fwid[0]) {
+        snprintf(out, cap, "%s", v->fwid);
+    } else if (v->version[0]) {
         snprintf(out, cap, "MeshCore %s", v->version);
     } else {
         snprintf(out, cap, "%s", v->meshcore ? "MeshCore" : "");

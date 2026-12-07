@@ -53,7 +53,7 @@ jobs:
           set -euo pipefail
           uvx "ruff@$RUFF_VERSION" check tools tests/tools
           uvx "ruff@$RUFF_VERSION" format --check tools tests/tools
-          for t in tools/dmctl.py tools/dmplot.py tools/dmtui.py tools/gen_font_extra.py; do
+          for t in tools/dmctl.py tools/dmplot.py tools/dmtui.py tools/gen_font_extra.py tools/bench_test.py; do
             uv run --no-project --with-requirements "$t" --with "mypy==$MYPY_VERSION" mypy --ignore-missing-imports "$t"
           done
       - name: Lint shell, YAML and the Web UI script (shellcheck, shfmt, yamllint, node --check)

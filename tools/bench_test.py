@@ -1,0 +1,711 @@
+#!/usr/bin/env -S uv run --quiet --script
+# /// script
+# requires-python = ">=3.11"
+# dependencies = ["pyusb==1.3.1"]
+# ///
+"""bench_test — the hardware regression run before a release, on a Mate with a test XIAO nRF52840.
+
+    TARGET_DEVICEID="<word0> <word1>" tools/bench_test.py [--soak 30] [--rollback OLD.zip]
+
+What it needs: the Mate with this firmware on USB and, in its XIAO socket, a XIAO nRF52840 that may
+be overwritten and reset — it runs tools/xiao-console (the script flashes it with --flash-console).
+TARGET_DEVICEID is that board's FICR DEVICEID (OpenOCD `mdw 0x10000060 2`): a guard against
+resetting someone else's board. Nothing else is touched: the Mate's settings stay (it restores the
+port mode it found), the target is reset over SWD between parts. No hands needed.
+
+Parts (each PASS / FAIL with what it saw; the exit code is the number of failures):
+  identify       Mate version, INA228 + calibration, the target over SWD (FICR, probe)
+  uart           console banner after a reset, 40 numbered lines without a loss
+  autobaud       the target switches to 230400 Bd: `baud auto` measures it, 20 lines at it
+  pins           the nRF52840 pin state over SWD
+  sniff          the target as an I2C bus exerciser: a minute of sniffing, no overruns
+  simulator      every emulated device (and other addresses) read by the exerciser; the
+                 sniffer must decode the values that were set
+  probe          an SWD probe while the device is emulated; the next reads still decode
+  la             a logic-analyzer capture triggered on an I2C START, decoded
+  crossed        the exerciser with SDA / SCL swapped: the sniffer and the device follow
+  io             IO levels and the XIAO port's pull-ups
+  stream         5 s of the sample stream: no frame lost
+  screen         screenshot, a remote wheel turn and back
+  web            dmctl web: /api/status, /api/update, setting the emulated device
+  ota            the build (build/debug-mate-fw.bin) over USB twice; a corrupted image and a
+                 merged one refused, the Mate still runs
+  rollback       (--rollback OLD.zip, a release before the USB update) installed over USB, the
+                 Mate reset through the ROM: it goes back (esptool via uv)
+  soak           (--soak MIN) the device emulated and read for MIN minutes: no reset, heap,
+                 sampler rate, no overruns, still decoding
+"""
+
+from __future__ import annotations
+
+import argparse
+import contextlib
+import importlib.util
+import json
+import os
+import re
+import struct
+import subprocess
+import sys
+import threading
+import time
+import urllib.request
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any
+
+ROOT = Path(__file__).resolve().parent.parent
+_spec = importlib.util.spec_from_file_location("dmctl", ROOT / "tools/dmctl.py")
+assert _spec and _spec.loader
+dm = importlib.util.module_from_spec(_spec)
+sys.modules.setdefault("dmctl", dm)
+_spec.loader.exec_module(dm)
+
+DMCTL = [str(ROOT / "tools/dmctl.py")]
+
+
+class Fail(Exception):
+    pass
+
+
+def check(cond: bool, what: str) -> None:
+    if not cond:
+        raise Fail(what)
+
+
+# ── the target over SWD (OpenOCD from ESP-IDF) ────────────────────────────────
+
+
+def openocd(*cmds: str) -> str:
+    dirs = sorted(Path.home().glob(".espressif/tools/openocd-esp32/*/openocd-esp32"))
+    check(bool(dirs), "OpenOCD from ESP-IDF not found")
+    o = dirs[-1]
+    argv = [str(o / "bin/openocd"), "-s", str(o / "share/openocd/scripts")]
+    argv += [
+        "-f",
+        str(ROOT / "tools/openocd/debug-mate.cfg"),
+        "-f",
+        "target/nordic/nrf52.cfg",
+    ]
+    argv += ["-c", "adapter speed 4000", "-c", "init"]
+    for c in (
+        *cmds,
+        "nrf52.dap dpreg 4 0",
+        "shutdown",
+    ):  # debug domain off again (+1 mA)
+        argv += ["-c", c]
+    r = subprocess.run(argv, capture_output=True, text=True, timeout=60, check=False)
+    return r.stdout + r.stderr
+
+
+def target_id() -> str:
+    m = re.search(r"0x10000060: *([0-9a-f]+) ([0-9a-f]+)", openocd("mdw 0x10000060 2"))
+    return f"{m[1]} {m[2]}" if m else ""
+
+
+def target_reset() -> None:
+    openocd("reset run")
+
+
+# ── the Mate ───────────────────────────────────────────────────────────────
+
+
+class Bench:
+    def __init__(self, serial: str | None) -> None:
+        self.serial = serial
+        self.dev: Any = dm.find(serial)
+
+    def refind(self, timeout: float = 30.0, reboot: bool = False) -> None:
+        """Find the Mate again; reboot = it is about to restart (an update): wait for that first."""
+        if reboot:
+            time.sleep(2.5)  # DONE is answered a second before the restart
+        end = time.monotonic() + timeout
+        while time.monotonic() < end:
+            with contextlib.suppress(*dm.LINK_ERRORS):
+                devs = dm.find_all(self.serial)
+                if len(devs) == 1:
+                    self.dev = devs[0]
+                    self.version()
+                    return
+            time.sleep(0.5)
+        raise Fail("the Mate did not come back")
+
+    def version(self) -> str:
+        return bytes(
+            self.dev.ctrl_transfer(dm.REQ_IN, dm.GET_VERSION, 0, 0, 64)
+        ).decode()
+
+    def seq(self) -> int:
+        line = dm.log_line(self.dev, 0)
+        return line[0] if line else -1
+
+    def log_after(self, seq: int) -> list[str]:
+        out = []
+        for back in range(5000):
+            line = dm.log_line(self.dev, back)
+            if not line or line[0] <= seq:
+                break
+            out.append(line[3])
+        return out[::-1]
+
+    def wait_log(
+        self, seq: int, ok: Callable[[list[str]], bool], timeout: float
+    ) -> list[str]:
+        end = time.monotonic() + timeout
+        lines: list[str] = []
+        while time.monotonic() < end:
+            lines = self.log_after(seq)
+            if ok(lines):
+                return lines
+            time.sleep(0.5)
+        return lines
+
+    def uart(self, mode_baud: int = 115200) -> None:
+        dm.port_info(self.dev, "uart")
+        self.dev.ctrl_transfer(dm.REQ_OUT, dm.SET_TARGET, 0, 0)  # XIAO
+        self.dev.ctrl_transfer(
+            dm.REQ_OUT, dm.SET_BAUD, mode_baud & 0xFFFF, mode_baud >> 16
+        )
+
+    def send(self, line: str) -> None:
+        dm.uart_send(self.dev, line.encode() + b"\n")
+
+    def console(self) -> None:
+        """A freshly reset test console on the XIAO pins (115200 Bd)."""
+        self.uart()
+        time.sleep(0.3)
+        s = self.seq()
+        target_reset()
+        lines = self.wait_log(
+            s, lambda ls: any("XIAO test console" in x for x in ls), 8
+        )
+        check(
+            any("XIAO test console" in x for x in lines),
+            "no console banner after a reset",
+        )
+
+    def exerciser(self, crossed: bool = False) -> None:
+        self.console()
+        self.send("i2cx" if crossed else "i2c")
+        time.sleep(0.3)
+
+    def emulate(self, kind: str, addr: int = 0, **values: float) -> None:
+        dm.port_info(self.dev, "i2c", role="device")
+        self.dev.ctrl_transfer(
+            dm.REQ_OUT, dm.EMU, 0, 0, dm.emu_payload(kind, addr, values)
+        )
+
+    def live(self) -> str:
+        return str(dm.port_live(self.dev))
+
+
+# ── the parts ──────────────────────────────────────────────────────────────
+
+
+def t_identify(b: Bench, a: argparse.Namespace) -> str:
+    st = dm.status(b.dev)
+    check(
+        "INA" in st and "CAL" in st,
+        f"status: {st.splitlines()[1] if len(st.splitlines()) > 1 else st}",
+    )
+    info = dm.board_info(b.dev, probe=True)
+    time.sleep(0.5)  # the probe starts: the state is not the last one's "done" any more
+    for _ in range(30):
+        info = dm.board_info(b.dev)
+        if info.get("state") == "done":
+            break
+        time.sleep(0.5)
+    check(
+        info.get("swd") == "1" and "nRF52840" in info.get("chip", ""), f"probe: {info}"
+    )
+    return f"{b.version()}, target {info.get('chip')}"
+
+
+def t_uart(b: Bench, a: argparse.Namespace) -> str:
+    b.console()
+    s = b.seq()
+    b.send("burst 40")
+    lines = b.wait_log(
+        s, lambda ls: sum("burst " in x and "/40 " in x for x in ls) >= 40, 10
+    )
+    got = sorted(
+        {
+            int(m[1])
+            for x in lines
+            if (
+                m := re.search(
+                    r"burst (\d+)/40 0123456789abcdefghijklmnopqrstuvwxyz$", x
+                )
+            )
+        }
+    )
+    check(got == list(range(1, 41)), f"{len(got)}/40 lines intact")
+    return "40/40 lines"
+
+
+def t_autobaud(b: Bench, a: argparse.Namespace) -> str:
+    b.console()
+    b.send("baud 230400")
+    time.sleep(0.3)
+    b.dev.ctrl_transfer(dm.REQ_IN, dm.AUTOBAUD, 1, 0, 17)
+    state, measured = 1, 0
+    for _ in range(40):
+        state, measured = struct.unpack(
+            "<BI", bytes(b.dev.ctrl_transfer(dm.REQ_IN, dm.AUTOBAUD, 0, 0, 5))
+        )
+        if state in (2, 3):
+            break
+        time.sleep(0.25)
+    check(
+        state == 2 and abs(measured - 230400) < 230400 * 0.03,
+        f"auto-baud state {state}, {measured} Bd",
+    )
+    check(dm.status_baud(b.dev) == 230400, f"bridge at {dm.status_baud(b.dev)} Bd")
+    b.send("")  # ends the target's beacon
+    time.sleep(0.3)
+    s = b.seq()
+    b.send("burst 20")
+    lines = b.wait_log(s, lambda ls: sum("/20 " in x for x in ls) >= 20, 8)
+    n = len(
+        {
+            x
+            for x in lines
+            if re.search(r"burst \d+/20 0123456789abcdefghijklmnopqrstuvwxyz$", x)
+        }
+    )
+    check(n == 20, f"{n}/20 lines at 230400 Bd")
+    return f"measured {measured} Bd, 20/20 lines"
+
+
+def t_pins(b: Bench, a: argparse.Namespace) -> str:
+    age, rows = dm.pins_fresh(b.dev)
+    names = {r.get("pin") for r in rows}
+    check(
+        len(rows) >= 11 and {"D6", "D7"} <= names,
+        f"{len(rows)} pins: {sorted(n for n in names if n)}",
+    )
+    return f"{len(rows)} pins, read {age} ms ago"
+
+
+def sniff_counts(live: str) -> tuple[int, int]:
+    m = re.search(r"(\d+) transactions(?:\s+(\d+) overruns)?", live)
+    return (int(m[1]), int(m[2] or 0)) if m else (-1, -1)
+
+
+def t_sniff(b: Bench, a: argparse.Namespace) -> str:
+    b.exerciser()
+    dm.port_info(b.dev, "i2c", role="sniff")
+    time.sleep(3)
+    n0, _ = sniff_counts(b.live())
+    time.sleep(a.sniff)
+    n1, o1 = sniff_counts(b.live())
+    check(n1 - n0 > a.sniff * 30, f"{n1 - n0} transactions in {a.sniff} s")
+    check(o1 == 0, f"{o1} sampler overruns")
+    return f"{n1 - n0} transactions in {a.sniff} s, 0 overruns"
+
+
+# kind, address (0 = default), values, the log has to show: regex (the sniffer's decoding)
+SIM: list[tuple[str, int, dict[str, float], str]] = [
+    (
+        "ds3231",
+        0,
+        {"temp": 21.75},
+        r"0x68 W 00 \| R .* DS3231: time -> "
+        + time.strftime("%Y-%m-%d", time.gmtime()),
+    ),
+    ("aht20", 0, {"temp": 23.4, "rh": 57}, r"0x38 R 18 .* AHT20: -> 23\.4 C  57 %"),
+    ("sht4x", 0, {"temp": -5.5, "rh": 33}, r"0x44 R .* SHT4x: -> -5\.5 C  33 %"),
+    ("sht4x", 0x46, {"temp": 40.2, "rh": 10}, r"0x46 R .* SHT4x: -> 40\.2 C  10 %"),
+    (
+        "bmp280",
+        0,
+        {"temp": 18.2, "press": 995.4},
+        r"0x77 W F7 \| R .* data -> 18\.2 C  995\.4 hPa",
+    ),
+    (
+        "bme280",
+        0x76,
+        {"temp": 26.1, "press": 1001.2, "rh": 40},
+        r"0x76 W F7 \| R .* data -> 26\.1 C  1001\.2 hPa",
+    ),
+    (
+        "bmp388",
+        0,
+        {"temp": 3.3, "press": 1020},
+        r"0x77 W 00 \| R 50 .* chip id -> BMP388",
+    ),
+    ("bmp388", 0x76, {}, r"0x76 W 00 \| R 50 .* chip id -> BMP388"),
+    (
+        "ina226",
+        0,
+        {"volts": 12.6, "current": 0.25, "shunt": 0.1},
+        r"0x40 W 02 \| R .* bus -> 12\.600 V",
+    ),
+    (
+        "ina226",
+        0x4F,
+        {"volts": 3.3, "current": -0.04, "shunt": 0.1},
+        r"0x4F W 01 \| R .* shunt -> -4\.0000 mV",
+    ),
+    (
+        "max17048",
+        0,
+        {"volts": 3.85, "soc": 72.5},
+        r"0x36 W 02 \| R .* VCELL -> 3\.850 V",
+    ),
+    ("pcf8574", 0x21, {"inputs": 0xF5}, r"0x21 W 00 \| R 00 00"),
+    ("pcf8574", 0x3F, {}, r"0x3F W 00 \| R 00 00"),
+]
+
+
+def expect_decode(b: Bench, pattern: str, timeout: float = 9.0) -> str:
+    s = b.seq()
+    lines = b.wait_log(s, lambda ls: any(re.search(pattern, x) for x in ls), timeout)
+    hit = next((x for x in lines if re.search(pattern, x)), "")
+    check(
+        bool(hit), f"not in the log: /{pattern}/ (last: {lines[-1] if lines else '-'})"
+    )
+    return hit
+
+
+def t_simulator(b: Bench, a: argparse.Namespace) -> str:
+    b.exerciser()
+    bad = []
+    for kind, addr, values, pattern in SIM:
+        b.emulate(kind, addr, **values)
+        try:
+            expect_decode(b, pattern)
+        except Fail as e:
+            bad.append(f"{kind}@{addr:#x}: {e}")
+    check(not bad, "; ".join(bad))
+    live = b.live()
+    check(
+        "read past the answer" not in live,
+        live.splitlines()[1] if "\n" in live else live,
+    )
+    return f"{len(SIM)} devices / addresses decoded"
+
+
+def t_probe(b: Bench, a: argparse.Namespace) -> str:
+    b.emulate("bmp280", 0, temp=12.3, press=1000)
+    expect_decode(b, r"data -> 12\.3 C  1000\.0 hPa")
+    t0 = time.monotonic()
+    info = dm.board_info(b.dev, probe=True)
+    time.sleep(0.5)
+    for _ in range(40):
+        info = dm.board_info(b.dev)
+        if info.get("state") == "done":
+            break
+        time.sleep(0.5)
+    check(
+        info.get("state") == "done" and "nRF52840" in info.get("chip", ""),
+        f"probe: {info.get('state')}",
+    )
+    expect_decode(b, r"data -> 12\.3 C  1000\.0 hPa")
+    return f"probe {info.get('probe_ms')} ms ({time.monotonic() - t0:.1f} s), still decoding"
+
+
+def t_la(b: Bench, a: argparse.Namespace) -> str:
+    st = dm.la_status(b.dev, "start", 50)
+    for _ in range(60):
+        st = dm.la_status(b.dev)
+        if st["state"] == "done":
+            break
+        time.sleep(0.25)
+    check(st["state"] == "done", f"capture {st['state']}")
+    samples = dm.la_samples(dm.la_read(b.dev, st["len"]))
+    dec = dm.la_i2c(samples, st["rate"], 0)
+    check(any("0x" in t for _, t in dec), f"{len(dec)} decoded I2C items")
+    return f"{len(samples)} samples, {len(dec)} I2C transactions decoded"
+
+
+def t_crossed(b: Bench, a: argparse.Namespace) -> str:
+    b.exerciser(crossed=True)
+    b.emulate("bmp280", 0, temp=-12.0, press=1030)
+    hit = expect_decode(b, r"data -> -12\.0 C  1030\.0 hPa", 20)
+    check("SCL = D7" in b.live() or "SCL = D6" not in b.live(), "line roles")
+    return hit.split("=")[-1].strip()
+
+
+def t_io(b: Bench, a: argparse.Namespace) -> str:
+    dm.port_info(b.dev, "io", "levels")
+    time.sleep(2.5)
+    live = b.live()
+    check("D6" in live and "D7" in live, f"IO live: {live!r}")
+    on = dm.pullups(b.dev, True)
+    off = dm.pullups(b.dev, False)
+    check(on and not off, f"pull-ups on → {on}, off → {off}")
+    return live.replace("\n", " · ").strip(" ·")
+
+
+def t_stream(b: Bench, a: argparse.Namespace) -> str:
+    r = subprocess.run(
+        DMCTL + ["stream", "--duration", "5"],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    out = (r.stdout + r.stderr).strip()
+    m = re.search(r"total: (\d+) frames, (\d+) samples, (\d+) frames lost", out)
+    b.refind()
+    if not m:
+        raise Fail(out.splitlines()[-1] if out else "no output")
+    check(int(m[3]) == 0 and int(m[2]) > 15000, m[0])
+    return f"{m[1]} frames, {m[2]} samples, 0 lost"
+
+
+def t_screen(b: Bench, a: argparse.Namespace) -> str:
+    w, h, raw = dm.read_screen(b.dev)
+    check(
+        w >= 280 and h >= 230 and len(raw) == w * h * 2,
+        f"screenshot {w}x{h}, {len(raw)} B",
+    )
+    for ev in ("cw", "ccw"):
+        b.dev.ctrl_transfer(dm.REQ_OUT, dm.INPUT, dm.EVENTS[ev], 0)
+        time.sleep(0.3)
+    w2, h2, _ = dm.read_screen(b.dev)
+    check((w2, h2) == (w, h), "screenshot after the wheel")
+    return f"{w}x{h}"
+
+
+def t_web(b: Bench, a: argparse.Namespace) -> str:
+    srv = dm.make_web_server(lambda: dm.find(b.serial), "127.0.0.1", 0)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    base = f"http://127.0.0.1:{srv.server_address[1]}"
+    try:
+        with urllib.request.urlopen(base + "/api/status", timeout=10) as r:
+            s = json.load(r)
+        check(
+            s["ina"]
+            and s["port"]["mode"] in dm.PORT_MODES
+            and "bmp280" in s["emu_kinds"],
+            "status",
+        )
+        req = urllib.request.Request(
+            base + "/api/set?mode=i2c&role=device&emu=sht4x&at=0x45&temp=30&rh=20",
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=10) as r:
+            check(r.status == 200, "set")
+        with urllib.request.urlopen(base + "/api/status", timeout=10) as r:
+            s = json.load(r)
+        check(
+            (s["port"]["emu"], s["port"]["emu_at"]) == ("sht4x", 0x45),
+            f"emulated {s['port'].get('emu')}",
+        )
+        with urllib.request.urlopen(base + "/api/update", timeout=40) as r:
+            u = json.load(r)
+        check(u["current"] == b.version(), f"update info {u}")
+        return f"status, set, update: latest {u['latest'] or '?'} {u['error']}".strip()
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def t_ota(b: Bench, a: argparse.Namespace) -> str:
+    img = Path(a.image).read_bytes()
+    _project, version = dm.image_info(img)
+    times = []
+    for _ in range(2):
+        t0 = time.monotonic()
+        dm.ota_send(lambda fn: fn(b.dev), img)
+        b.refind(40, reboot=True)
+        times.append(time.monotonic() - t0)
+        check(b.version() == version, f"runs {b.version()}, not {version}")
+    bad = bytearray(img)
+    bad[len(bad) // 2] ^= 0xFF
+    try:
+        dm.ota_send(lambda fn: fn(b.dev), bytes(bad))
+        raise Fail("a corrupted image was accepted")
+    except dm.UpdateError as e:
+        check("not a valid image" in str(e), str(e))
+    check(b.version() == version, "after the refused image")
+    merged = b"\xe9" + b"\x00" * 0x200  # a bootloader-like header: no app description
+    try:
+        dm.image_info(merged)
+        raise Fail("a non-app image passed")
+    except dm.UpdateError:
+        pass
+    return f"{version} twice ({times[0]:.0f} s, {times[1]:.0f} s incl. reboot), corrupted refused"
+
+
+def rom_reset(b: Bench) -> None:
+    """The Mate into the ROM and out with a watchdog reset (a real reset: the bootloader decides)."""
+    mac = (b.dev.serial_number or "").upper()
+    port = Path("/dev/serial/by-id") / (
+        "usb-Espressif_USB_JTAG_serial_debug_unit_"
+        + ":".join(mac[i : i + 2] for i in range(0, 12, 2))
+        + "-if00"
+    )
+    with contextlib.suppress(*dm.LINK_ERRORS):
+        b.dev.ctrl_transfer(dm.REQ_OUT, dm.BOOTLOADER, 0, 0)
+    for _ in range(40):
+        if port.exists():
+            break
+        time.sleep(0.25)
+    check(port.exists(), f"{port.name} did not appear")
+    subprocess.run(
+        [
+            "uv",
+            "run",
+            "-q",
+            "--with",
+            "esptool",
+            "python",
+            "-m",
+            "esptool",
+            "--chip",
+            "esp32s3",
+            "-p",
+            str(port),
+            "--before",
+            "no-reset",
+            "--after",
+            "watchdog-reset",
+            "read-mac",
+        ],
+        capture_output=True,
+        timeout=60,
+        check=False,
+    )
+    b.refind(40)
+
+
+def t_rollback(b: Bench, a: argparse.Namespace) -> str:
+    before = b.version()
+    data = Path(a.rollback).read_bytes()
+    old = dm.app_from_zip(data) if a.rollback.endswith(".zip") else data
+    _p, old_version = dm.image_info(old)
+    dm.ota_send(lambda fn: fn(b.dev), old)
+    b.refind(40, reboot=True)
+    check(
+        b.version() == old_version, f"runs {b.version()} after installing {old_version}"
+    )
+    rom_reset(b)
+    check(
+        b.version() == before,
+        f"after a reset it runs {b.version()}, not {before} again",
+    )
+    return f"{old_version} (does not confirm itself) → reset → back to {before}"
+
+
+def t_soak(b: Bench, a: argparse.Namespace) -> str:
+    b.exerciser()
+    b.emulate("bme280", 0x76, temp=20.5, press=990.0, rh=55)
+    expect_decode(b, r"data -> 20\.5 C  990\.0 hPa")
+    up0 = struct.unpack(
+        dm.STATUS_FMT, bytes(b.dev.ctrl_transfer(dm.REQ_IN, dm.GET_STATUS, 0, 0, 64))
+    )[-1]
+    heap_min, rate_min, n = 1 << 30, 1 << 30, 0
+    end = time.monotonic() + a.soak * 60
+    while time.monotonic() < end:
+        up = struct.unpack(
+            dm.STATUS_FMT,
+            bytes(b.dev.ctrl_transfer(dm.REQ_IN, dm.GET_STATUS, 0, 0, 64)),
+        )[-1]
+        check(up >= up0, f"the Mate restarted (uptime {up0} → {up} ms)")
+        heap = struct.unpack(
+            "<IIII", bytes(b.dev.ctrl_transfer(dm.REQ_IN, dm.GET_HEAP, 0, 0, 16))
+        )
+        rate = struct.unpack_from(
+            "<I", bytes(b.dev.ctrl_transfer(dm.REQ_IN, dm.GET_SAMPLER, 0, 0, 64))
+        )[0]
+        heap_min, rate_min = min(heap_min, heap[2]), min(rate_min, rate)
+        _n, ovf = sniff_counts(b.live())
+        check(ovf == 0, f"{ovf} sampler overruns")
+        dm.port_live(b.dev)
+        n += 1
+        time.sleep(10)
+    expect_decode(b, r"data -> 20\.5 C  990\.0 hPa")
+    check(rate_min > 3000, f"power sampler down to {rate_min} S/s")
+    check(heap_min > 20000, f"internal heap minimum {heap_min} B")
+    return f"{a.soak} min: no restart, sampler ≥ {rate_min} S/s, internal heap min {heap_min} B, still decoding"
+
+
+PARTS: list[tuple[str, Callable[[Bench, argparse.Namespace], str]]] = [
+    ("identify", t_identify),
+    ("uart", t_uart),
+    ("autobaud", t_autobaud),
+    ("pins", t_pins),
+    ("sniff", t_sniff),
+    ("simulator", t_simulator),
+    ("probe", t_probe),
+    ("la", t_la),
+    ("crossed", t_crossed),
+    ("io", t_io),
+    ("stream", t_stream),
+    ("screen", t_screen),
+    ("web", t_web),
+    ("ota", t_ota),
+    ("rollback", t_rollback),
+    ("soak", t_soak),
+]
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
+    ap.add_argument("--serial", help="USB serial number (MAC) of the Mate")
+    ap.add_argument(
+        "--only", help="comma-separated parts to run (default: all that apply)"
+    )
+    ap.add_argument(
+        "--image",
+        default=str(ROOT / "build/debug-mate-fw.bin"),
+        help="ota: the app image",
+    )
+    ap.add_argument(
+        "--rollback", help="rollback: an older release .zip / app .bin (before v0.3.0)"
+    )
+    ap.add_argument("--soak", type=float, default=0, help="soak: minutes (0 = skip)")
+    ap.add_argument("--sniff", type=int, default=60, help="sniff: seconds")
+    ap.add_argument(
+        "--flash-console", action="store_true", help="flash tools/xiao-console first"
+    )
+    a = ap.parse_args()
+
+    want = os.environ.get("TARGET_DEVICEID", "")
+    tid = target_id()
+    if not tid or tid != want:
+        print(
+            f"ERROR: the target's FICR DEVICEID is '{tid}'; set TARGET_DEVICEID=\"{tid}\" for a board that may be reset / overwritten",
+            file=sys.stderr,
+        )
+        return 100
+    if a.flash_console:
+        subprocess.run([str(ROOT / "tools/xiao-console/run.sh")], check=True)
+
+    b = Bench(a.serial)
+    port0 = dm.port_info(b.dev)
+    only = set(a.only.split(",")) if a.only else None
+    skip = {"rollback": not a.rollback, "soak": not a.soak}
+    results = []
+    for name, fn in PARTS:
+        if (only and name not in only) or (not only and skip.get(name)):
+            continue
+        t0 = time.monotonic()
+        try:
+            detail, ok = fn(b, a), True
+        except Fail as e:
+            detail, ok = str(e), False
+        except Exception as e:  # noqa: BLE001 — a crashed part is a failed part
+            detail, ok = f"{type(e).__name__}: {e}", False
+            with contextlib.suppress(Fail):
+                b.refind(20)
+        results.append(ok)
+        print(
+            f"{'PASS' if ok else 'FAIL'}  {name:<10} {time.monotonic() - t0:6.1f} s  {detail}",
+            flush=True,
+        )
+    with contextlib.suppress(*dm.LINK_ERRORS):
+        dm.port_info(b.dev, port0["mode"], port0["io"], port0["role"])
+        b.dev.ctrl_transfer(dm.REQ_OUT, dm.SET_TARGET, int(port0["port"] == "grove"), 0)
+    fails = results.count(False)
+    print(f"{len(results) - fails}/{len(results)} passed")
+    return fails
+
+
+if __name__ == "__main__":
+    sys.exit(main())

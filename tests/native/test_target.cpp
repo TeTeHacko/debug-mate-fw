@@ -102,6 +102,26 @@ static void test_verscan()
     CHECK(scan_chunks(bad, 60).empty(), "6 hex digits are not a version");
     std::string pre = std::string(100, ' ') + "2v1.18.0-tth1a2b3c4 " + std::string(50, ' ');
     CHECK(scan_chunks(pre, 60).empty(), "must not start inside a number");
+
+    // A firmware's FW-ID (tools/xiao-console: in .rodata, NUL-terminated; CR LF in a banner too)
+    std::string fw(3000, '\xff');
+    std::string id = std::string("FW-ID: xiao-console v0.2.0-6-g6cf8d15-dirty") + '\0'; // 37 characters
+    fw.replace(1789, id.size(), id);
+    bool fw_all = true;
+    for (size_t chunk : {1u, 2u, 3u, 7u, 13u, 60u, 64u, 4096u}) {
+        std::string r = scan_chunks(fw, chunk);
+        if (r != "xiao-console v0.2.0-6-g6cf8d15-dirty") {
+            fw_all = false;
+            printf("  chunk %zu: '%s'\n", chunk, r.c_str());
+        }
+    }
+    CHECK(fw_all, "FW-ID across all chunk boundaries");
+    std::string both = blob;
+    both.replace(3000, 30, std::string("FW-ID: budka 2.1.0\r\n") + std::string(8, '\0'));
+    CHECK(scan_chunks(both, 60) == "budka 2.1.0", "an FW-ID wins over a MeshCore version");
+    CHECK(scan_chunks(std::string(50, ' ') + "FW-ID: \0" + std::string(50, ' '), 60).empty(), "empty FW-ID");
+    CHECK(scan_chunks(std::string(50, ' ') + "FW-ID: abc" "\x01" "def" + std::string(50, ' '), 60).empty(),
+          "binary right after: not a string");
 }
 
 static void test_uart_lines()

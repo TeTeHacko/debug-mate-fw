@@ -1,11 +1,19 @@
 #!/usr/bin/env bash
-# tools/xiao-console/run.sh — build the XIAO nRF52840 test console and flash it over the Mate's SWD.
+# tools/xiao-console/run.sh — the XIAO nRF52840 test console: build it, install it over the Mate's SWD.
 #
-#   TARGET_DEVICEID="<word0> <word1>" tools/xiao-console/run.sh             # flash the console
+#   TARGET_DEVICEID="<word0> <word1>" tools/xiao-console/run.sh             # build + install over SWD
 #   TARGET_DEVICEID="<word0> <word1>" tools/xiao-console/run.sh --restore F  # put a backup image back
+#   tools/xiao-console/run.sh --build DIR                                     # only build: .elf .hex .uf2
 #
-# DESTRUCTIVE: it overwrites the target's firmware. Back the target up first, e.g.
-#   openocd … -c init -c "dump_image backup/target-flash.bin 0x0 0x100000" -c shutdown
+# The console is an ordinary application at 0x27000 (after the MBR + S140 SoftDevice): the UF2
+# bootloader stays and starts it, so it can also be installed without the Mate — double-tap RESET
+# and copy xiao-console-<version>.uf2 (a release asset) to the XIAO-SENSE drive. It identifies
+# itself as "FW-ID: xiao-console <version>" (banner, and in flash for the Mate's SWD probe).
+#
+# Over SWD it needs the MBR + bootloader on the board (a XIAO as shipped, or after any Arduino /
+# MeshCore firmware); it writes the application and marks it valid in the bootloader settings page
+# (bank 0 valid, CRC 0 = not checked). DESTRUCTIVE for the firmware there: back the target up
+# first, e.g. openocd … -c init -c "dump_image backup/target-flash.bin 0x0 0x100000" -c shutdown
 # As a guard against flashing the wrong board it only proceeds when the target's FICR DEVICEID
 # (as OpenOCD prints `mdw 0x10000060 2`) equals TARGET_DEVICEID; run without it to see the id.
 # Afterwards: tools/dmctl.py target xiao && tools/dmctl.py baud 115200 && tools/dmctl.py send help
@@ -14,12 +22,39 @@ set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 FW_DIR="$(cd "$HERE/../.." && pwd)"
 TC="${ARM_TOOLCHAIN:-${HOME}/.platformio/packages/toolchain-gccarmnoneeabi/bin}"
+VERSION="${CONSOLE_VERSION:-$(git -C "$FW_DIR" describe --tags --always --dirty 2>/dev/null || echo dev)}"
+WORK=$(mktemp -d)
+trap 'rm -rf "$WORK"' EXIT
+
+build() { # → $1/xiao-console-$VERSION.{elf,hex,uf2}
+  local out="$1" name="xiao-console-$VERSION"
+  mkdir -p "$out"
+  "$TC/arm-none-eabi-gcc" -mcpu=cortex-m4 -mthumb -Os -nostdlib -nostartfiles -Wall -Wextra \
+    -DCONSOLE_VERSION="\"$VERSION\"" -T "$HERE/link.ld" -o "$out/$name.elf" "$HERE/console.c"
+  "$TC/arm-none-eabi-objcopy" -O ihex "$out/$name.elf" "$out/$name.hex"
+  "$TC/arm-none-eabi-objcopy" -O binary "$out/$name.elf" "$WORK/app.bin"
+  # UF2 for the Adafruit bootloader: 256-byte blocks from 0x27000, family nRF52840 (0xADA52840).
+  python3 -I - "$WORK/app.bin" "$out/$name.uf2" <<'PY'
+import struct, sys
+data = open(sys.argv[1], "rb").read()
+blocks = [data[i:i + 256] for i in range(0, len(data), 256)]
+with open(sys.argv[2], "wb") as f:
+    for n, b in enumerate(blocks):
+        f.write(struct.pack("<8I", 0x0A324655, 0x9E5D5157, 0x2000, 0x27000 + 256 * n, 256, n, len(blocks),
+                            0xADA52840) + b.ljust(476, b"\0") + struct.pack("<I", 0x0AB16F30))
+PY
+  echo "$out/$name"
+}
+
+if [ "${1:-}" = "--build" ]; then
+  build "${2:?usage: run.sh --build DIR}"
+  exit 0
+fi
+
 ocd_dirs=("${HOME}"/.espressif/tools/openocd-esp32/*/openocd-esp32)
 OCD_DIR="${ocd_dirs[-1]}" # newest
 OCD=("$OCD_DIR/bin/openocd" -s "$OCD_DIR/share/openocd/scripts" -f "$FW_DIR/tools/openocd/debug-mate.cfg"
   -f target/nordic/nrf52.cfg -c "adapter speed 4000")
-WORK=$(mktemp -d)
-trap 'rm -rf "$WORK"' EXIT
 
 # OpenOCD leaves the nRF52 debug interface powered after it exits: the core then never really
 # sleeps (about +1 mA, System OFF only emulated). Clear CDBGPWRUPREQ / CSYSPWRUPREQ in the DP.
@@ -46,8 +81,24 @@ if [ "${1:-}" = "--restore" ]; then
   exit 0
 fi
 
-"$TC/arm-none-eabi-gcc" -mcpu=cortex-m4 -mthumb -Os -nostdlib -nostartfiles \
-  -T "$FW_DIR/tools/uart-src/link.ld" -o "$WORK/console.elf" "$HERE/console.c"
-"${OCD[@]}" -c "program $WORK/console.elf verify reset exit"
+# The MBR (its stack pointer at 0x0) and the bootloader address in the UICR must be there.
+words=$("${OCD[@]}" -c init -c "mdw 0x0 1" -c "mdw 0x10001014 1" -c shutdown 2>&1 | sed -n 's/^0x[0-9a-f]*: *//p' | xargs)
+if [ "$words" != "20000400 000f4000" ]; then
+  echo "ERROR: no MBR + bootloader on the target (0x0 / UICR.BOOTLOADERADDR: $words): restore a backup" >&2
+  echo "       or install a bootloader first; the console runs as the application the bootloader starts" >&2
+  exit 1
+fi
+base=$(build "$WORK/out")
+size=$(stat -c %s "$WORK/app.bin")
+# Bootloader settings (SDK11 bootloader_settings_t): bank_0 = 0x0001 valid, bank_0_crc = 0 (not
+# checked), bank_1 = 0x00FE erased, bank_0_size; the rest of the page erased.
+python3 -I - "$size" "$WORK/settings.bin" <<'PY'
+import struct, sys
+page = struct.pack("<HHHxxI", 0x0001, 0x0000, 0x00FE, int(sys.argv[1])) + bytes(16)
+open(sys.argv[2], "wb").write(page.ljust(4096, b"\xff"))
+PY
+"${OCD[@]}" -c init -c "reset halt" -c "flash write_image erase $base.elf" -c "verify_image $base.elf" \
+  -c "flash write_image erase $WORK/settings.bin 0xFF000" -c "verify_image $WORK/settings.bin 0xFF000" \
+  -c "reset run" -c shutdown
 debug_off
-echo "OK: test console flashed (115200 Bd on the XIAO target pins)"
+echo "OK: xiao-console $VERSION installed (115200 Bd on the XIAO target pins)"

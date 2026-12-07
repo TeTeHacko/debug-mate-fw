@@ -40,21 +40,29 @@ uint32_t dm_target_nrf52_app(uint32_t word0, uint32_t sd_magic, uint32_t sd_size
  *    — the FIRMWARE_VERSION stamped by tools/build_version.py of the fork;
  *  - otherwise the presence of the string "MeshCore" (upstream builds carry no unique version);
  *  - the Adafruit nRF52 bootloader (XIAO nRF52840): "UF2 Bootloader <version>" (its INFO_UF2.TXT)
- *    → dm_verscan_t.bootloader "UF2 0.11.0-10-g307cfeb".
- * The first TTH version / bootloader found wins. */
+ *    → dm_verscan_t.bootloader "UF2 0.11.0-10-g307cfeb";
+ *  - any firmware that carries "FW-ID: <name> <version>" (the string it also prints on its UART
+ *    for the Mate, ended by a NUL / CR / LF): "xiao-console v0.3.0" (tools/xiao-console).
+ * The first TTH version / FW-ID / bootloader found wins. */
 #define DM_VERSCAN_MAX 32
-#define DM_VERSCAN_TAIL 48 /* longest match: "UF2 Bootloader " + a version of up to 31 characters + end */
+#define DM_VERSCAN_FWID 47 /* an FW-ID: name + version, as long as the UART path takes */
+#define DM_VERSCAN_TAIL 56 /* longest match: "FW-ID: " + 47 characters + end */
 typedef struct {
     char tail[DM_VERSCAN_TAIL]; /* end of the previous chunk (matches across boundaries) */
     size_t tail_len;
     char version[DM_VERSCAN_MAX + 1];
     char bootloader[DM_VERSCAN_MAX + 1];
+    char fwid[DM_VERSCAN_FWID + 1];
     bool meshcore;
 } dm_verscan_t;
 
 void dm_verscan_init(dm_verscan_t *v);
 void dm_verscan_feed(dm_verscan_t *v, const uint8_t *data, size_t n);
-/* "MeshCore v1.18.0-tth1a2b3c4", "MeshCore" or "" (nothing recognized). */
+static inline bool dm_verscan_found(const dm_verscan_t *v)
+{
+    return v->version[0] || v->fwid[0];
+}
+/* The firmware's FW-ID, "MeshCore v1.18.0-tth1a2b3c4", "MeshCore" or "" (nothing recognized). */
 void dm_verscan_result(const dm_verscan_t *v, char *out, size_t cap);
 
 /* Short board name for small spaces: the SWD chip up to its first ',' (nRF without the package:
