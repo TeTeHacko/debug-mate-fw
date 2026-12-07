@@ -20,6 +20,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "tusb.h"
+#include "ui.h"
 
 static const char *TAG = "ota";
 
@@ -130,6 +131,7 @@ static void ota_task(void *arg)
             }
             ESP_LOGI(TAG, "%s %s written to %s, rebooting", d.project_name, d.version, s_part->label);
             set_state(dm_ota_done);
+            ui_settings_flush();
             vTaskDelay(pdMS_TO_TICKS(1000)); /* the host reads DONE first */
             esp_restart();
         }

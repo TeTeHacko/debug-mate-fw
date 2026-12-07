@@ -1599,6 +1599,18 @@ static void persist_settings(void)
 
 static QueueHandle_t s_events;
 
+void ui_settings_flush(void)
+{
+    if (!s_events) {
+        return; /* the UI has not loaded the settings yet */
+    }
+    dm_settings_t cur;
+    current_settings(&cur);
+    if (!dm_settings_equal(&cur, &s_saver.saved)) {
+        settings_save(&cur); /* a restart follows: the deferred save would not come any more */
+    }
+}
+
 bool ui_inject(dm_ev_t ev)
 {
     return s_events && xQueueSend(s_events, &ev, 0) == pdTRUE;

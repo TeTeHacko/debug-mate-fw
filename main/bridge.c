@@ -12,6 +12,7 @@
  *   their reset value on the S3 with an external signal and are only 12 bit — verified on HW.)
  */
 #include "bridge.h"
+#include "ui.h"
 
 #include <string.h>
 
@@ -77,6 +78,7 @@ static void reboot_task(void *arg)
     (void)arg;
     ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
     ESP_LOGW(TAG, "1200 bps touch → ROM bootloader");
+    ui_settings_flush();
     vTaskDelay(pdMS_TO_TICKS(100)); /* let the host finish the control transfer and close the port */
     /* Soft disconnect (D+ pull-up off): without it the host does not notice the detach and the ROM on USJ
      * stays invisible under the old enumeration (verified on HW: EPROTO, no reconnect). */

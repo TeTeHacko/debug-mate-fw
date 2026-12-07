@@ -25,5 +25,9 @@ void ui_request_screenshot(void);
 bool ui_screenshot_ready(void);
 size_t ui_screenshot_read(uint32_t off, uint8_t *out, size_t n);
 
+/* Before a restart (ROM bootloader, a firmware update): write a settings change now instead of
+ * after the usual 2 s of stability. */
+void ui_settings_flush(void);
+
 /* Remote input: the same events as the wheel / button (dmctl press). */
 bool ui_inject(dm_ev_t ev);
