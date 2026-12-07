@@ -106,7 +106,9 @@ To install a release only esptool is needed (see *Install a release*); to build:
   `~/.espressif/v<x.y.z>/esp-idf` for patch releases (or point `IDF_EXPORT` at its `export.sh`).
 - [uv](https://docs.astral.sh/uv/) for the host tools (`tools/*.py` declare their dependencies inline).
 - USB access without root: the OpenOCD udev rules (they match `*CMSIS-DAP*` products) are enough for
-  `dmctl.py` and OpenOCD.
+  `dmctl.py` and OpenOCD. The USB ID is still TinyUSB's default `303a:4001`; a dedicated PID under
+  Espressif's VID is requested ([espressif/usb-pids issue 510](https://github.com/espressif/usb-pids/issues/510))
+  and will replace it.
 
 ## Before you flash anything
 
