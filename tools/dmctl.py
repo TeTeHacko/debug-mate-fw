@@ -1543,7 +1543,8 @@ def lock_main(args: argparse.Namespace, serial: str) -> int:
             st = lock_state(path) or {}
             print(tok)
             print(
-                f"held: {lock_describe(st)}; pass --lock {tok} (or DMCTL_LOCK={tok})",
+                f"held: {lock_describe(st)}; for the next commands: export DMCTL_LOCK={tok}"
+                f" (or --lock {tok}), at the end: dmctl lock release",
                 file=sys.stderr,
             )
         elif args.op == "release":
@@ -2517,6 +2518,8 @@ def display_argv(args: argparse.Namespace) -> list[str]:
         argv += ["--measure", f"{args.measure:g}"]
     if args.sweep:
         argv += ["--sweep", args.sweep]
+    for text in args.send or []:
+        argv += ["--send", text]
     if args.demo:
         return argv + ["--demo"]
     if args.port:
@@ -2525,8 +2528,9 @@ def display_argv(args: argparse.Namespace) -> list[str]:
 
 
 def display(args: argparse.Namespace) -> int:
-    """The frame viewer: through the Mate, its UART switched to the board (and to UART mode) and
-    the lease kept for the whole session; with --port / --demo without touching the Mate."""
+    """The frame viewer: through the Mate, its UART switched to the board (and to UART mode), under
+    the session's lease or one it takes itself while it runs (free Mate: no token needed); with
+    --port / --demo without touching the Mate."""
     child = [
         str(Path(__file__).resolve().with_name("dmdisplay.py")),
         *display_argv(args),
@@ -2538,13 +2542,19 @@ def display(args: argparse.Namespace) -> int:
         port_info(dev, "uart")
     dev.ctrl_transfer(REQ_OUT, SET_TARGET, 1 if args.target == "grove" else 0, 0)
     usb.util.dispose_resources(dev)
-    token = args.lock or os.environ.get("DMCTL_LOCK")
-    if not token:
-        return subprocess.run(child, check=False).returncode
-    path = lock_path(lock_serial(args))
-    ttl = (lock_state(path) or {}).get("ttl_min", LOCK_TTL_MIN)
-    with lock_heartbeat(path, token, ttl):
-        return subprocess.run(child, env=child_env(os.environ), check=False).returncode
+    # under the session's lease, or one taken for the viewer alone (no token to type) and released
+    # when it ends; renewed while it runs
+    try:
+        return run_locked(
+            lock_path(lock_serial(args)),
+            "dmctl display",
+            None,
+            args.lock or os.environ.get("DMCTL_LOCK"),
+            child,
+        )
+    except LockHeld as e:
+        print(lock_held_message(e.args[0]), file=sys.stderr)
+        return LOCK_EXIT
 
 
 def main() -> int:

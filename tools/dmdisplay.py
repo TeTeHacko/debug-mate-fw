@@ -29,6 +29,7 @@ import json
 import math
 import os
 import re
+import select
 import selectors
 import shutil
 import signal
@@ -560,6 +561,18 @@ def mate_port(serial: str | None) -> str:
 # --- the terminal -----------------------------------------------------------------------------
 
 
+SYNC_BEGIN, SYNC_END = "\x1b[?2026h", "\x1b[?2026l"  # synchronized output (mode 2026)
+
+
+def write_all(fd: int, text: str) -> None:
+    data = memoryview(text.encode())
+    while data:
+        try:
+            data = data[os.write(fd, data) :]
+        except BlockingIOError:
+            select.select([], [fd], [], 0.1)
+
+
 def kitty_supported(fd_in: int, fd_out: int, timeout: float = 0.3) -> bool:
     """Ask for the kitty keyboard flags (CSI ? u) and the primary device attributes (CSI c):
     a terminal with the protocol answers the first before the second."""
@@ -723,6 +736,8 @@ def run(args: argparse.Namespace) -> int:
         ser.reset_input_buffer()
         # "a receiver listens": a sender on its own USB starts writing there
         ser.write(command(""))
+        for text in args.send or []:
+            ser.write(command(text))
         src = None
         label = f"{os.path.basename(port)} {args.baud} Bd"
     fd_in, fd_out = sys.stdin.fileno(), sys.stdout.fileno()
@@ -740,6 +755,7 @@ def run(args: argparse.Namespace) -> int:
     out = sys.stdout
     out.write("\x1b[?1049h\x1b[?25l\x1b[2J" + ("\x1b[>11u" if kitty else ""))
     out.flush()
+    parts: list[str] = []
     sel = selectors.DefaultSelector()
     sel.register(fd_in, selectors.EVENT_READ, "keys")
     if ser:
@@ -792,10 +808,10 @@ def run(args: argparse.Namespace) -> int:
                 resized[0] = False
                 size = shutil.get_terminal_size()
                 ren.resize(size.columns, size.lines - 1)
-                out.write("\x1b[0m\x1b[2J")
+                parts.append("\x1b[0m\x1b[2J")
                 dirty = True
             if dirty and now - last_draw >= 1 / args.fps:
-                out.write(ren.render(scr))
+                parts.append(ren.render(scr))
                 dirty, last_draw = False, now
             st.tick(now, scr.frames)
             if now - last_status >= 0.25:
@@ -809,10 +825,14 @@ def run(args: argparse.Namespace) -> int:
                     f" {label} │ {mode} │ {st.fps:4.1f} fps │ {st.rate / 1024:6.1f} KiB/s │ "
                     f"lost {scr.lost} │ errors {dec.errors + scr.bad} │ {keys_s} │ held {held} │ Ctrl+C quits │ {st.text}"
                 )
-                out.write(
+                parts.append(
                     f"\x1b[{size.lines};1H\x1b[0m\x1b[7m{line[: size.columns].ljust(size.columns)}\x1b[0m"
                 )
-            out.flush()
+            if parts:
+                # one write, as one synchronized update (the terminal shows it whole, no tearing:
+                # kitty, foot, WezTerm, Ghostty…; others ignore the mode)
+                write_all(fd_out, "".join([SYNC_BEGIN, *parts, SYNC_END]))
+                parts.clear()
     finally:
         try:
             send(keys.release_all())
@@ -858,6 +878,12 @@ def add_arguments(ap: argparse.ArgumentParser) -> None:
         help="legacy keys: how long a key stays down waiting for its first auto-repeat",
     )
     ap.add_argument("--fps", type=float, default=30, help="redraw at most this often")
+    ap.add_argument(
+        "--send",
+        action="append",
+        metavar="TEXT",
+        help='a text command for the board at start (repeatable), e.g. "mode rows" for tools/display-sender',
+    )
     ap.add_argument(
         "--measure",
         type=float,

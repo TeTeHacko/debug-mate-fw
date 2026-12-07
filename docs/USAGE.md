@@ -110,7 +110,8 @@ dmctl display --port /dev/serial/by-id/usb-…-if00   # a board on its own USB p
 Keys: in a terminal with the kitty keyboard protocol (kitty, foot, WezTerm, Ghostty; not inside GNU
 Screen / tmux) every press and release, Ctrl / Shift / Alt too; elsewhere a key counts as held while
 its auto-repeat comes (`--hold` for the first repeat's delay). `--colors 256` for terminals without
-true colour. Ctrl+C quits and releases every key. The frames pass through the Mate's scrollback as
+true colour. It takes the Mate's lease itself while it runs (none to type when the Mate is free).
+Ctrl+C quits and releases every key. The frames pass through the Mate's scrollback as
 binary lines, so `dmctl log` shows noise meanwhile.
 
 ## Flashing and debugging: SWD

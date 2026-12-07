@@ -297,6 +297,9 @@ class InTerminal(unittest.TestCase):
         self.assertTrue(sent, out[-400:])
         self.assertEqual(os.waitstatus_to_exitcode(status), 0)
         self.assertIn(b"\x1b[?1049l", out)  # the terminal restored
+        # every update is one synchronized block: the terminal never shows half a frame
+        self.assertIn(b"\x1b[?2026h", out)
+        self.assertEqual(out.count(b"\x1b[?2026h"), out.count(b"\x1b[?2026l"))
 
 
 class Cli(unittest.TestCase):
