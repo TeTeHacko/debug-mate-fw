@@ -67,9 +67,12 @@ void usb_init(void)
     /* Core split (measured with a 64 KB SWD read @ 4 MHz):
      *  - TinyUSB and the DAP task must run on DIFFERENT cores, so USB transfers overlap with
      *    SWD bit-banging (both on core 0: ~55 KiB/s instead of ~140);
-     *  - the INA228 sampler shares core 1 with TinyUSB but at a LOWER priority — it mostly
-     *    sleeps in the I²C driver, and USB must never wait for it (sampler above TinyUSB: ~50 KiB/s).
-     * Layout: core 0 = DAP (10) + LVGL (4); core 1 = TinyUSB (7) + sampler (6). */
+     *  - the INA228 sampler shares core 1 with TinyUSB but at a LOWER priority — USB must never wait
+     *    for it (sampler above TinyUSB: ~50 KiB/s). It blocks between the INA228's conversions and
+     *    is busy ~65 % of core 1 (polled I²C reads, power.c); SWD still ~140 KiB/s (2026-12-07).
+     * Layout: core 0 = DAP (10), I2C emulator (6), LVGL + port sampler (4), OTA (3), port (3);
+     * core 1 = TinyUSB (7), INA228 sampler (6, its ALERT interrupt there too), stream (5).
+     * Unpinned: uart2usb (7; 921600 Bd costs the sampler ~1 %), UI (3). Measured 2026-12-07. */
     cfg.task.xCoreID = 1;
     cfg.task.priority = 7;
     cfg.descriptor.device = &k_device;

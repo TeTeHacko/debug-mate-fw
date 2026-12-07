@@ -57,6 +57,8 @@ enum {
     DM_REQ_PULLUP = 0x2A,      /* IN: wValue 0 / 1 sets the internal pull-ups of the XIAO port's D6 / D7 (I2C / IO; 0xFFFF = only read); reply 1 byte: in effect */
     DM_REQ_LA_READ = 0x29,     /* IN: capture bytes from offset wValue | wIndex << 16, up to wLength (≤ 4096): 4 samples per byte, bit 1 = pin 2, bit 0 = pin 1 */
     DM_REQ_OTA = 0x2B,         /* firmware update (dm_ota.h): OUT wValue 1 + "<I" size = begin; IN wValue 0 = status, 2 = finish (STALL until all written), 3 = abort; IN returns the dm_ota status (16 B); the image goes to bulk OUT 0x04 in 4 KB chunks, each after READY */
+    DM_REQ_COREDUMP = 0x2D,    /* IN: the stored crash core dump's summary (dm_coredump_text); wValue 1 = erase it, 2 with wIndex 0xC0DE = crash test (abort after the answer) */
+    DM_REQ_COREDUMP_READ = 0x2E, /* IN: the core dump's bytes from offset wValue | wIndex << 16, up to wLength (≤ 4096); STALL past the end */
     DM_REQ_DIAG = 0x26,        /* IN: "<II" esp_reset_reason() of the last boot, port breadcrumb (RTC no-init) */
     DM_REQ_PORT = 0x21,        /* IN: wValue = dm_port_mode_t, wIndex = dm_io_type_t | dm_i2c_role_t << 8 (wValue 0xFFFF = query only); returns "<BBBBB" mode, IO type, grove, I2C role (normalized to what the port allows), pull-ups (DM_REQ_PULLUP) */
     DM_REQ_PINS = 0x20,        /* IN: XIAO pin state over SWD (nRF52840): "age_ms=N\n" + dm_nrfpins_text lines, or empty; wValue 1 = read again (async) */

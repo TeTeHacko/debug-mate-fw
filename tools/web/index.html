@@ -381,7 +381,7 @@ function renderStatus(s) {
   const bl = $("bl");
   if (document.activeElement !== bl) { bl.value = s.backlight; $("blv").textContent = s.backlight + " %"; }
   document.querySelectorAll("button[data-c]").forEach(e => e.classList.toggle("sel", (e.dataset.c === "raw") === s.raw));
-  $("dev").textContent = `served over USB by dmctl web · free internal RAM ${Math.round(s.heap_internal / 1024)} KB · last reset: ${s.last_reset}`;
+  $("dev").textContent = `served over USB by dmctl web · free internal RAM ${Math.round(s.heap_internal / 1024)} KB · last reset: ${s.last_reset}${s.coredump === "ok" || s.coredump === "corrupt" ? " · a crash core dump is stored: dmctl coredump" : ""}`;
 }
 async function pollStatus() {
   try {

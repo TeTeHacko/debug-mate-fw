@@ -1,17 +1,21 @@
 /*
  * Fast INA228 sampler.
  *
- * INA228 runs continuous shunt+bus conversions without averaging (VSHUNT 150 µs + VBUS 50 µs
- * ≈ 5 kS/s). The task reads VSHUNT back-to-back (VBUS every VBUS_EVERY samples) and derives the CURRENT register
- * in software (dm_ina228_current_raw_from_vshunt — verified on HW to ≤ 1 LSB), so SHUNT_CAL is
- * never rewritten on range changes and there is no stale-CURRENT race. Per sample the stock
- * conversion applies (polynomials + clamps + EEPROM, dm_current), the range comes from
- * MOS1/MOS2 read with the sample, samples right after a range switch are blanked (dm_blank).
+ * INA228 runs continuous shunt+bus conversions without averaging (VSHUNT 150 µs + VBUS 50 µs: a
+ * conversion every ~210 µs, ≈ 4.8 kS/s). Its ALERT pin (CNVR) marks each finished conversion; the
+ * task waits for it blocked (the GPIO interrupt notifies it), reads DIAG_ALRT, which ends the alert,
+ * then VSHUNT (VBUS every VBUS_EVERY samples) — one sample per conversion, none twice, and core 1
+ * is free in between for TinyUSB, the stream and the rest. The CURRENT register is derived in
+ * software (dm_ina228_current_raw_from_vshunt — verified on HW to ≤ 1 LSB), so SHUNT_CAL is never
+ * rewritten on range changes and there is no stale-CURRENT race. Per sample the stock conversion
+ * applies (polynomials + clamps + EEPROM, dm_current), the range comes from MOS1/MOS2 read with
+ * the sample, samples right after a range switch are blanked (dm_blank).
  *
- * Why free-running instead of the ALERT pin: CNVR keeps ALERT asserted until DIAG_ALRT is read,
- * so ALERT sync costs a second I²C transaction per sample. Measured on HW at 1 MHz: ~4.7k reads/s
- * free-running ≈ the conversion rate, so each read gets the latest conversion (a few % skipped);
- * integration uses real µs timestamps, so it stays exact.
+ * The reads poll the I2C controller (ina228.c): ~71 µs each at 1 MHz instead of ~182 µs through the
+ * IDF driver, whose interrupt / semaphore / task switch per read also made the sampler sensitive
+ * to the port sampler's PSRAM traffic (3.9 → 3.2 kS/s in I2C mode; now 4.76 → 4.65 kS/s).
+ * alert_rate in the sampler status counts the ALERT edges (a conversion during a late sample has
+ * none), sample_rate the samples read.
  *
  * With streaming enabled every sample also goes to the PC (stream.c).
  * Every sample feeds the session statistics (charge/energy with µs timestamps) and the
@@ -61,10 +65,46 @@ static power_snapshot_t s_snap;
 static SemaphoreHandle_t s_lock;
 static volatile bool s_reset_req;
 
+static TaskHandle_t s_task;
+static volatile uint32_t s_alerts;
+
+static void alert_isr(void *arg)
+{
+    (void)arg;
+    s_alerts++;
+    BaseType_t woken = pdFALSE;
+    vTaskNotifyGiveFromISR(s_task, &woken);
+    portYIELD_FROM_ISR(woken);
+}
+
+/* Until the next conversion is ready (ALERT low); false after `ms` without one. A notification can
+ * be stale: an edge during the previous sample whose conversion that sample's DIAG_ALRT read then
+ * ended too — so the level decides, the notification only wakes. */
+static bool wait_conversion(uint32_t ms)
+{
+    TickType_t end = xTaskGetTickCount() + pdMS_TO_TICKS(ms);
+    while (gpio_get_level(PIN_INA_ALERT) != 0) {
+        TickType_t now = xTaskGetTickCount();
+        if (now >= end || ulTaskNotifyTake(pdTRUE, end - now) == 0) {
+            return gpio_get_level(PIN_INA_ALERT) == 0;
+        }
+    }
+    return true;
+}
+
 static void sampler_task(void *arg)
 {
     (void)arg;
-    bool ina_ok = ina228_init(SAMPLER_I2C_HZ, ADC_CONFIG_FAST, false) == ESP_OK;
+    s_task = xTaskGetCurrentTaskHandle();
+    /* ALERT: open drain with a pull-up on the board, low = a conversion is ready */
+    gpio_config_t io = {.pin_bit_mask = 1ULL << PIN_INA_ALERT, .mode = GPIO_MODE_INPUT,
+                        .pull_up_en = GPIO_PULLUP_ENABLE, .intr_type = GPIO_INTR_NEGEDGE};
+    gpio_config(&io);
+    esp_err_t isr = gpio_install_isr_service(0); /* here: its interrupt on core 1, next to this task */
+    if (isr == ESP_OK || isr == ESP_ERR_INVALID_STATE) {
+        gpio_isr_handler_add(PIN_INA_ALERT, alert_isr, NULL);
+    }
+    bool ina_ok = ina228_init(SAMPLER_I2C_HZ, ADC_CONFIG_FAST, true) == ESP_OK;
     uint64_t last_init = (uint64_t)esp_timer_get_time();
 
     dm_blank_t blank;
@@ -78,6 +118,7 @@ static void sampler_task(void *arg)
     double bus_uV = 0;
     uint32_t n = 0, errors = 0, blanked = 0;
     uint64_t win_start = (uint64_t)esp_timer_get_time();
+    uint32_t alerts_seen = s_alerts;
     dm_range_t range = DM_RANGE_INVALID;
     static dm_stream_packer_t packer; /* 0.5 KB, off the task stack */
     static uint8_t frame[DM_STREAM_FRAME_SIZE];
@@ -88,7 +129,7 @@ static void sampler_task(void *arg)
             vTaskDelay(pdMS_TO_TICKS(100));
             uint64_t t = (uint64_t)esp_timer_get_time();
             if (t - last_init >= REINIT_US) {
-                ina_ok = ina228_init(SAMPLER_I2C_HZ, ADC_CONFIG_FAST, false) == ESP_OK;
+                ina_ok = ina228_init(SAMPLER_I2C_HZ, ADC_CONFIG_FAST, true) == ESP_OK;
                 last_init = t;
             }
             xSemaphoreTake(s_lock, portMAX_DELAY);
@@ -97,9 +138,27 @@ static void sampler_task(void *arg)
             continue;
         }
 
+        if (!wait_conversion(20)) {
+            if (++errors % 100 == 1) {
+                ESP_LOGW(TAG, "no conversion from the INA228 (total %lu)", (unsigned long)errors);
+            }
+            uint16_t diag; /* a missed alert stays asserted until DIAG_ALRT is read: clear it */
+            ina228_read16_fast(INA228_REG_DIAG_ALRT, &diag);
+            if (errors % 50 == 0) {
+                ina_ok = false;
+            }
+            continue;
+        }
+        /* DIAG_ALRT first: it ends the alert as early as possible, so a sample that also reads
+         * VBUS cannot overlap the next conversion's alert; VSHUNT is rewritten only by that next
+         * conversion (~210 µs later) */
+        uint16_t diag;
+        esp_err_t err = ina228_read16_fast(INA228_REG_DIAG_ALRT, &diag);
         range = dm_range_from_mos(gpio_get_level(PIN_MOS1), gpio_get_level(PIN_MOS2));
-        uint32_t raw_v;
-        esp_err_t err = ina228_read24(INA228_REG_VSHUNT, &raw_v);
+        uint32_t raw_v = 0;
+        if (err == ESP_OK) {
+            err = ina228_read24(INA228_REG_VSHUNT, &raw_v);
+        }
         uint32_t raw_b = 0;
         bool vbus_fresh = err == ESP_OK && (n % VBUS_EVERY) == 0;
         if (vbus_fresh) {
@@ -191,7 +250,9 @@ static void sampler_task(void *arg)
             s_snap.range = range;
             s_snap.stats = stats;
             s_snap.sample_rate = (uint32_t)(win.n / secs + 0.5);
-            s_snap.alert_rate = 0; /* ALERT sync not used (see top of file) */
+            uint32_t alerts = s_alerts;
+            s_snap.alert_rate = (uint32_t)((alerts - alerts_seen) / secs + 0.5);
+            alerts_seen = alerts;
             s_snap.i2c_errors = errors;
             s_snap.range_switches = blank.switches;
             s_snap.blanked = blanked;

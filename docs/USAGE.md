@@ -156,6 +156,12 @@ runs is not the target's own.
 ## Troubleshooting
 
 - `dmctl.py diag`: the reason of the last reset (panic, watchdog, brownout, …).
+- After a crash: `dmctl.py coredump` — the firmware keeps a core dump of it in flash; this shows the
+  panic reason, the task and its backtrace as functions and source lines (with the release's ELF,
+  fetched by its SHA, or `--elf` of your build), `-o core.bin` saves the whole dump for
+  `esp-coredump info_corefile --core-format raw -c core.bin <app.elf>`, `--erase` clears it. A Mate
+  installed before v0.3.0 has no `coredump` partition yet: install a release once through the ROM
+  bootloader (README).
 - `dmctl.py update` says the firmware cannot update itself over USB: it is older than v0.3.0 —
   install a release once through the ROM bootloader (README, *Install a release*). An update that
   fails half-way leaves the running firmware as it was; just run it again.

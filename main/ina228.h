@@ -19,8 +19,10 @@ esp_err_t ina228_init(uint32_t i2c_hz, uint16_t adc_config, bool cnvr_alert);
  * The fast sampler never writes SHUNT_CAL; it derives CURRENT from VSHUNT with these values. */
 void ina228_range_cal(dm_range_t range, uint16_t *shunt_cal, float *current_lsb);
 
-/* Raw 24-bit register (VSHUNT 0x04, VBUS 0x05, CURRENT 0x07). */
+/* Raw 24-bit register (VSHUNT 0x04, VBUS 0x05, CURRENT 0x07) / 16-bit (DIAG_ALRT: reading it ends
+ * the CNVR alert). After ina228_init(); polled on the controller, ~71 µs at 1 MHz. */
 esp_err_t ina228_read24(uint8_t reg, uint32_t *raw);
+esp_err_t ina228_read16_fast(uint8_t reg, uint16_t *v);
 
 /* Raw read of n (1..3) bytes from a register — diagnostics (dmctl ina-read). */
 esp_err_t ina228_read_raw(uint8_t reg, uint8_t *buf, size_t n);

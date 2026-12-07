@@ -1,7 +1,7 @@
 #!/usr/bin/env -S uv run --quiet --script
 # /// script
 # requires-python = ">=3.11"
-# dependencies = ["pyusb==1.3.1"]
+# dependencies = ["pyusb==1.3.1", "pyelftools==0.33"]
 # ///
 """dmctl — remote control of the XIAO Debug Mate via USB vendor control requests.
 
@@ -42,6 +42,7 @@ udev rule of OpenOCD (product "*CMSIS-DAP*" → uaccess).
     tools/dmctl.py web [--port 8080]  # the Web UI on http://localhost:8080, served over USB
     tools/dmctl.py backlight [5-100]   # display backlight in % (saved); without a value prints it
     tools/dmctl.py update [--check] [FILE.zip|FILE.bin]   # firmware update over USB (latest release)
+    tools/dmctl.py coredump [-o core.bin] [--elf F] [--erase]  # the last crash: backtrace (+ the dump)
     tools/dmctl.py --serial A1B2C3D4E5F6 status   # a specific unit when there are several
 """
 
@@ -162,6 +163,7 @@ EMU_ADDRS: dict[str, tuple[int, ...]] = {  # the first one is the default
     "pcf8574": tuple(range(0x20, 0x28)) + tuple(range(0x38, 0x40)),
 }
 LA, LA_READ, PULLUP = 0x28, 0x29, 0x2A
+COREDUMP, COREDUMP_READ = 0x2D, 0x2E  # dm_coredump.h
 OTA, OTA_EP, OTA_CHUNK = 0x2B, 0x04, 4096  # dm_ota.h: control + bulk OUT of interface 1
 OTA_STATES = ("idle", "busy", "ready", "done", "error")
 OTA_ERRORS = (
@@ -1168,6 +1170,179 @@ def emu_now(live: str) -> dict:
     return {"emu": m[1].lower(), "emu_at": int(m[2], 16)}
 
 
+def coredump_info(dev: usb.core.Device) -> dict[str, str]:
+    """The stored crash's summary (DM_REQ_COREDUMP): state none / ok / corrupt / no-partition and,
+    for a dump, task, pc, bt, reason, elf_sha, size; {} from a firmware without it."""
+    try:
+        raw = bytes(dev.ctrl_transfer(REQ_IN, COREDUMP, 0, 0, 512)).decode(
+            errors="replace"
+        )
+    except usb.core.USBError:
+        return {}
+    return dict(line.split("=", 1) for line in raw.splitlines() if "=" in line)
+
+
+def toolchain_tool(name: str) -> str | None:
+    """An ESP-IDF toolchain binary (xtensa-esp32s3-elf-<name>), newest first, or None."""
+    found = sorted(
+        Path.home().glob(
+            f".espressif/tools/xtensa-esp-elf/*/xtensa-esp-elf/bin/xtensa-esp32s3-elf-{name}"
+        )
+    )
+    return str(found[-1]) if found else None
+
+
+def symbolize(elf: Path, addrs: list[int]) -> list[str]:
+    """'function at file:line' per address: addr2line from ESP-IDF's toolchain when installed,
+    else the function from the ELF's symbol table (pyelftools)."""
+    a2l = toolchain_tool("addr2line")
+    if a2l:
+        r = subprocess.run(
+            [a2l, "-pfiaC", "-e", str(elf)] + [f"0x{a:08x}" for a in addrs],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        lines = r.stdout.splitlines()
+        if r.returncode == 0 and len(lines) == len(addrs):
+            return [ln.split(": ", 1)[-1] for ln in lines]
+    from elftools.elf.elffile import ELFFile  # only this command needs it
+    from elftools.elf.sections import SymbolTableSection
+
+    funcs: list[tuple[int, int, str]] = []
+    with open(elf, "rb") as f:
+        tab = ELFFile(f).get_section_by_name(".symtab")
+        for sym in tab.iter_symbols() if isinstance(tab, SymbolTableSection) else []:
+            if sym["st_info"]["type"] == "STT_FUNC" and sym["st_value"]:
+                funcs.append((sym["st_value"], sym["st_size"], sym.name))
+    out = []
+    for a in addrs:
+        hit = next(
+            (f"{n}+0x{a - v:x}" for v, size, n in funcs if v <= a < v + max(size, 1)),
+            "??",
+        )
+        out.append(hit)
+    return out
+
+
+def coredump_elf(info: dict[str, str], given: str | None, version: str) -> Path | None:
+    """The app ELF of the crashed firmware: --elf, else this tree's build, else the GitHub release
+    of the running version — each only when its SHA-256 starts with the dump's elf_sha."""
+    sha = info.get("elf_sha", "")
+
+    def matches(p: Path) -> bool:
+        return p.is_file() and hashlib.sha256(p.read_bytes()).hexdigest().startswith(
+            sha
+        )
+
+    if given:
+        p = Path(given)
+        if not matches(p):
+            print(
+                f"warning: {p} is not the crashed firmware's ELF (sha {sha}…)",
+                file=sys.stderr,
+            )
+        return p
+    local = Path(__file__).resolve().parent.parent / "build" / f"{PROJECT}.elf"
+    if sha and matches(local):
+        return local
+    if sha and version_key(version) and "-" not in version:
+        cache = Path(tempfile.gettempdir()) / f"{PROJECT}-{version}.elf"
+        with contextlib.suppress(OSError, ValueError, KeyError):
+            if not cache.is_file():
+                rel = json.loads(
+                    http_get(RELEASES.replace("/latest", f"/tags/{version}"))
+                )
+                url = next(
+                    a["browser_download_url"]
+                    for a in rel["assets"]
+                    if a["name"].endswith(".elf")
+                )
+                cache.write_bytes(http_get(url))
+            if matches(cache):
+                return cache
+    return None
+
+
+def coredump(dev: usb.core.Device, args: argparse.Namespace) -> int:
+    if args.crash_test:
+        serial = dev.serial_number or ""
+        with contextlib.suppress(usb.core.USBError):
+            dev.ctrl_transfer(REQ_IN, COREDUMP, 2, 0xC0DE, 512)
+        print("crash test: the Mate aborts and writes a core dump …")
+        usb.util.dispose_resources(dev)
+        time.sleep(3)
+        wait_for_mate(serial)
+        devs = find_all(serial)
+        if len(devs) != 1:
+            sys.exit("ERROR: the Mate did not come back")
+        dev = devs[0]
+    info = {}
+    for _ in range(40):  # right after a boot the firmware is still reading the dump
+        info = coredump_info(dev)
+        if info:
+            break
+        time.sleep(0.25)
+    state = info.get("state", "")
+    if not info:
+        sys.exit("ERROR: this firmware does not keep core dumps (older than v0.3.0)")
+    if state == "no-partition":
+        sys.exit(
+            "no coredump partition: this Mate's partition table predates it — install a release once "
+            "through the ROM bootloader (README, Install a release); USB updates keep the old table"
+        )
+    if state == "none":
+        print("no crash stored")
+        return 0
+    print(f"core dump: {state}, {info.get('size', '?')} B")
+    if state == "ok":
+        reason = info.get("reason") or "?"
+        print(f"crash in task {info.get('task', '?')!r}: {reason}")
+        addrs = [int(x, 16) for x in info.get("bt", "").split()]
+        elf = coredump_elf(
+            info,
+            args.elf,
+            bytes(dev.ctrl_transfer(REQ_IN, GET_VERSION, 0, 0, 64)).decode(),
+        )
+        names = symbolize(elf, addrs) if elf and addrs else ["" for _ in addrs]
+        print(
+            f"backtrace{' (corrupted after this)' if info.get('bt_corrupted') == '1' else ''}:"
+        )
+        for a, n in zip(addrs, names, strict=True):
+            print(f"  0x{a:08x}  {n}")
+        if not elf:
+            print(
+                f"(no ELF with SHA {info.get('elf_sha', '?')}…: pass --elf build/{PROJECT}.elf of that build)",
+                file=sys.stderr,
+            )
+    if args.output:
+        size = int(info.get("size", "0"))
+        data = bytearray()
+        while len(data) < size:
+            off = len(data)
+            data += bytes(
+                dev.ctrl_transfer(
+                    REQ_IN,
+                    COREDUMP_READ,
+                    off & 0xFFFF,
+                    off >> 16,
+                    min(4096, size - off),
+                )
+            )
+        Path(args.output).write_bytes(data)
+        print(
+            f"{args.output}: {len(data)} B — esp-coredump info_corefile --core-format raw -c {args.output} <app.elf>"
+        )
+    if args.erase:
+        dev.ctrl_transfer(REQ_IN, COREDUMP, 1, 0, 512)
+        for _ in range(40):
+            time.sleep(0.25)
+            if coredump_info(dev).get("state") == "none":
+                print("erased")
+                break
+    return 0
+
+
 def web_status(dev: usb.core.Device) -> dict:
     """/api/status for the Web UI, assembled from USB vendor requests."""
     raw = bytes(dev.ctrl_transfer(REQ_IN, GET_STATUS, 0, 0, 64))
@@ -1237,6 +1412,7 @@ def web_status(dev: usb.core.Device) -> dict:
             ],
             str(r),
         ),
+        "coredump": coredump_info(dev).get("state", ""),
         "backlight": bytes(dev.ctrl_transfer(REQ_IN, BACKLIGHT, 0, 0, 1))[0],
         "corner_r": int.from_bytes(
             bytes(dev.ctrl_transfer(REQ_IN, GET_CORNER, 0, 0, 2)), "little"
@@ -1744,6 +1920,19 @@ def main() -> int:
     wb.add_argument(
         "--bind", default="127.0.0.1", help="address (default localhost only)"
     )
+    cd = sub.add_parser("coredump", help="the last crash: summary, backtrace, the dump")
+    cd.add_argument(
+        "-o", "--output", help="save the raw dump (esp-coredump, --core-format raw)"
+    )
+    cd.add_argument(
+        "--elf", help="the crashed build's app ELF (default: found by its SHA)"
+    )
+    cd.add_argument(
+        "--erase", action="store_true", help="erase the stored dump afterwards"
+    )
+    cd.add_argument(
+        "--crash-test", action="store_true", help="crash the Mate on purpose first"
+    )
     up = sub.add_parser("update", help="firmware update over USB (latest release)")
     up.add_argument("source", nargs="?", help="a release .zip or an app .bin instead")
     up.add_argument("--check", action="store_true", help="only compare the versions")
@@ -1782,6 +1971,8 @@ def main() -> int:
             time.sleep(args.watch)
     elif cmd == "update":
         return update(dev, args)
+    elif cmd == "coredump":
+        return coredump(dev, args)
     elif cmd == "version":
         print(bytes(dev.ctrl_transfer(REQ_IN, GET_VERSION, 0, 0, 64)).decode())
     elif cmd == "diag":
@@ -1791,6 +1982,8 @@ def main() -> int:
         print(
             f"last reset: {RESET_REASONS.get(reason, reason)}  breadcrumb: 0x{crumb:08x}"
         )
+        if coredump_info(dev).get("state") in ("ok", "corrupt"):
+            print("a crash core dump is stored: dmctl coredump")
     elif cmd == "io":
         return io(dev, args)
     elif cmd == "la":

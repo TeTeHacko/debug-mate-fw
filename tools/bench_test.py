@@ -30,6 +30,7 @@ Parts (each PASS / FAIL with what it saw; the exit code is the number of failure
   web            dmctl web: /api/status, /api/update, setting the emulated device
   ota            the build (build/debug-mate-fw.bin) over USB twice; a corrupted image and a
                  merged one refused, the Mate still runs
+  coredump       a crash on purpose: the dump's reason and backtrace (symbolized), then erased
   rollback       (--rollback OLD.zip, a release before the USB update) installed over USB, the
                  Mate reset through the ROM: it goes back (esptool via uv)
   soak           (--soak MIN) the device emulated and read for MIN minutes: no reset, heap,
@@ -406,6 +407,11 @@ def t_probe(b: Bench, a: argparse.Namespace) -> str:
 
 
 def t_la(b: Bench, a: argparse.Namespace) -> str:
+    if (
+        sniff_counts(b.live())[0] < 0
+    ):  # not in an I2C mode: no exerciser traffic to trigger on
+        b.exerciser()
+        dm.port_info(b.dev, "i2c", role="sniff")
     st = dm.la_status(b.dev, "start", 50)
     for _ in range(60):
         st = dm.la_status(b.dev)
@@ -530,6 +536,25 @@ def t_ota(b: Bench, a: argparse.Namespace) -> str:
     return f"{version} twice ({times[0]:.0f} s, {times[1]:.0f} s incl. reboot), corrupted refused"
 
 
+def t_coredump(b: Bench, a: argparse.Namespace) -> str:
+    r = subprocess.run(
+        DMCTL + ["coredump", "--crash-test", "--erase"],
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )
+    out = r.stdout + r.stderr
+    b.refind()
+    check("crash test (dmctl coredump --crash-test)" in out, out[-300:])
+    check("coredump_task" in out, "the backtrace did not reach coredump_task")
+    check(
+        "erased" in out and dm.coredump_info(b.dev).get("state") == "none", "not erased"
+    )
+    size = re.search(r"core dump: ok, (\d+) B", out)
+    return f"crash test: {size[1] if size else '?'} B dump, backtrace decoded, erased"
+
+
 def rom_reset(b: Bench) -> None:
     """The Mate into the ROM and out with a watchdog reset (a real reset: the bootloader decides)."""
     mac = (b.dev.serial_number or "").upper()
@@ -638,6 +663,7 @@ PARTS: list[tuple[str, Callable[[Bench, argparse.Namespace], str]]] = [
     ("screen", t_screen),
     ("web", t_web),
     ("ota", t_ota),
+    ("coredump", t_coredump),
     ("rollback", t_rollback),
     ("soak", t_soak),
 ]

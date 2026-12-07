@@ -154,7 +154,9 @@ resets before that, the bootloader goes back to the previous one (with the bootl
 newer — installed by the esptool route below). Installing an older release than v0.3.0 this way
 works too, but as it does not confirm itself the Mate goes back at its next reset.
 
-The first install, a bootloader update or a Mate that does not start goes through the ROM bootloader.
+The first install, a bootloader update, a new partition table (v0.3.0 adds the `coredump`
+partition: install it once this way, the settings stay) or a Mate that does not start goes through
+the ROM bootloader.
 Every [release](https://github.com/TeTeHacko/debug-mate-fw/releases) carries the firmware of its tag,
 built with the pinned ESP-IDF (with `SHA256SUMS`):
 
@@ -162,6 +164,7 @@ built with the pinned ESP-IDF (with `SHA256SUMS`):
 |---|---|
 | `debug-mate-fw-<tag>.zip` | bootloader, partition table, otadata and app with their `flash_args`: an update that **keeps the settings** (backlight, display corners, port mode) |
 | `debug-mate-fw-<tag>-merged.bin` | one image for address 0x0: a clean install, **erases the settings** |
+| `debug-mate-fw-<tag>.elf` | the app's ELF: `dmctl.py coredump` decodes a crash of this release with it (it fetches it itself) |
 
 Neither touches the calibration EEPROM. Enter the ROM bootloader first: over the stock firmware
 hold **BOOT** while connecting USB; with this firmware running `tools/dmctl.py bootloader` does it.
@@ -206,6 +209,7 @@ tools/dmctl.py board / pins --watch      # the board in the XIAO socket, its pin
 tools/dmctl.py tui                       # full-screen terminal UI: power, graph, UART log + console
 tools/dmctl.py web                       # Web UI on http://localhost:8080/
 tools/dmctl.py update [--check]          # firmware update over USB from the latest release
+tools/dmctl.py coredump                  # the last crash: reason, task and backtrace (a core dump in flash)
 tools/dmctl.py --help                    # everything else
 ```
 

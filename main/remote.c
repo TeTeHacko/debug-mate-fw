@@ -13,6 +13,7 @@
 #include "power.h"
 #include "remote.h"
 #include "ina228.h"
+#include "coredump.h"
 #include "ota.h"
 #include "stream.h"
 #include "esp_system.h"
@@ -265,6 +266,22 @@ bool tud_vendor_control_xfer_cb(uint8_t rhport, uint8_t stage, tusb_control_requ
             ota_abort();
         }
         return reply(rhport, req, s_buf, ota_status(s_buf));
+    case DM_REQ_COREDUMP:
+        if (req->wValue == 1) {
+            coredump_erase();
+        } else if (req->wValue == 2 && req->wIndex == 0xC0DE) {
+            coredump_crash_test();
+        }
+        return reply(rhport, req, s_buf, coredump_info((char *)s_buf, sizeof s_buf));
+    case DM_REQ_COREDUMP_READ: {
+        static uint8_t chunk[4096];
+        size_t n = coredump_read((uint32_t)req->wValue | (uint32_t)req->wIndex << 16, chunk,
+                                 req->wLength < sizeof chunk ? req->wLength : sizeof chunk);
+        if (n == 0) {
+            return false;
+        }
+        return tud_control_xfer(rhport, req, chunk, (uint16_t)n);
+    }
     case DM_REQ_DIAG: {
         uint32_t d[2] = {(uint32_t)esp_reset_reason(), port_breadcrumb};
         memcpy(s_buf, d, sizeof d);

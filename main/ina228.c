@@ -5,6 +5,8 @@
 #include "driver/i2c_master.h"
 #include "esp_check.h"
 #include "esp_log.h"
+#include "esp_timer.h"
+#include "hal/i2c_ll.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
@@ -31,9 +33,12 @@ static const struct {
 static i2c_master_bus_handle_t s_bus;
 static i2c_master_dev_handle_t s_dev;
 /* s_dev is replaced by ina228_init() (sampler task, after persistent I2C errors) while
- * ina228_read_raw() may run in the TinyUSB task: both hold this lock around s_dev. The sampler's
- * own hot-path reads run in the same task as ina228_init() and need no lock. */
+ * ina228_read_raw() may run in the TinyUSB task: both hold this lock around the bus. The sampler's
+ * own hot-path reads run in the same task as ina228_init(); against ina228_read_raw() they take
+ * the lock too (both drive the controller directly, see read_poll). */
 static SemaphoreHandle_t s_dev_lock;
+
+static esp_err_t read_locked(uint8_t reg, uint8_t *b, size_t n);
 
 static esp_err_t write16(uint8_t reg, uint16_t v)
 {
@@ -52,11 +57,68 @@ static esp_err_t read16(uint8_t reg, uint16_t *v)
 
 esp_err_t ina228_read_raw(uint8_t reg, uint8_t *buf, size_t n)
 {
-    if (s_dev_lock == NULL || n == 0 || n > 3 || xSemaphoreTake(s_dev_lock, pdMS_TO_TICKS(50)) != pdTRUE) {
+    if (n == 0 || n > 3) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    return read_locked(reg, buf, n);
+}
+
+/* A register read by driving I2C1's command list and polling for its end: ~71 µs for 3 bytes at
+ * 1 MHz against ~182 µs through i2c_master_transmit_receive (its interrupt, semaphore and task
+ * switches), and far less sensitive to the MSPI traffic of the port sampler. The IDF driver
+ * still set the bus up (pins, timing for this device in ina228_init); its interrupt is masked here
+ * and stays masked — after init it is not used for transfers any more. */
+static esp_err_t read_poll(uint8_t reg, uint8_t *b, size_t n)
+{
+    i2c_dev_t *hw = &I2C1;
+    i2c_ll_disable_intr_mask(hw, I2C_LL_INTR_MASK);
+    i2c_ll_clear_intr_mask(hw, I2C_LL_INTR_MASK);
+    i2c_ll_txfifo_rst(hw);
+    i2c_ll_rxfifo_rst(hw);
+    const uint8_t tx[3] = {INA_ADDR << 1, reg, INA_ADDR << 1 | 1};
+    i2c_ll_write_txfifo(hw, tx, sizeof tx);
+    const i2c_ll_hw_cmd_t cmd[] = {
+        {.op_code = I2C_LL_CMD_RESTART},
+        {.op_code = I2C_LL_CMD_WRITE, .byte_num = 2, .ack_en = 1},
+        {.op_code = I2C_LL_CMD_RESTART},
+        {.op_code = I2C_LL_CMD_WRITE, .byte_num = 1, .ack_en = 1},
+        {.op_code = I2C_LL_CMD_READ, .byte_num = (uint32_t)(n - 1), .ack_val = 0},
+        {.op_code = I2C_LL_CMD_READ, .byte_num = 1, .ack_val = 1},
+        {.op_code = I2C_LL_CMD_STOP},
+    };
+    int k = 0;
+    for (size_t i = 0; i < sizeof cmd / sizeof cmd[0]; i++) {
+        if (cmd[i].op_code == I2C_LL_CMD_READ && cmd[i].byte_num == 0) {
+            continue; /* a 1-byte read: only the NACKed one */
+        }
+        i2c_ll_master_write_cmd_reg(hw, cmd[i], k++);
+    }
+    i2c_ll_update(hw);
+    i2c_ll_start_trans(hw);
+    const uint32_t done = I2C_TRANS_COMPLETE_INT_RAW | I2C_NACK_INT_RAW | I2C_TIME_OUT_INT_RAW |
+                          I2C_ARBITRATION_LOST_INT_RAW;
+    int64_t t0 = esp_timer_get_time();
+    uint32_t st;
+    while (!((st = hw->int_raw.val) & done)) {
+        if (esp_timer_get_time() - t0 > 2000) {
+            i2c_ll_master_fsm_rst(hw);
+            return ESP_ERR_TIMEOUT;
+        }
+    }
+    if (!(st & I2C_TRANS_COMPLETE_INT_RAW)) {
+        i2c_ll_master_fsm_rst(hw);
+        return ESP_FAIL;
+    }
+    i2c_ll_read_rxfifo(hw, b, (uint8_t)n);
+    return ESP_OK;
+}
+
+static esp_err_t read_locked(uint8_t reg, uint8_t *b, size_t n)
+{
+    if (s_dev_lock == NULL || xSemaphoreTake(s_dev_lock, pdMS_TO_TICKS(50)) != pdTRUE) {
         return ESP_ERR_INVALID_STATE;
     }
-    esp_err_t err = s_dev ? i2c_master_transmit_receive(s_dev, &reg, 1, buf, n, I2C_TIMEOUT_MS)
-                          : ESP_ERR_INVALID_STATE;
+    esp_err_t err = s_dev ? read_poll(reg, b, n) : ESP_ERR_INVALID_STATE;
     xSemaphoreGive(s_dev_lock);
     return err;
 }
@@ -65,9 +127,19 @@ esp_err_t ina228_read_raw(uint8_t reg, uint8_t *buf, size_t n)
 esp_err_t ina228_read24(uint8_t reg, uint32_t *raw)
 {
     uint8_t b[3];
-    esp_err_t err = i2c_master_transmit_receive(s_dev, &reg, 1, b, 3, I2C_TIMEOUT_MS);
+    esp_err_t err = read_locked(reg, b, 3);
     if (err == ESP_OK) {
         *raw = (uint32_t)b[0] << 16 | (uint32_t)b[1] << 8 | b[2];
+    }
+    return err;
+}
+
+esp_err_t ina228_read16_fast(uint8_t reg, uint16_t *v)
+{
+    uint8_t b[2];
+    esp_err_t err = read_locked(reg, b, 2);
+    if (err == ESP_OK) {
+        *v = (uint16_t)(b[0] << 8 | b[1]);
     }
     return err;
 }

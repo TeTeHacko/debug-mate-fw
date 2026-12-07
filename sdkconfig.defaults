@@ -47,3 +47,8 @@ CONFIG_LV_TXT_BREAK_CHARS=" ,;:-_)]}"
 # Firmware update over USB (main/ota.c): a new image that resets before the USB host enumerates
 # it goes back to the previous one (takes effect with a bootloader built with this option).
 CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE=y
+
+# Core dump of a crash into the coredump partition (ELF: tasks, stacks, registers, panic reason);
+# dmctl coredump fetches it over USB and decodes the backtrace (main/coredump.c).
+CONFIG_ESP_COREDUMP_ENABLE_TO_FLASH=y
+CONFIG_APP_RETRIEVE_LEN_ELF_SHA=16

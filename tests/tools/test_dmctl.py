@@ -125,6 +125,8 @@ class FakeMate:
             return bytes([w_value or 100])
         if req == d.DIAG:
             return struct.pack("<II", 4, 0xB6)  # a panic, in the sniffer's decoding
+        if req == d.COREDUMP:
+            return getattr(self, "coredump", b"state=none\n")
         if req == d.GET_CORNER:
             return (80).to_bytes(2, "little")
         if req == d.GET_LOG:
@@ -224,6 +226,29 @@ class Update(unittest.TestCase):
             self.assertRaises(dmctl.UpdateError),
         ):
             dmctl.release_image(rel)
+
+    def test_coredump_info(self) -> None:
+        mate = FakeMate()
+        self.assertEqual(dmctl.coredump_info(mate), {"state": "none"})
+        mate.coredump = (
+            b"state=ok\nsize=52312\ntask=TinyUSB\npc=0x4037a1b2\nbt=0x4037a1af 0x42013f00\n"
+            b"bt_corrupted=0\ncause=0\nvaddr=0x00000000\nelf_sha=0123456789abcdef\n"
+            b"reason=abort() was called at PC 0x42013f00 on core 1\n"
+        )
+        info = dmctl.coredump_info(mate)
+        self.assertEqual(info["task"], "TinyUSB")
+        self.assertEqual(info["bt"].split(), ["0x4037a1af", "0x42013f00"])
+        self.assertEqual(
+            info["reason"], "abort() was called at PC 0x42013f00 on core 1"
+        )
+
+        class Old(FakeMate):
+            def ctrl_transfer(self, req_type, req, *a, **kw):
+                if req == dmctl.COREDUMP:
+                    raise usb.core.USBError("STALL")
+                return super().ctrl_transfer(req_type, req, *a, **kw)
+
+        self.assertEqual(dmctl.coredump_info(Old()), {})
 
     def test_emu_now(self) -> None:
         self.assertEqual(

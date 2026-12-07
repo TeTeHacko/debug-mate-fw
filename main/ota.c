@@ -141,7 +141,8 @@ static void ota_task(void *arg)
 void ota_start(void)
 {
     dm_ota_init(&s_o);
-    xTaskCreatePinnedToCore(ota_task, "ota", 4096, NULL, 3, &s_task, 1);
+    /* core 0: next to the INA228 sampler (core 1, ~65 % busy) an update took 16 s instead of 11 */
+    xTaskCreatePinnedToCore(ota_task, "ota", 4096, NULL, 3, &s_task, 0);
 }
 
 size_t ota_status(uint8_t out[DM_OTA_STATUS_SIZE])
