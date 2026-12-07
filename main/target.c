@@ -117,20 +117,29 @@ static bool mem32(uint32_t addr, uint32_t *v)
 }
 
 /* Up to 15 words from addr (one 64-byte DAP packet) into out. */
+/* TAR auto-increment is only guaranteed within a 1 KB block (ADIv5): a read across a 1 KB boundary
+ * wrapped back to its start — the UF2 bootloader version at 0xFBFEC read as "0.11.k". */
 static bool mem_block(uint32_t addr, uint8_t *out, uint16_t words)
 {
-    if (!ap_w(0x04, addr)) {
-        return false;
+    while (words) {
+        uint16_t n = (uint16_t)((0x400u - (addr & 0x3FFu)) / 4u);
+        n = n < words ? n : words;
+        if (!ap_w(0x04, addr)) {
+            return false;
+        }
+        q[0] = ID_DAP_TransferBlock;
+        q[1] = 0;
+        q[2] = (uint8_t)n;
+        q[3] = (uint8_t)(n >> 8);
+        q[4] = DAP_TRANSFER_APnDP | DAP_TRANSFER_RnW | 0x0C; /* DRW */
+        if (!cmd() || (a[1] | a[2] << 8) != n || (a[3] & 0x07) != DAP_TRANSFER_OK) {
+            return false;
+        }
+        memcpy(out, a + 4, n * 4u);
+        out += n * 4u;
+        addr += n * 4u;
+        words -= n;
     }
-    q[0] = ID_DAP_TransferBlock;
-    q[1] = 0;
-    q[2] = (uint8_t)words;
-    q[3] = 0;
-    q[4] = DAP_TRANSFER_APnDP | DAP_TRANSFER_RnW | 0x0C; /* DRW */
-    if (!cmd() || (a[1] | a[2] << 8) != words || (a[3] & 0x07) != DAP_TRANSFER_OK) {
-        return false;
-    }
-    memcpy(out, a + 4, words * 4u);
     return true;
 }
 
