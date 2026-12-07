@@ -112,8 +112,8 @@ an I2C START, with the 16 ms before the trigger.
 - `dmctl.py la --trigger start --ms 50 -o cap.vcd --i2c` (the VCD opens in PulseView / GTKWave).
 - TUI: `/la [edge|start|now]` writes `la-HHMMSS.vcd` and lists the I2C transactions.
 
-The sampler works in 16 ms blocks with a short gap between them (red marks in the Web UI); a
-transaction crossing one is not decoded.
+The sampling is continuous (no gaps): samples are only lost when the Mate falls a quarter of a
+second behind (a busy CPU), and the I2C devices view then says how often ("overruns").
 
 ## The board in the XIAO socket
 

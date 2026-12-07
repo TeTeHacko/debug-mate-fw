@@ -69,8 +69,10 @@ BOOT and connect USB. **Beware:** `esptool --after hard-reset` leaves the S3 in 
 never leaves it, a click acts or goes deeper, a long press goes one level up — keep it for every new page.
 
 **Port modes** (`main/port.c`, user guide `docs/USAGE.md`): the bridge pins IO43/IO44 are the UART, I2C (master —
-bit-banged, Grove only; sniff; an emulated device) or IO. Peripherals they borrow: SPI3 (the sniffer: dual-line read
-with no pads, its two inputs from the bus pins through the GPIO matrix), I2C0 (the emulated device; free after
+bit-banged, Grove only; sniff; an emulated device) or IO. Peripherals they borrow: LCD_CAM + a GDMA channel (the sampler
+of the sniffer and the logic analyzer: a camera that never ends a frame, its D0/D1 inputs from the bus pins through the
+GPIO matrix, no pads; continuous into a 1 MB PSRAM ring; PCLK from LEDC timer 1 / channel 1 looped back through the NC
+pad IO46, VSYNC from the NC pad IO45 — a strapping pin, so it stays low), I2C0 (the emulated device; free after
 calib.c read the EEPROM at boot — the EEPROM's IO1/IO2 are never touched), two PCNT units (IO levels), RMT RX (DHT,
 ultrasonic). Edge interrupts cannot sniff I2C (critical sections mask them). The ESP32-S3 I2C slave preloads the byte
 after the last one read: an emulated answer must be exactly as long as the read (`dm_i2cemu_tx_len`).

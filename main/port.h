@@ -33,6 +33,8 @@ int port_emu_kind(void);
 /* The Mate's internal pull-ups (~45 kΩ) on the bridge pins: only on the XIAO port in I2C / IO (the
  * Grove side has 10 kΩ to 5 V). For a target bus whose own pull-ups are weak or missing. */
 void port_set_pullups(bool on);
+/* The bridge pins' sampler is running (the sniffer or the logic analyzer). */
+bool port_sampling(void);
 bool port_get_pullups(void);
 
 /* Logic analyzer on the port's two pins (any mode): arm a capture (dm_la_trigger_t; bytes of

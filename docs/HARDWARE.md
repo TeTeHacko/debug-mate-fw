@@ -33,8 +33,8 @@ The path is direct: ESP32-S3 pin → **0R resistor** → net → pogo/pad connec
 | IO41 (label `JTAG/TDI`) | `XIAO_3V3/MTCK` | R44 0R | yes (net name read from the schematic; what is physically on the XIAO pad is unverified) | p. 6 |
 | IO42 (label `JTAG/TMS`) | `XIAO_BOOT/MTMS` | R45 0R | yes (as above) | p. 6 |
 | **IO47** | `XIAO_RST/EN` – **target nRESET**, directly without a resistor | — | yes | p. 5 pin 37 (`SOC_IO47_XIAO_RST/EN`), p. 6 J21 pin 2, J2 pin 6 |
-| IO45 | not connected (NC cross on the pin) | — | yes | p. 5 U4 |
-| IO46 | not connected (NC cross) | — | yes | p. 5 U4 |
+| IO45 | not connected (NC cross on the pin); this firmware: the port sampler's VSYNC (kept low — a strapping pin, VDD_SPI) | — | yes | p. 5 U4 |
+| IO46 | not connected (NC cross); this firmware: the port sampler's 4 MHz PCLK loop (LEDC out → LCD_CAM in) | — | yes | p. 5 U4 |
 
 Target connectors: J21 (6-pin): 1 SWDIO, 2 RST/EN (IO47), 3 BOOT/MTMS (IO42), 4 `XIAO_3V3/MTCK` (IO41), 5 GND (routed to net XIAO_5V−), 6 SWDCLK. The same is brought out on J2 pins 5–7 (SWDIO, RST/EN, BOOT/MTMS) and J5 pins 5–7 (GND, SWDCLK, MTCK). The mapping to specific XIAO pads (D-pins/bottom pads) is **unverified** from the schematic.
 Note: the signals are named JTAG vs SWD (ESP32-S3 pins MTDO/MTCK/MTDI/MTMS); for an SWD target the ones actually used are SWDIO (IO40), SWCLK (IO39), nRESET (IO47). TDI/TDO for a JTAG target: TDI=IO41, TMS=IO42 according to the ESP32 labels; **TDO does not exist as a separate net** (IO40 is either SWDIO or TDO, not both).
@@ -148,7 +148,7 @@ Not done (2026-12-06): the pin is practically unreachable with a soldering iron.
 
 | Item | Finding | Verified | Source |
 |---|---|---|---|
-| Free GPIOs | **IO45, IO46** (NC), **IO13** (only the label `LCD/TE`, not connected on J3). IO33–IO37 taken by OPI PSRAM, IO26–IO32 by flash | yes | p. 5 U4, p. 6 J3 |
+| Free GPIOs | **IO45, IO46** (NC; used internally by the port sampler, see above), **IO13** (only the label `LCD/TE`, not connected on J3). IO33–IO37 taken by OPI PSRAM, IO26–IO32 by flash | yes | p. 5 U4, p. 6 J3 |
 | IO assignment (summary) | 0 BOOT; 1/2 EEPROM I2C0; 3/4 INA228 I2C1; 5 Bias voltage (analog); 6 INA228 ALERT; 7/8/9 595 SHCP/STCP/DATA; 10/11/12/14 LCD CS/MOSI/SCK/DC; 15/16 2MOS/1MOS (inputs); 17/18 encoder B/A; 19/20 USB; 21 LCD RST; 38 LCD BL; 39/40/41/42 SWDCLK/SWDIO/MTCK/MTMS; 43/44 UART0; 47 target nRESET; 48 UART mux | yes | p. 5 |
 | Voltages | Logic 3V3 (buck U3 SGM61030, 3.32 V, max 3 A); 5 V from USB-C; analog part ADC_3V3 ≈ 3.33 V and −2 V (LM27762). The target XIAO uses 3V3 logic (direct connection without a level shifter) | yes | p. 5, 7 |
 | Test points | TP1 (+3V3), TP7 (VBUS), TP4 (RUN), TP26 (EEPROM WP), TP27/TP28/TP15/TP17/TP47 (LCD), TP20–22 (595), TP30–TP37, TP42, TP43 (analog part), TP9/TP23/TP24/TP25 (XIAO_5V±, VBUS) | yes | p. 5–7 |

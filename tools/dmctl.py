@@ -784,8 +784,9 @@ def la_vcd(samples: list[int], rate: int, names: tuple[str, str]) -> str:
 def la_i2c(
     samples: list[int], rate: int, block_samples: int
 ) -> list[tuple[float, str]]:
-    """I2C transactions in a capture (pin 1 = SCL, pin 2 = SDA): (time in µs, text). A block
-    boundary (the sampler's gap) drops a transaction in flight, like the firmware's sniffer."""
+    """I2C transactions in a capture (pin 1 = SCL, pin 2 = SDA): (time in µs, text). With
+    `block_samples`, a block boundary drops a transaction in flight (captures of firmware
+    before v0.2.0 had a gap there); 0 = continuous."""
     out: list[tuple[float, str]] = []
     prev, active, bits, byte, addr_phase, txt, t0 = 3, False, 0, 0, True, "", 0.0
     for i, cur in enumerate(samples):
@@ -839,14 +840,13 @@ def la(dev: usb.core.Device, args: argparse.Namespace) -> int:
     rate = st["rate"]
     print(
         f"{len(samples)} samples at {rate / 1e6:g} MS/s = {len(samples) / rate * 1e3:.1f} ms, "
-        f"trigger at {st['trig'] / rate * 1e6:.1f} µs; {p['port']} {names[0]} / {names[1]}; "
-        f"a short gap every {st['block'] * 4 / rate * 1e3:g} ms"
+        f"trigger at {st['trig'] / rate * 1e6:.1f} µs; {p['port']} {names[0]} / {names[1]}"
     )
     if args.output:
         Path(args.output).write_text(la_vcd(samples, rate, names))
         print(f"→ {args.output} (PulseView: File → Import Value Change Dump)")
     if args.i2c:
-        for t, text in la_i2c(samples, rate, st["block"] * 4):
+        for t, text in la_i2c(samples, rate, 0):
             print(f"{t / 1000:10.3f} ms  {text}")
     return 0
 

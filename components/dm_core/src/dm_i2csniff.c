@@ -110,6 +110,16 @@ void dm_i2csniff_feed(dm_i2csniff_t *s, const uint8_t *buf, size_t n, void (*emi
     char line[DM_I2CSNIFF_LINE + 8];
     uint8_t prev = s->prev;
     for (size_t i = 0; i < n; i++) {
+        if (((uintptr_t)(buf + i) & 3) == 0) { /* no edge in 16 samples at a time (an idle bus) */
+            const uint32_t same = (uint32_t)(prev * 0x55) * 0x01010101u;
+            while (i + 4 <= n && *(const uint32_t *)(const void *)(buf + i) == same) {
+                s->t += 16;
+                i += 4;
+            }
+            if (i >= n) {
+                break;
+            }
+        }
         uint8_t b = buf[i];
         if (b == (uint8_t)(prev * 0x55)) {
             s->t += 4;

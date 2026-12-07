@@ -50,7 +50,28 @@ void dm_uartrx_feed(dm_uartrx_t *u, const uint8_t *buf, size_t n, void (*emit)(c
                     void *ctx)
 {
     const uint8_t idle = u->shift ? 0xAA : 0x55; /* the line high in all four samples */
+    const uint32_t idle4 = idle * 0x01010101u;
+    const uint32_t spb = u->spb_q8 >> 8;
     for (size_t i = 0; i < n; i++) {
+        /* a quiet stretch (the line high, or held low, as before), 16 samples at a time */
+        if (!u->active && ((uintptr_t)(buf + i) & 3) == 0) {
+            const uint32_t want = u->prev ? idle4 : 0;
+            while (i + 4 <= n) {
+                uint32_t w = *(const uint32_t *)(const void *)(buf + i);
+                if ((w & idle4) != want) {
+                    break;
+                }
+                u->idle += 16;
+                i += 4;
+            }
+            if (u->idle >= spb * 20) {
+                u->len = 0; /* a long pause or break: whatever comes next is a new line */
+                u->bad = false;
+            }
+            if (i >= n) {
+                break;
+            }
+        }
         uint8_t b = buf[i];
         if (!u->active) {
             uint8_t lv = b & idle;

@@ -198,7 +198,7 @@ function laUnpack(buf) {
   return s;
 }
 function laI2c(s, blockSamples) {
-  /* the same decoding as dmctl la --i2c: pin 1 SCL, pin 2 SDA; a block gap drops what is in flight */
+  /* the same decoding as dmctl la --i2c: pin 1 SCL, pin 2 SDA (blockSamples 0: the capture is continuous) */
   const out = []; let prev = 3, active = false, bits = 0, byte = 0, addr = true, txt = "", t0 = 0;
   for (let i = 0; i < s.length; i++) {
     const cur = s[i];
@@ -241,10 +241,8 @@ function laDraw() {
     }
     g.stroke();
   }
-  /* the sampler's gaps between blocks, and the trigger */
+  /* the trigger */
   const xOf = i => L + (i - a) / (b - a) * (W - L);
-  g.strokeStyle = "rgba(230,90,90,.6)";
-  for (let i = Math.ceil(a / la.block) * la.block; i < b; i += la.block) { g.beginPath(); g.moveTo(xOf(i), 24); g.lineTo(xOf(i), 132); g.stroke(); }
   if (la.trig >= a && la.trig < b) { g.strokeStyle = "#ace62f"; g.beginPath(); g.moveTo(xOf(la.trig), 20); g.lineTo(xOf(la.trig), 136); g.stroke(); }
   /* I2C above the lanes where there is room */
   if ($("lai2c").checked) {
@@ -258,7 +256,7 @@ function laDraw() {
   g.fillStyle = "#8a96a3";
   g.fillText(laFmt(a / la.rate), L, H - 4);
   const e = laFmt(b / la.rate); g.fillText(e, W - g.measureText(e).width - 2, H - 4);
-  $("lainfo").textContent = `${n} samples, ${laFmt(n / la.rate)} at ${la.rate / 1e6} MS/s · trigger at ${laFmt(la.trig / la.rate)} · ${la.i2c.length} I2C transactions · red = a short gap between the sampler's blocks · wheel = zoom, drag = move, double-click = all`;
+  $("lainfo").textContent = `${n} samples, ${laFmt(n / la.rate)} at ${la.rate / 1e6} MS/s · trigger at ${laFmt(la.trig / la.rate)} · ${la.i2c.length} I2C transactions · wheel = zoom, drag = move, double-click = all`;
 }
 let laBusy = false;
 async function laCapture() {
@@ -280,7 +278,7 @@ async function laCapture() {
     const s = laUnpack(await get("/api/la/data", "buf"));
     const P = st_port();
     const names = P.mode === "i2c" ? ["SCL", "SDA"] : P.port === "grove" ? ["pin 1", "pin 2"] : ["D6", "D7"];
-    la = {s, rate: st.rate, block: st.block * 4, trig: st.trig, names, i2c: laI2c(s, st.block * 4)};
+    la = {s, rate: st.rate, trig: st.trig, names, i2c: laI2c(s, 0)};
     if (!run) laView = [0, 1];
     laDraw();
   } catch (e) { $("lainfo").textContent = "failed: " + e; }

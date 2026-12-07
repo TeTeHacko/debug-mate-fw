@@ -17,6 +17,7 @@
  *    and on request (dmctl target).
  */
 #include "target.h"
+#include "port.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -185,6 +186,24 @@ static void swd_close(bool answered)
     cmd();
 }
 
+
+/* The probe's flash scans run in the DAP task (priority 10) for up to seconds. While the port's
+ * sampler runs (on the same core, lower priority, ~35 % of it) every 5 ms of SWD work is followed
+ * by 5 ms for the others: a scan without pauses made the sampler's DMA ring overrun (~0.4 s of
+ * samples lost). Without the sampler the probe runs at full speed. */
+static void probe_breathe(void)
+{
+    static int64_t last;
+    if (!port_sampling()) {
+        return;
+    }
+    int64_t now = esp_timer_get_time();
+    if (now - last > 5000) {
+        vTaskDelay(pdMS_TO_TICKS(5));
+        last = esp_timer_get_time();
+    }
+}
+
 static void probe_job(void *arg)
 {
     target_info_t *r = arg;
@@ -217,6 +236,7 @@ static void probe_job(void *arg)
                         interrupted = true;
                         break;
                     }
+                    probe_breathe();
                     if (!mem_block(addr, buf, sizeof buf / 4)) {
                         break;
                     }
@@ -239,6 +259,7 @@ static void probe_job(void *arg)
                         interrupted = true;
                         break;
                     }
+                    probe_breathe();
                     if (!mem_block(addr, buf, sizeof buf / 4)) {
                         break;
                     }

@@ -448,7 +448,7 @@ class DmTui(App):
             return
         name = time.strftime("la-%H%M%S.vcd")
         Path(name).write_text(dmctl.la_vcd(samples, st["rate"], ("pin1", "pin2")))
-        dec = dmctl.la_i2c(samples, st["rate"], st["block"] * 4)
+        dec = dmctl.la_i2c(samples, st["rate"], 0)
         self.call_from_thread(
             self.write_log,
             f"logic: {len(samples)} samples → {name}, {len(dec)} I2C transactions",

@@ -16,8 +16,8 @@
  *  - output on pin 1 (Grove): open drain — low is driven, high is the module side's pull-up.
  * Pins are only ever driven low (open drain): Grove's level shifter makes high itself.
  *
- * I2C sniff (both ports; on XIAO the target's own bus): both lines sampled at 4 MS/s by SPI3 in
- * dual-line read mode (below), decoded by dm_i2csniff; whole transactions go into the scrollback
+ * I2C sniff (both ports; on XIAO the target's own bus): both lines sampled continuously at 4 MS/s
+ * by the LCD_CAM peripheral (below), decoded by dm_i2csniff; whole transactions go into the scrollback
  * (the monitor, dmctl log). Edge interrupts could not do it: FreeRTOS critical sections mask
  * them, and most edges of a 100 kHz scan were lost.
  */
@@ -42,7 +42,14 @@
 #include "dm_power.h"
 #include "dm_swi2c.h"
 #include "driver/gpio.h"
-#include "driver/spi_master.h"
+#include "driver/ledc.h"
+#include "esp_cache.h"
+#include "esp_private/gdma.h"
+#include "esp_private/gdma_link.h"
+#include "esp_private/periph_ctrl.h"
+#include "hal/cam_ll.h"
+#include "soc/gpio_pins.h"
+#include "soc/lcd_cam_struct.h"
 #include "esp_attr.h"
 #include "esp_heap_caps.h"
 #include "esp_rom_gpio.h"
@@ -553,14 +560,24 @@ static void io_ultrasonic(void)
 
 /* ── I2C sniffer ──────────────────────────────────────────────────────── */
 
-/* Sampling: SPI3 as a dual-line (DIO) half-duplex reader at SN_HZ — every SPI clock reads both
- * bus lines at once, into DMA buffers, back to back. The SPI bus has no pads at all; only its two
- * data *inputs* are taken from the bus pins through the GPIO matrix, so nothing is ever driven
- * onto the target's bus. dm_i2csniff decodes
- * the samples (4 per byte: bit 1 = SDA = the SPI's Q line, bit 0 = SCL = its D line). */
+/* Sampling: the LCD_CAM peripheral as a camera that never ends a frame. Its data inputs D0 / D1
+ * take the bus pins through the GPIO matrix (no pads: nothing is ever driven onto the target's
+ * bus), D2-D7 and the enable inputs are constants, its pixel clock (SN_HZ) comes from LEDC through
+ * an unconnected pad (the camera samples PCLK with its own, faster clock: 40 MHz) and its VSYNC
+ * from another one (it records from a rising edge of VSYNC on). GDMA writes one byte per sample (bit 1 = SDA,
+ * bit 0 = SCL — dm_i2csniff's 2-bit sample) into a circular chain of PSRAM buffers with no CPU
+ * in between, so the samples are continuous; the only gap is the reader falling a whole ring
+ * behind (counted). Each finished buffer is packed 4 samples per byte into SN_BUF blocks.
+ * (Before: SPI3 transactions, losing several bits between every two of them; the S3's I2S PDM RX
+ * reads only line 0 in raw mode.) */
 #define SN_HZ 4000000
-#define SN_BUF 16384 /* bytes per DMA transaction: 64 k samples = 16 ms */
-#define SN_NBUF 3
+#define SN_BUF 16384      /* bytes of packed samples handled at once: 64 k samples = 16 ms */
+#define SN_DESC 256       /* ~1 MB of PSRAM, ~256 ms of slack: a burst of logged transactions takes ~60 ms */
+#define SN_DESC_BYTES 4032 /* samples per buffer: a multiple of 64 (PSRAM cache line) and of 4 */
+#define SN_PCLK_GPIO 46   /* NC on the Mate (docs/HARDWARE.md): LEDC out, back in as PCLK */
+#define SN_VSYNC_GPIO 45  /* NC too: the camera's VSYNC (inverted: the pad stays low, see sn_cam_open) */
+#define SN_PCLK_TIMER LEDC_TIMER_1     /* timer 0 / channel 0: the display backlight */
+#define SN_PCLK_CHANNEL LEDC_CHANNEL_1
 
 static dm_i2csniff_t s_sn;
 /* The same samples as a UART (115200 8N1) on each line: a board's boot text on D6 — its ESP ROM
@@ -573,11 +590,14 @@ static volatile bool s_swap;
 static i2c_slave_dev_handle_t s_slave;          /* the emulated device (below) */
 static volatile bool s_emu_want, s_slave_restart;
 
-/* The SPI's two data inputs from the bus pins: bit 0 of a sample = SCL, bit 1 = SDA. */
+/* The camera's two data inputs from the bus pins: bit 0 of a sample = SCL, bit 1 = SDA. */
 static void sn_route(void)
 {
-    esp_rom_gpio_connect_in_signal(s_swap ? I2C_SDA : I2C_SCL, SPI3_D_IN_IDX, false);
-    esp_rom_gpio_connect_in_signal(s_swap ? I2C_SCL : I2C_SDA, SPI3_Q_IN_IDX, false);
+    /* the pads' inputs on (an output pad, e.g. the UART's TX, has its input off): only reading */
+    gpio_input_enable(I2C_SCL);
+    gpio_input_enable(I2C_SDA);
+    esp_rom_gpio_connect_in_signal(s_swap ? I2C_SDA : I2C_SCL, CAM_DATA_IN0_IDX, false);     /* bit 0 */
+    esp_rom_gpio_connect_in_signal(s_swap ? I2C_SCL : I2C_SDA, CAM_DATA_IN0_IDX + 1, false); /* bit 1 */
 }
 static volatile uint32_t s_sn_lines, s_sn_cut;
 RTC_NOINIT_ATTR uint32_t port_breadcrumb; /* survives a reset: where the sniffer last was */
@@ -662,7 +682,7 @@ static void sn_emit(const char *line, void *ctx)
 }
 
 /* Logic analyzer: the sampler's blocks into a capture in PSRAM (dm_la), in any port mode — the
- * SPI reads the pads through the GPIO matrix whoever drives them. */
+ * camera reads the pads through the GPIO matrix whoever drives them (their inputs enabled). */
 #define LA_MEM (32 * SN_BUF) /* 512 KB = 2 M samples = 0.5 s at 4 MS/s */
 /* The analyzer's state and memory: armed / read by the USB task (remote.c) and the UI task, fed
  * by the sampler task — all under s_la_lock (dm_la_init clears s_la, a feed copies into s_la_mem). */
@@ -678,54 +698,175 @@ static bool la_busy(void)
 
 static uint8_t held_shown; /* which line the log last said is held low (sniff_task) */
 
+static gdma_channel_handle_t s_dma;
+static gdma_link_list_handle_t s_link;
+static uint8_t *s_ring;            /* SN_DESC × SN_DESC_BYTES, PSRAM */
+static intptr_t s_item0, s_item_step; /* the DMA nodes' addresses: node i = s_item0 + i × step */
+static QueueHandle_t s_sn_q;       /* finished buffers (their index), from the EOF interrupt */
+static volatile uint32_t s_sn_ovf; /* the reader fell behind: buffers not queued */
+
+static bool IRAM_ATTR sn_eof_cb(gdma_channel_handle_t ch, gdma_event_data_t *ev, void *arg)
+{
+    (void)ch;
+    (void)arg;
+    uint16_t idx = (uint16_t)((ev->rx_eof_desc_addr - s_item0) / s_item_step);
+    BaseType_t woken = pdFALSE;
+    if (xQueueSendFromISR(s_sn_q, &idx, &woken) != pdTRUE && s_sn_on) {
+        s_sn_ovf++; /* while the reader runs: it fell behind (not counted while it starts / stops) */
+    }
+    return woken == pdTRUE;
+}
+
+/* LCD_CAM + GDMA + the ring, once; false when anything is missing. */
+static bool sn_cam_open(void)
+{
+    s_ring = heap_caps_aligned_alloc(64, SN_DESC * SN_DESC_BYTES, MALLOC_CAP_SPIRAM);
+    s_sn_q = xQueueCreate(SN_DESC - 4, sizeof(uint16_t)); /* full a little before the DMA laps the reader */
+    if (!s_ring || !s_sn_q) {
+        return false;
+    }
+    PERIPH_RCC_ACQUIRE_ATOMIC(PERIPH_LCD_CAM_MODULE, ref_count) {
+        if (ref_count == 0) {
+            cam_ll_enable_bus_clock(0, true);
+            cam_ll_reset_register(0);
+        }
+    }
+    gdma_channel_alloc_config_t ac = {0};
+    if (gdma_new_ahb_channel(&ac, NULL, &s_dma) != ESP_OK ||
+        gdma_connect(s_dma, GDMA_MAKE_TRIGGER(GDMA_TRIG_PERIPH_CAM, 0)) != ESP_OK) {
+        return false;
+    }
+    const gdma_transfer_config_t tc = {.max_data_burst_size = 32, .access_ext_mem = true};
+    const gdma_strategy_config_t sc = {.owner_check = false, .auto_update_desc = false};
+    const gdma_link_list_config_t lc = {.num_items = SN_DESC, .item_alignment = 4, .flags.check_owner = false};
+    if (gdma_config_transfer(s_dma, &tc) != ESP_OK || gdma_apply_strategy(s_dma, &sc) != ESP_OK ||
+        gdma_new_link_list(&lc, &s_link) != ESP_OK) {
+        return false;
+    }
+    static gdma_buffer_mount_config_t mc[SN_DESC];
+    for (int i = 0; i < SN_DESC; i++) {
+        mc[i] = (gdma_buffer_mount_config_t){
+            .buffer = s_ring + i * SN_DESC_BYTES,
+            .buffer_alignment = 64,
+            .length = SN_DESC_BYTES,
+            .flags = {.mark_eof = 1, .mark_final = i == SN_DESC - 1 ? GDMA_FINAL_LINK_TO_HEAD : GDMA_FINAL_LINK_TO_DEFAULT},
+        };
+    }
+    if (gdma_link_mount_buffers(s_link, 0, mc, SN_DESC, NULL) != ESP_OK) {
+        return false;
+    }
+    s_item0 = (intptr_t)gdma_link_get_item_addr(s_link, 0);
+    s_item_step = (intptr_t)gdma_link_get_item_addr(s_link, 1) - s_item0;
+    gdma_rx_event_callbacks_t cb = {.on_recv_eof = sn_eof_cb};
+    if (gdma_register_rx_event_callbacks(s_dma, &cb, NULL) != ESP_OK) {
+        return false;
+    }
+    /* a camera with a 4 MHz pixel clock of its own, 8 data bits, no frames: an EOF every buffer */
+    LCD_CAM.lcd_clock.clk_en = 1; /* the module's clock gate (as the LCD drivers set it) */
+    LCD_CAM.cam_ctrl.val = 0;
+    cam_ll_select_clk_src(0, CAM_CLK_SRC_PLL160M);
+    cam_ll_set_group_clock_coeff(0, 4, 0, 0); /* the camera's own clock, 40 MHz: it samples PCLK, so well above it */
+    LCD_CAM.cam_ctrl.cam_vsync_filter_thres = 4;
+    LCD_CAM.cam_ctrl.cam_vs_eof_en = 0; /* EOF after cam_rec_data_bytelen, not on VSYNC */
+    LCD_CAM.cam_ctrl1.val = 0;
+    LCD_CAM.cam_ctrl1.cam_rec_data_bytelen = SN_DESC_BYTES - 1;
+    LCD_CAM.cam_rgb_yuv.val = 0;
+    /* the pixel clock: LEDC at SN_HZ out on the unconnected pad, back in as PCLK */
+    const ledc_timer_config_t lt = {
+        .speed_mode = LEDC_LOW_SPEED_MODE,
+        .timer_num = SN_PCLK_TIMER,
+        .duty_resolution = LEDC_TIMER_1_BIT,
+        .freq_hz = SN_HZ,
+        .clk_cfg = LEDC_AUTO_CLK, /* the same choice as the backlight's timer (one clock for all) */
+    };
+    const ledc_channel_config_t lch = {
+        .gpio_num = SN_PCLK_GPIO,
+        .speed_mode = LEDC_LOW_SPEED_MODE,
+        .channel = SN_PCLK_CHANNEL,
+        .timer_sel = SN_PCLK_TIMER,
+        .duty = 1, /* 50 % */
+    };
+    if (ledc_timer_config(&lt) != ESP_OK || ledc_channel_config(&lch) != ESP_OK) {
+        return false;
+    }
+    gpio_input_enable(SN_PCLK_GPIO);
+    esp_rom_gpio_connect_in_signal(SN_PCLK_GPIO, CAM_PCLK_IDX, false);
+    esp_rom_gpio_connect_in_signal(GPIO_MATRIX_CONST_ONE_INPUT, CAM_H_ENABLE_IDX, false);
+    esp_rom_gpio_connect_in_signal(GPIO_MATRIX_CONST_ONE_INPUT, CAM_H_SYNC_IDX, false);
+    /* VSYNC from the other unconnected pad, inverted: the camera records after the rising edge it
+     * sees (the pad falling, sn_cam_start) — one endless frame. The pad is a strapping pin (VDD_SPI
+     * at a chip reset): inverted it is high only for microseconds at a start, low all the time. */
+    esp_rom_gpio_pad_select_gpio(SN_VSYNC_GPIO);
+    gpio_set_direction(SN_VSYNC_GPIO, GPIO_MODE_INPUT_OUTPUT);
+    gpio_set_level(SN_VSYNC_GPIO, 0);
+    esp_rom_gpio_connect_in_signal(SN_VSYNC_GPIO, CAM_V_SYNC_IDX, true); /* inverted in the GPIO matrix */
+    for (int k = 2; k < 8; k++) {
+        esp_rom_gpio_connect_in_signal(GPIO_MATRIX_CONST_ZERO_INPUT, CAM_DATA_IN0_IDX + k, false);
+    }
+    return true;
+}
+
+static void sn_cam_start(void)
+{
+    xQueueReset(s_sn_q);
+    gdma_reset(s_dma);
+    LCD_CAM.cam_ctrl1.cam_reset = 1;
+    LCD_CAM.cam_ctrl1.cam_reset = 0;
+    LCD_CAM.cam_ctrl1.cam_afifo_reset = 1;
+    LCD_CAM.cam_ctrl1.cam_afifo_reset = 0;
+    gdma_start(s_dma, (intptr_t)gdma_link_get_head_addr(s_link));
+    gpio_set_level(SN_VSYNC_GPIO, 1); /* VSYNC (inverted) low… */
+    LCD_CAM.cam_ctrl.cam_update = 1;
+    LCD_CAM.cam_ctrl1.cam_start = 1;
+    esp_rom_delay_us(10);
+    gpio_set_level(SN_VSYNC_GPIO, 0); /* …and high: the frame starts, every PCLK from here is a sample */
+}
+
+static void sn_cam_stop(void)
+{
+    LCD_CAM.cam_ctrl1.cam_start = 0;
+    gdma_stop(s_dma);
+}
+
+/* one byte per sample (bit 1 / bit 0) → 4 samples per byte, the first in the top bits */
+static void sn_pack(const uint8_t *in, uint8_t *out, size_t samples)
+{
+    const uint32_t *w = (const uint32_t *)(const void *)in; /* the ring and every buffer are 64-byte aligned */
+    for (size_t i = 0; i < samples / 16; i++) {
+        uint32_t v0 = w[0], v1 = w[1], v2 = w[2], v3 = w[3]; /* 16 samples, one line of loads */
+        w += 4;
+        /* bytes b0..b3 (values 0..3) of a word → b0 b1 b2 b3 as 2-bit fields, b0 on top */
+#define SN_P(v) (uint8_t)(((v) << 6 & 0xC0) | ((v) >> 4 & 0x30) | ((v) >> 14 & 0x0C) | ((v) >> 24 & 0x03))
+        out[0] = SN_P(v0);
+        out[1] = SN_P(v1);
+        out[2] = SN_P(v2);
+        out[3] = SN_P(v3);
+#undef SN_P
+        out += 4;
+    }
+}
+
 static void sniff_task(void *arg)
 {
     (void)arg;
-    static spi_device_handle_t dev;
-    static uint8_t *buf[SN_NBUF];
-    static spi_transaction_t t[SN_NBUF];
+    static bool ready;
+    static uint8_t *pk;
+    static uint8_t part[SN_DESC_BYTES / 4];
     for (;;) {
         ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
         if (!s_sn_want && !la_busy()) {
             continue;
         }
         port_breadcrumb = 0xB0;
-        if (!dev) {
-            const spi_bus_config_t bus = { /* no pads at all: only the two inputs, routed below */
-                .mosi_io_num = -1,
-                .miso_io_num = -1,
-                .sclk_io_num = -1,
-                .quadwp_io_num = -1,
-                .quadhd_io_num = -1,
-                .max_transfer_sz = SN_BUF,
-                .flags = SPICOMMON_BUSFLAG_MASTER,
-            };
-            const spi_device_interface_config_t dc = {
-                .mode = 0,
-                .clock_speed_hz = SN_HZ,
-                .spics_io_num = -1,
-                .queue_size = SN_NBUF,
-                .flags = SPI_DEVICE_HALFDUPLEX,
-            };
-            port_breadcrumb = 0xB1;
-            esp_err_t e = spi_bus_initialize(SPI3_HOST, &bus, SPI_DMA_CH_AUTO);
-            port_breadcrumb = 0xB2;
-            if (e == ESP_OK) {
-                e = spi_bus_add_device(SPI3_HOST, &dc, &dev);
-            }
-            port_breadcrumb = 0xB3;
-            for (int i = 0; e == ESP_OK && i < SN_NBUF; i++) {
-                buf[i] = heap_caps_malloc(SN_BUF, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
-                e = buf[i] ? ESP_OK : ESP_ERR_NO_MEM;
-            }
-            if (e != ESP_OK) {
-                ESP_LOGE(TAG, "sniffer: %s", esp_err_to_name(e));
-                bridge_log_text("(i2c sniff: no SPI3 / DMA memory)");
+        if (!ready) {
+            pk = heap_caps_malloc(SN_BUF, MALLOC_CAP_INTERNAL);
+            ready = pk && sn_cam_open();
+            if (!ready) {
+                bridge_log_text("(port sampler: no LCD_CAM / GDMA / memory)");
                 continue;
             }
         }
-        /* the SPI's data inputs from the bus pins (after the driver routed them to its pads); which
-         * line is which is found again on every start */
+        /* the camera's data inputs from the bus pins; which line is which is found again on every start */
         s_swap = false;
         sn_route();
         port_breadcrumb = 0xB4;
@@ -736,40 +877,50 @@ static void sniff_task(void *arg)
         xSemaphoreTake(s_lock, portMAX_DELAY);
         dm_i2cwatch_init(&s_watch);
         xSemaphoreGive(s_lock);
-        for (int i = 0; i < SN_NBUF; i++) {
-            t[i] = (spi_transaction_t){.flags = SPI_TRANS_MODE_DIO, .rxlength = SN_BUF * 8, .rx_buffer = buf[i]};
-            spi_device_queue_trans(dev, &t[i], portMAX_DELAY);
-        }
+        sn_cam_start();
+        uint32_t ovf_seen = s_sn_ovf;
+        size_t fill = 0, left = 0; /* bytes in pk; packed bytes of `part` not yet in pk */
         s_sn_on = true;
         held_shown = 0; /* a new start: the lines' state is reported afresh */
         port_breadcrumb = 0xB5;
         while (s_sn_want || la_busy()) {
-            spi_transaction_t *done;
-            if (spi_device_get_trans_result(dev, &done, pdMS_TO_TICKS(200)) != ESP_OK) {
+            if (left == 0) {
+                uint16_t idx;
+                if (xQueueReceive(s_sn_q, &idx, pdMS_TO_TICKS(200)) != pdTRUE || idx >= SN_DESC) {
+                    continue;
+                }
+                uint8_t *src = s_ring + idx * SN_DESC_BYTES;
+                esp_cache_msync(src, SN_DESC_BYTES, ESP_CACHE_MSYNC_FLAG_DIR_M2C); /* written by DMA, not through the cache */
+                sn_pack(src, part, SN_DESC_BYTES);
+                left = sizeof part;
+            }
+            size_t n = SN_BUF - fill < left ? SN_BUF - fill : left;
+            memcpy(pk + fill, part + sizeof part - left, n);
+            fill += n;
+            left -= n;
+            if (fill < SN_BUF) {
                 continue;
             }
-            uint8_t *b = done->rx_buffer;
+            fill = 0;
+            bool ovf = s_sn_ovf != ovf_seen;
+            ovf_seen = s_sn_ovf;
+            uint8_t *b = pk;
 
-            /* The buffer goes back to the DMA only after it was used: queued earlier, a slow
-             * decoding (a busy CPU) read data the DMA was already overwriting — garbage lines.
-             * Now a late requeue only widens the gap between two blocks. */
             xSemaphoreTake(s_la_lock, portMAX_DELAY);
             if (la_busy() && dm_la_feed(&s_la, b, SN_BUF)) {
                 s_la_seq++;
             }
             xSemaphoreGive(s_la_lock);
             if (!s_sn_want) {
-                if (la_busy()) {
-                    spi_device_queue_trans(dev, done, portMAX_DELAY);
-                }
                 continue; /* capturing only: no decoding */
             }
             port_breadcrumb = 0xB6;
             /* a line never high through a whole buffer (16 ms): held low, not clocking */
-            uint8_t any = 0;
-            for (size_t i = 0; i < SN_BUF; i++) {
-                any |= b[i];
+            uint32_t any4 = 0;
+            for (size_t i = 0; i < SN_BUF / 4; i++) {
+                any4 |= ((const uint32_t *)(const void *)b)[i];
             }
+            uint8_t any = (uint8_t)(any4 | any4 >> 8 | any4 >> 16 | any4 >> 24);
 
             uint8_t held = (uint8_t)(((any & 0x55) == 0 ? 1 : 0) | ((any & 0xAA) == 0 ? 2 : 0));
             if (held != held_shown) {
@@ -779,14 +930,18 @@ static void sniff_task(void *arg)
                                             : "(i2c bus: SCL and SDA held low: driven low, no pull-ups or not powered?)");
                 held_shown = held;
             }
-            /* the next DMA transaction does not start seamlessly: samples are missing between two
-             * buffers, and a transaction cut there would decode as garbage */
-            if (dm_i2csniff_gap(&s_sn)) {
-                s_sn_cut++;
+            /* the samples are continuous; only an overrun of the DMA ring loses some, and what was
+             * in flight there would decode as garbage */
+            if (ovf) {
+                if (dm_i2csniff_gap(&s_sn)) {
+                    s_sn_cut++;
+                }
+                for (int k = 0; k < 2; k++) {
+                    dm_uartrx_gap(&s_urx[k]);
+                }
             }
             dm_i2csniff_feed(&s_sn, b, SN_BUF, sn_emit, NULL);
             for (int k = 0; k < 2; k++) {
-                dm_uartrx_gap(&s_urx[k]);
                 dm_uartrx_feed(&s_urx[k], b, SN_BUF, urx_emit, (void *)(intptr_t)k);
             }
             if (dm_i2csniff_lines(&s_sn) == DM_LINES_SWAPPED) {
@@ -800,14 +955,8 @@ static void sniff_task(void *arg)
                                        : "(i2c: SCL on pin 1 / D6 again)");
             }
             port_breadcrumb = 0xB7;
-            if (s_sn_want || la_busy()) {
-                spi_device_queue_trans(dev, done, portMAX_DELAY);
-            }
         }
-        for (int i = 0; i < SN_NBUF - 1; i++) { /* collect what is still queued */
-            spi_transaction_t *done;
-            spi_device_get_trans_result(dev, &done, pdMS_TO_TICKS(100));
-        }
+        sn_cam_stop();
         s_sn_on = false;
     }
 }
@@ -1311,8 +1460,11 @@ size_t port_live_text(char *out, size_t cap)
             if (n == before) {
                 PUT("listening… nothing answered yet\n");
             }
-            PUT("%lu transactions  %lu cut%s\n", (unsigned long)s_sn_lines, (unsigned long)s_sn_cut,
-                s_swap ? (bridge_get_grove() ? "  SCL = pin 2" : "  SCL = D7") : "");
+            PUT("%lu transactions", (unsigned long)s_sn_lines);
+            if (s_sn_ovf) { /* the sampler's reader fell a whole ring behind (a busy CPU): samples lost */
+                PUT("  %lu overruns, %lu cut", (unsigned long)s_sn_ovf, (unsigned long)s_sn_cut);
+            }
+            PUT("%s\n", s_swap ? (bridge_get_grove() ? "  SCL = pin 2" : "  SCL = D7") : "");
             break;
         }
         if (s_bus_note[0]) {
@@ -1421,4 +1573,9 @@ bool port_la_host_busy(void)
 {
     int64_t t = s_la_host_us;
     return t && esp_timer_get_time() - t < PORT_LA_HOST_MS * 1000LL;
+}
+
+bool port_sampling(void)
+{
+    return s_sn_on;
 }

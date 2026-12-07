@@ -57,8 +57,8 @@ control from a Linux host.
   a DHT11 / DHT22 or a Grove ultrasonic ranger on pin 1, or pin 1 as an output (open drain: low
   driven, high by the module side's pull-up; the wheel or `dmctl.py io output --set 0|1`).
   **I2C sniffer** on either port (on XIAO D6/D7: the target's own bus): both lines sampled at
-  4 MS/s by SPI3 into DMA (the SPI has no pads; only its two inputs come from the bus pins, so
-  nothing is driven), one log line per transaction (`0x76 W D0 | R 58`, `0x38 W NACK`) in the
+  4 MS/s, continuously, by the LCD_CAM peripheral into a DMA ring (no pads of its own; only its two
+  inputs come from the bus pins, so nothing is driven), one log line per transaction (`0x76 W D0 | R 58`, `0x38 W NACK`) in the
   monitor, `dmctl.py log` and the Web UI, plus who answers and who stopped answering (unplugged,
   unpowered or SDA/SCL swapped — on the Grove port the tester checks swapped wiring directly).
   It finds which line is SCL from the traffic (a board wired SDA on D6 is decoded the other way
