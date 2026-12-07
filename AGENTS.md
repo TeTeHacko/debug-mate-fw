@@ -11,6 +11,11 @@ Custom ESP-IDF firmware for the **Seeed Studio XIAO Debug Mate** (ESP32-S3 + INA
 - **Simplicity over over-engineering.** No needless infrastructure around things that were not requested.
 - **Empirically fast on the hardware**, but with hard respect for the only irreversible thing on the board: **the I²C EEPROM 0x50 holds the per-unit factory calibration** — the firmware must **never** write to it.
 - **The physical state of the hardware is told by the person at the bench, not by memory.** Verify it (`ls /dev/serial/by-id/`, `lsusb`) or ask. When a physical intervention is needed (replug, BOOT button, reconnecting the target XIAO), say so once and clearly.
+- **Never assume which board is in the XIAO socket** — not from memory, not from earlier in the session: boards are swapped
+  without notice. Before anything that touches the target (`dmctl swd` / OpenOCD, `tools/xiao-console/run.sh`,
+  `tools/bench_test.py`, `board --probe`, `pins`, a port mode that drives D6 / D7) look first, read-only:
+  `dmctl board --json` (chip, firmware, FICR device id) and `dmctl status` (its current). If it is not the board the
+  person last named — or nothing answers over SWD — **stop and ask**; never start a script chain straight into SWD.
 
 ## Hard rules
 

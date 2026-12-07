@@ -22,7 +22,18 @@ static const char *TAG = "coredump";
 
 static char s_text[512];
 static volatile bool s_ready;
-static size_t s_addr, s_size; /* the stored dump in flash (s_size 0 = none) */
+/* The stored dump in flash (size 0 = none): set by this module's task, read by TinyUSB's
+ * (coredump_read) — always as a pair, under s_dump_mux. */
+static portMUX_TYPE s_dump_mux = portMUX_INITIALIZER_UNLOCKED;
+static size_t s_addr, s_size;
+
+static void set_dump(size_t addr, size_t size)
+{
+    taskENTER_CRITICAL(&s_dump_mux);
+    s_addr = addr;
+    s_size = size;
+    taskEXIT_CRITICAL(&s_dump_mux);
+}
 
 enum { CMD_SCAN = 1, CMD_ERASE = 2, CMD_CRASH = 4 };
 static TaskHandle_t s_task;
@@ -31,19 +42,21 @@ static void scan(void)
 {
     static dm_coredump_t c;
     memset(&c, 0, sizeof c);
-    s_size = 0;
+    set_dump(0, 0);
+    size_t addr = 0, size = 0;
     if (!esp_partition_find_first(ESP_PARTITION_TYPE_DATA, ESP_PARTITION_SUBTYPE_DATA_COREDUMP, NULL)) {
         c.state = DM_COREDUMP_NO_PARTITION;
-    } else if (esp_core_dump_image_get(&s_addr, &s_size) != ESP_OK || s_size == 0) {
+    } else if (esp_core_dump_image_get(&addr, &size) != ESP_OK || size == 0) {
         c.state = DM_COREDUMP_NONE;
-        s_size = 0;
     } else if (esp_core_dump_image_check() != ESP_OK) {
         c.state = DM_COREDUMP_CORRUPT;
-        c.size = (uint32_t)s_size;
+        c.size = (uint32_t)size;
+        set_dump(addr, size);
     } else {
         static esp_core_dump_summary_t sm;
         c.state = DM_COREDUMP_OK;
-        c.size = (uint32_t)s_size;
+        c.size = (uint32_t)size;
+        set_dump(addr, size);
         if (esp_core_dump_get_summary(&sm) == ESP_OK) {
             memcpy(c.task, sm.exc_task, sizeof c.task - 1);
             c.pc = sm.exc_pc;
@@ -71,6 +84,7 @@ static void coredump_task(void *arg)
         uint32_t cmd = 0;
         xTaskNotifyWait(0, UINT32_MAX, &cmd, portMAX_DELAY);
         if (cmd & CMD_ERASE) {
+            set_dump(0, 0); /* no read of the flash being erased */
             esp_err_t e = esp_core_dump_image_erase();
             ESP_LOGI(TAG, "erase: %s", esp_err_to_name(e));
             cmd |= CMD_SCAN;
@@ -105,11 +119,14 @@ size_t coredump_info(char *out, size_t cap)
 
 size_t coredump_read(uint32_t off, uint8_t *out, size_t n)
 {
-    if (!s_size || off >= s_size) {
+    taskENTER_CRITICAL(&s_dump_mux);
+    size_t addr = s_addr, size = s_size;
+    taskEXIT_CRITICAL(&s_dump_mux);
+    if (!size || off >= size) {
         return 0;
     }
-    n = n < s_size - off ? n : s_size - off;
-    return esp_flash_read(NULL, out, (uint32_t)(s_addr + off), (uint32_t)n) == ESP_OK ? n : 0;
+    n = n < size - off ? n : size - off;
+    return esp_flash_read(NULL, out, (uint32_t)(addr + off), (uint32_t)n) == ESP_OK ? n : 0;
 }
 
 void coredump_erase(void)

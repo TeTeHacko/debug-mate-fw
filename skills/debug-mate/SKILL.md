@@ -25,6 +25,10 @@ dmctl version            # the Mate answers? (prints e.g. v0.3.0)
 - Parse JSON, not text: `dmctl status --json`, `dmctl board --json`, `dmctl pins --json`.
 - The physical state (what is plugged where) is what the person at the bench says; check with
   `dmctl board` and `ls /dev/serial/by-id/`, do not assume from memory.
+- **Before touching the target, look at what is in the socket NOW** (boards get swapped between
+  messages): `dmctl board --json` + `dmctl status` (current). Not the board the person named, or no
+  SWD answer → stop and ask. A wrong board under OpenOCD gets its SWD pads toggled (on an ESP32 XIAO
+  those are GPIOs).
 
 ## Rules
 

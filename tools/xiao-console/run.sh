@@ -89,8 +89,13 @@ if [ "${1:-}" = "--build" ]; then
   exit 0
 fi
 
-# another session holding the Mate (dmctl lock): no SWD under it (exit 75)
-"$FW_DIR/tools/dmctl.py" lock check || exit 75
+# The Mate is held for the whole run (dmctl lock): this session's lease (DMCTL_LOCK) or one taken for
+# this run, kept alive while it runs; another session holding it = exit 75.
+if [ -z "${DM_CONSOLE_UNDER_LEASE:-}" ]; then
+  export DM_CONSOLE_UNDER_LEASE=1 # (an assignment before exec would not reach the new process)
+  exec "$FW_DIR/tools/dmctl.py" lock run \
+    --who "tools/xiao-console/run.sh (${USER:-?})" -- "$0" "$@"
+fi
 
 ocd_dirs=("${HOME}"/.espressif/tools/openocd-esp32/*/openocd-esp32)
 OCD_DIR="${ocd_dirs[-1]}" # newest
@@ -100,8 +105,10 @@ OCD=("$OCD_DIR/bin/openocd" -s "$OCD_DIR/share/openocd/scripts" -f "$FW_DIR/tool
 # OpenOCD leaves the nRF52 debug interface powered after it exits: the core then never really
 # sleeps (about +1 mA, System OFF only emulated). Clear CDBGPWRUPREQ / CSYSPWRUPREQ in the DP.
 debug_off() {
-  "${OCD[@]}" -c init -c "nrf52.dap dpreg 4 0" -c shutdown >/dev/null 2>&1
+  "${OCD[@]}" -c init -c "nrf52.dap dpreg 4 0" -c shutdown >/dev/null 2>&1 || true
 }
+# from the first OpenOCD call on, every exit (an error too) powers the debug domain down again
+trap 'debug_off; rm -rf "$WORK"' EXIT
 
 id=$("${OCD[@]}" -c init -c "mdw 0x10000060 2" -c shutdown 2>&1 | sed -n 's/^0x10000060: *//p' | xargs)
 if [ -z "$id" ]; then
@@ -117,7 +124,6 @@ fi
 if [ "${1:-}" = "--restore" ]; then
   image="${2:?usage: run.sh --restore <flash image .bin>}"
   "${OCD[@]}" -c "program $image 0x0 verify reset exit"
-  debug_off
   echo "OK: $image restored"
   exit 0
 fi
@@ -146,5 +152,4 @@ PY
 "${OCD[@]}" -c init -c "reset halt" -c "flash write_image erase $image" -c "verify_image $image" \
   -c "flash write_image erase $WORK/settings.bin 0xFF000" -c "verify_image $WORK/settings.bin 0xFF000" \
   -c "reset run" -c shutdown
-debug_off
 echo "OK: $(basename "${image%.*}") installed (115200 Bd on the XIAO target pins)"

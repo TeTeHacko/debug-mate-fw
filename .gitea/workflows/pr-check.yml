@@ -56,6 +56,10 @@ jobs:
           for t in tools/dmctl.py tools/dmplot.py tools/dmtui.py tools/gen_font_extra.py tools/bench_test.py; do
             uv run --no-project --with-requirements "$t" --with "mypy==$MYPY_VERSION" mypy --ignore-missing-imports "$t"
           done
+          # stdlib-only scripts of the private repo (not in the public export)
+          for t in tools/release.py tools/gh_news.py; do
+            [ ! -f "$t" ] || uvx "mypy==$MYPY_VERSION" "$t"
+          done
       - name: Lint shell, YAML and the Web UI script (shellcheck, shfmt, yamllint, node --check)
         run: |
           set -euo pipefail

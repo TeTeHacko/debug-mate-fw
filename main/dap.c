@@ -32,10 +32,16 @@ static SemaphoreHandle_t s_tx_done;
 
 /* An exclusive job of the Mate itself (target identification) run by the DAP task between host
  * sessions, so it never interleaves with OpenOCD's commands. */
-static void (*volatile s_job)(void *);
+/* A job for the DAP task between host sessions (dap_run_exclusive). Its state changes under s_job_mux:
+ * the caller may cancel it only while it is still pending; once the DAP task has started it, the
+ * caller waits for it to finish (a job is short), so a timed-out job can neither drop the next
+ * caller's job nor write into a result the caller has already reused. */
+typedef enum { JOB_NONE, JOB_PENDING, JOB_RUNNING } job_state_t;
+static portMUX_TYPE s_job_mux = portMUX_INITIALIZER_UNLOCKED;
+static volatile job_state_t s_job_state;
+static void (*s_job)(void *);
 static void *s_job_arg;
 static SemaphoreHandle_t s_job_done, s_job_lock;
-static volatile bool s_job_ran;
 static volatile int64_t s_last_host_us;
 #define HOST_QUIET_US 1000000 /* no host packet for 1 s and no debug port connected = idle */
 
@@ -88,12 +94,24 @@ static void dap_task(void *arg)
     static dap_pkt_t req;
     static uint8_t resp[DAP_PACKET_SIZE];
     for (;;) {
-        if (xQueueReceive(s_rx, &req, pdMS_TO_TICKS(s_job ? 50 : 1000)) != pdTRUE) {
-            if (s_job && host_idle()) {
-                s_job(s_job_arg);
-                s_job = NULL;
-                s_job_ran = true;
-                xSemaphoreGive(s_job_done);
+        if (xQueueReceive(s_rx, &req, pdMS_TO_TICKS(s_job_state == JOB_PENDING ? 50 : 1000)) != pdTRUE) {
+            if (s_job_state == JOB_PENDING && host_idle()) {
+                void (*fn)(void *) = NULL;
+                void *fn_arg = NULL;
+                taskENTER_CRITICAL(&s_job_mux);
+                if (s_job_state == JOB_PENDING) { /* not cancelled meanwhile */
+                    s_job_state = JOB_RUNNING;
+                    fn = s_job;
+                    fn_arg = s_job_arg;
+                }
+                taskEXIT_CRITICAL(&s_job_mux);
+                if (fn) {
+                    fn(fn_arg);
+                    taskENTER_CRITICAL(&s_job_mux);
+                    s_job_state = JOB_NONE;
+                    taskEXIT_CRITICAL(&s_job_mux);
+                    xSemaphoreGive(s_job_done);
+                }
             }
             continue;
         }
@@ -115,13 +133,24 @@ static void dap_task(void *arg)
 bool dap_run_exclusive(void (*fn)(void *), void *arg, uint32_t timeout_ms)
 {
     xSemaphoreTake(s_job_lock, portMAX_DELAY);
-    xSemaphoreTake(s_job_done, 0); /* a stale give from a timed-out earlier job */
-    s_job_ran = false;
-    s_job_arg = arg;
+    xSemaphoreTake(s_job_done, 0); /* never stale (a started job is always waited for); belt and braces */
+    taskENTER_CRITICAL(&s_job_mux);
     s_job = fn;
-    bool ok = xSemaphoreTake(s_job_done, pdMS_TO_TICKS(timeout_ms)) == pdTRUE && s_job_ran;
+    s_job_arg = arg;
+    s_job_state = JOB_PENDING;
+    taskEXIT_CRITICAL(&s_job_mux);
+    bool ok = xSemaphoreTake(s_job_done, pdMS_TO_TICKS(timeout_ms)) == pdTRUE;
     if (!ok) {
-        s_job = NULL; /* not run (host busy); a job already running finishes and is then ignored */
+        taskENTER_CRITICAL(&s_job_mux);
+        bool cancelled = s_job_state == JOB_PENDING; /* the host stayed busy: it never started */
+        if (cancelled) {
+            s_job_state = JOB_NONE;
+        }
+        taskEXIT_CRITICAL(&s_job_mux);
+        if (!cancelled) { /* started right at the deadline: let it finish, its result is valid */
+            xSemaphoreTake(s_job_done, portMAX_DELAY);
+            ok = true;
+        }
     }
     xSemaphoreGive(s_job_lock);
     return ok;

@@ -289,9 +289,20 @@ static void test_text()
     }
 }
 
+// An out-of-range kind (also a negative one) falls back to the first device, not past the tables.
+static void test_bad_kind()
+{
+    dm_i2cemu_t e;
+    dm_i2cemu_init(&e, (dm_emu_kind_t)-1, 0);
+    CHECK(e.kind == DM_EMU_DS3231, "negative kind -> %d", (int)e.kind);
+    dm_i2cemu_init(&e, (dm_emu_kind_t)DM_EMU_KINDS, 0);
+    CHECK(e.kind == DM_EMU_DS3231, "kind past the end -> %d", (int)e.kind);
+}
+
 int main()
 {
     test_civil();
+    test_bad_kind();
     test_ds3231();
     test_aht20();
     test_sht4x();

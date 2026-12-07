@@ -12,7 +12,7 @@ const char *dm_watch_name(dm_watch_kind_t k)
 {
     static const char *const n[] = {"", "SHT4x", "SHT3x", "AHT20", "BMP280", "BMP3xx", "INA219", "INA226", "DS3231",
                                     "MAX17048"};
-    return k <= DM_W_MAX17048 ? n[k] : "";
+    return (unsigned)k <= DM_W_MAX17048 ? n[k] : ""; /* (unsigned): a negative value too */
 }
 
 static int hexv(char c)

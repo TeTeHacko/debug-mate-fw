@@ -36,8 +36,13 @@ serial="${serial//:/}"
   echo "ERROR: '$serial' is not a MAC (12 hex)" >&2
   exit 2
 }
-# another session holding the Mate (dmctl lock): do not flash under it (exit 75)
-"$FW_DIR/tools/dmctl.py" --serial "$serial" lock check || exit 75
+# The Mate is held for the whole build + flash (dmctl lock): this session's lease (DMCTL_LOCK) or
+# one taken for this run, kept alive while it runs; another session holding it = exit 75.
+if [ -z "${DM_FLASH_UNDER_LEASE:-}" ]; then
+  export DM_FLASH_UNDER_LEASE=1 # (an assignment before exec would not reach the new process)
+  exec "$FW_DIR/tools/dmctl.py" --serial "$serial" lock run \
+    --who "tools/flash.sh (${USER:-?})" -- "$0" "$serial"
+fi
 mac_colon=$(sed 's/../&:/g; s/:$//' <<<"$serial")
 app_port=$(find "$BYID" -maxdepth 1 -name "usb-tth_XIAO_Debug_Mate*_${serial}-if00" -print -quit 2>/dev/null || true)
 app_glob="usb-tth_XIAO_Debug_Mate*_${serial}-if00"

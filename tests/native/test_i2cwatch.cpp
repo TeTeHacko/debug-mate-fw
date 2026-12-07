@@ -26,6 +26,11 @@ static const dm_watch_dev_t *find(const dm_i2cwatch_t &w, uint8_t a)
 
 int main()
 {
+    // names: an out-of-range kind (also a negative one) is "", not past the table
+    CHECK(std::string(dm_watch_name((dm_watch_kind_t)-1)).empty(), "negative kind has a name");
+    CHECK(std::string(dm_watch_name((dm_watch_kind_t)(DM_W_MAX17048 + 1))).empty(), "kind past the end has a name");
+    CHECK(std::string(dm_watch_name(DM_W_MAX17048)) == "MAX17048", "MAX17048 name");
+
     dm_i2cwatch_t w;
     dm_i2cwatch_init(&w);
     uint32_t t = 1000;

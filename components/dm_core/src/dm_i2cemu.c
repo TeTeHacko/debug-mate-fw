@@ -350,7 +350,7 @@ static void reset_regs(dm_i2cemu_t *e)
 void dm_i2cemu_init(dm_i2cemu_t *e, dm_emu_kind_t kind, uint8_t addr)
 {
     memset(e, 0, sizeof *e);
-    e->kind = kind < DM_EMU_KINDS ? kind : DM_EMU_DS3231;
+    e->kind = (unsigned)kind < DM_EMU_KINDS ? kind : DM_EMU_DS3231; /* (unsigned): a negative value too */
     e->addr = dm_emu_addr_ok(e->kind, addr) ? addr : dm_emu_addr[e->kind];
     for (int i = 0; i < DM_EMU_VALUES; i++) {
         e->v[i] = dm_emu_value_default[e->kind][i];
