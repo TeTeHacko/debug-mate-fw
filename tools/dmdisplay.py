@@ -1,0 +1,734 @@
+#!/usr/bin/env -S uv run --quiet --script
+# /// script
+# requires-python = ">=3.11"
+# dependencies = ["pyserial==3.5"]
+# ///
+"""dmdisplay — show frames a board sends over its UART, in the terminal; the PC's keys go back.
+
+    tools/dmctl.py display               # the board in the Mate's XIAO socket, via the Mate's CDC port
+    tools/dmdisplay.py --port /dev/serial/by-id/usb-…-if00 [--baud 921600]   # any serial port
+    tools/dmdisplay.py --demo            # a test pattern without hardware (the keys move the box)
+
+The board speaks the Mate display protocol (docs/DISPLAY.md): COBS packets with a CRC — a mode, a
+palette, 8-bit pixels at an offset, "frame done" — and receives key presses / releases as USB HID
+usages. Bytes that are no packet (the board's log) show in the status line.
+
+Picture: "▀" with a true-colour foreground (upper pixel) and background (lower pixel), so a cell
+is two pixels; only the cells that changed are redrawn. --colors 256 for terminals without true colour.
+
+Keys: terminals that speak the kitty keyboard protocol (kitty, foot, WezTerm, Ghostty — not inside
+GNU Screen / tmux without passthrough) report releases and lone modifiers. Elsewhere a key counts
+as held while the terminal's auto-repeat keeps coming (--hold sets how long to wait for the first
+repeat); Ctrl / Shift / Alt alone cannot be seen there. Ctrl+C quits.
+"""
+
+from __future__ import annotations
+
+import argparse
+import math
+import os
+import re
+import selectors
+import shutil
+import signal
+import struct
+import sys
+import termios
+import time
+import tty
+from collections.abc import Callable
+from dataclasses import dataclass, field
+
+# --- protocol (docs/DISPLAY.md) ---------------------------------------------------------------
+
+T_HELLO, T_PALETTE, T_PIXELS, T_FRAME = 0x01, 0x02, 0x03, 0x04
+T_KEY = 0x10
+FMT_INDEXED8 = 0
+MAX_PACKET = 8192  # decoded bytes (type + payload + CRC); longer runs are junk
+DEFAULT_BAUD = 921_600  # the bridge's verified lossless rate; faster once measured
+
+
+def crc16(data: bytes, crc: int = 0xFFFF) -> int:
+    """CRC-16/CCITT-FALSE (poly 0x1021, init 0xFFFF, no reflection, no final XOR)."""
+    for b in data:
+        crc ^= b << 8
+        for _ in range(8):
+            crc = ((crc << 1) ^ 0x1021) if crc & 0x8000 else crc << 1
+        crc &= 0xFFFF
+    return crc
+
+
+def cobs_encode(data: bytes) -> bytes:
+    out = bytearray()
+    block = bytearray()
+    for b in data:
+        if b:
+            block.append(b)
+            if len(block) == 254:
+                out += bytes([255]) + block
+                block.clear()
+            continue
+        out += bytes([len(block) + 1]) + block
+        block.clear()
+    out += bytes([len(block) + 1]) + block
+    return bytes(out)
+
+
+def cobs_decode(data: bytes) -> bytes | None:
+    out = bytearray()
+    i, n = 0, len(data)
+    while i < n:
+        code = data[i]
+        if code == 0 or i + code > n:
+            return None
+        out += data[i + 1 : i + code]
+        i += code
+        if code != 255 and i < n:
+            out.append(0)
+    return bytes(out)
+
+
+def packet(kind: int, payload: bytes = b"") -> bytes:
+    """One packet on the wire: 0x00, COBS(type, payload, CRC-16 LE of both), 0x00."""
+    body = bytes([kind]) + payload
+    return b"\0" + cobs_encode(body + struct.pack("<H", crc16(body))) + b"\0"
+
+
+def hello(w: int, h: int, aspect: tuple[int, int] = (0, 0)) -> bytes:
+    return packet(T_HELLO, struct.pack("<HHBBB", w, h, FMT_INDEXED8, *aspect))
+
+
+def palette(rgb: bytes, first: int = 0) -> bytes:
+    return packet(T_PALETTE, bytes([first]) + rgb)
+
+
+def pixels(offset: int, data: bytes) -> bytes:
+    return packet(T_PIXELS, struct.pack("<IB", offset, 0) + data)
+
+
+def frame(n: int) -> bytes:
+    return packet(T_FRAME, struct.pack("<H", n & 0xFFFF))
+
+
+def key(usage: int, down: bool) -> bytes:
+    return packet(T_KEY, bytes([usage, 1 if down else 0]))
+
+
+class Decoder:
+    """Splits a byte stream into packets: (type, payload), or (None, junk bytes) for a run that
+    is no packet — the sender's log text, or a packet hit by a line error."""
+
+    def __init__(self) -> None:
+        self.buf = bytearray()
+        self.errors = 0
+
+    def feed(self, data: bytes) -> list[tuple[int | None, bytes]]:
+        out: list[tuple[int | None, bytes]] = []
+        for chunk in data.split(b"\0")[:-1] if b"\0" in data else []:
+            out += self._one(bytes(self.buf) + chunk)
+            self.buf.clear()
+        tail = data.rsplit(b"\0", 1)[-1] if b"\0" in data else data
+        self.buf += tail
+        if len(self.buf) > MAX_PACKET + MAX_PACKET // 254 + 2:
+            out.append((None, bytes(self.buf)))
+            self.buf.clear()
+        return out
+
+    def _one(self, raw: bytes) -> list[tuple[int | None, bytes]]:
+        if not raw:
+            return []
+        body = cobs_decode(raw)
+        if (
+            body is None
+            or len(body) < 3
+            or crc16(body[:-2]) != struct.unpack("<H", body[-2:])[0]
+        ):
+            if not raw.isascii() or not raw.strip():
+                self.errors += 1  # binary garbage: a damaged packet
+            return [(None, raw)]
+        return [(body[0], body[1:-2])]
+
+
+@dataclass
+class Screen:
+    """The receiver's frame buffer."""
+
+    w: int = 0
+    h: int = 0
+    aspect: tuple[int, int] = (0, 0)
+    pal: list[tuple[int, int, int]] = field(
+        default_factory=lambda: [(i, i, i) for i in range(256)]
+    )
+    pix: bytearray = field(default_factory=bytearray)
+    frames: int = 0
+    last_frame: int = -1
+    bad: int = 0  # packets that do not fit the mode
+
+    def apply(self, kind: int, p: bytes) -> bool:
+        """Apply one packet; True when it completes a frame (time to draw)."""
+        if kind == T_HELLO and len(p) >= 5:
+            w, h, fmt = struct.unpack_from("<HHB", p)
+            if fmt != FMT_INDEXED8 or not 0 < w * h <= 1 << 20:
+                self.bad += 1
+                return False
+            self.w, self.h = w, h
+            self.aspect = (p[5], p[6]) if len(p) >= 7 else (0, 0)
+            self.pix = bytearray(w * h)
+            return False
+        if kind == T_PALETTE and len(p) >= 4 and (len(p) - 1) % 3 == 0:
+            first = p[0]
+            for i in range(min((len(p) - 1) // 3, 256 - first)):
+                self.pal[first + i] = (p[1 + 3 * i], p[2 + 3 * i], p[3 + 3 * i])
+            return False
+        if kind == T_PIXELS and len(p) >= 5:
+            off, enc = struct.unpack_from("<IB", p)
+            data = p[5:]
+            if enc != 0 or off + len(data) > len(self.pix):
+                self.bad += 1
+                return False
+            self.pix[off : off + len(data)] = data
+            return False
+        if kind == T_FRAME and len(p) >= 2 and self.w:
+            self.frames += 1
+            self.last_frame = struct.unpack_from("<H", p)[0]
+            return True
+        if kind not in (T_HELLO, T_PALETTE, T_PIXELS, T_FRAME):
+            return False  # a newer sender's packet: ignored
+        self.bad += 1
+        return False
+
+
+# --- the picture ------------------------------------------------------------------------------
+
+
+def to256(c: tuple[int, int, int]) -> int:
+    """The xterm 256-colour index nearest to an RGB colour (6×6×6 cube or the grey ramp)."""
+    r, g, b = c
+    steps = (0, 95, 135, 175, 215, 255)
+
+    def q(v: int) -> int:
+        return min(range(6), key=lambda i: abs(steps[i] - v))
+
+    cube = 16 + 36 * q(r) + 6 * q(g) + q(b)
+    cr, cg, cb = steps[q(r)], steps[q(g)], steps[q(b)]
+    grey = min(23, max(0, round((sum(c) / 3 - 8) / 10)))
+    gv = 8 + 10 * grey
+    d_cube = (r - cr) ** 2 + (g - cg) ** 2 + (b - cb) ** 2
+    d_grey = (r - gv) ** 2 + (g - gv) ** 2 + (b - gv) ** 2
+    return 232 + grey if d_grey < d_cube else cube
+
+
+def fit(
+    w: int, h: int, aspect: tuple[int, int], cols: int, rows: int
+) -> tuple[int, int]:
+    """The picture's size in cells (width) and pixel rows (2 per cell row) that fills
+    cols × rows cells at the display aspect (aspect w:h, or the frame's own when (0, 0))."""
+    a = aspect[0] / aspect[1] if aspect[0] and aspect[1] else w / h
+    tw, th = cols, round(cols / a)
+    if th > 2 * rows:
+        th = 2 * rows
+        tw = max(1, round(th * a))
+    th -= th % 2
+    return max(1, min(tw, cols)), max(2, th)
+
+
+class Renderer:
+    """Frame buffer → ANSI: one "▀" per cell, only changed cells, colours only when they change."""
+
+    def __init__(self, cols: int, rows: int, colors: str = "truecolor") -> None:
+        self.cols, self.rows, self.colors = cols, rows, colors
+        self.prev: list[tuple[tuple[int, int, int], tuple[int, int, int]] | None] = []
+        self.key: tuple = ()
+
+    def resize(self, cols: int, rows: int) -> None:
+        self.cols, self.rows = cols, rows
+        self.key = ()
+
+    def _sgr(self, fg: tuple[int, int, int], bg: tuple[int, int, int]) -> str:
+        if self.colors == "256":
+            return f"\x1b[38;5;{to256(fg)};48;5;{to256(bg)}m"
+        return f"\x1b[38;2;{fg[0]};{fg[1]};{fg[2]};48;2;{bg[0]};{bg[1]};{bg[2]}m"
+
+    def render(self, s: Screen) -> str:
+        if not s.w:
+            return ""
+        tw, th = fit(s.w, s.h, s.aspect, self.cols, self.rows)
+        x0, y0 = (self.cols - tw) // 2, (self.rows - th // 2) // 2
+        out: list[str] = []
+        layout = (tw, th, x0, y0, s.w, s.h)
+        if layout != self.key:
+            self.key = layout
+            self.prev = [None] * (tw * (th // 2))
+            out.append("\x1b[0m\x1b[2J")
+        xs = [x * s.w // tw for x in range(tw)]
+        pal, pix, w = s.pal, s.pix, s.w
+        last_sgr = None
+        for cy in range(th // 2):
+            top = (2 * cy * s.h // th) * w
+            bot = ((2 * cy + 1) * s.h // th) * w
+            row_prev = cy * tw
+            cursor_ok = False
+            for cx, sx in enumerate(xs):
+                cell = (pix[top + sx], pix[bot + sx])
+                pc = (pal[cell[0]], pal[cell[1]])
+                if self.prev[row_prev + cx] == pc:
+                    cursor_ok = False
+                    continue
+                self.prev[row_prev + cx] = pc
+                if not cursor_ok:
+                    out.append(f"\x1b[{y0 + cy + 1};{x0 + cx + 1}H")
+                    cursor_ok = True
+                sgr = self._sgr(*pc)
+                if sgr != last_sgr:
+                    out.append(sgr)
+                    last_sgr = sgr
+                out.append("▀")
+        if out:
+            out.append("\x1b[0m")
+        return "".join(out)
+
+
+# --- the keyboard -----------------------------------------------------------------------------
+
+# USB HID usages (keyboard page 0x07) of the keys a game needs
+HID = {
+    **{chr(ord("a") + i): 0x04 + i for i in range(26)},
+    **{str(i): 0x1E + i - 1 for i in range(1, 10)},
+    "0": 0x27,
+    "\r": 0x28,
+    "\x1b": 0x29,
+    "\x7f": 0x2A,
+    "\t": 0x2B,
+    " ": 0x2C,
+    "-": 0x2D,
+    "=": 0x2E,
+    "[": 0x2F,
+    "]": 0x30,
+    "\\": 0x31,
+    ";": 0x33,
+    "'": 0x34,
+    "`": 0x35,
+    ",": 0x36,
+    ".": 0x37,
+    "/": 0x38,
+}
+UP, DOWN, LEFT, RIGHT = 0x52, 0x51, 0x50, 0x4F
+F1 = 0x3A  # F1..F12 = 0x3A..0x45
+LCTRL, LSHIFT, LALT, RCTRL, RSHIFT, RALT = 0xE0, 0xE1, 0xE2, 0xE4, 0xE5, 0xE6
+NAMES = {UP: "up", DOWN: "down", LEFT: "left", RIGHT: "right", LCTRL: "ctrl", RCTRL: "ctrl",
+         LSHIFT: "shift", RSHIFT: "shift", LALT: "alt", RALT: "alt", 0x28: "enter", 0x29: "esc",
+         0x2B: "tab", 0x2C: "space", 0x2A: "backspace"}  # fmt: skip
+# kitty keyboard protocol: functional key codes → usage
+KITTY = {
+    27: 0x29, 13: 0x28, 9: 0x2B, 127: 0x2A, 8: 0x2A,
+    57441: LSHIFT, 57442: LCTRL, 57443: LALT, 57447: RSHIFT, 57448: RCTRL, 57449: RALT,
+    57399: 0x27, **{57400 + i: 0x1E + i - 1 for i in range(1, 10)},  # keypad digits
+    57414: 0x28,  # keypad enter
+}  # fmt: skip
+CSI_LETTER = {
+    "A": UP,
+    "B": DOWN,
+    "C": RIGHT,
+    "D": LEFT,
+    "P": F1,
+    "Q": F1 + 1,
+    "S": F1 + 3,
+}
+CSI_TILDE = {13: F1 + 2, 15: F1 + 4, 17: F1 + 5, 18: F1 + 6, 19: F1 + 7, 20: F1 + 8,
+             21: F1 + 9, 23: F1 + 10, 24: F1 + 11}  # fmt: skip
+QUIT = "quit"
+CSI_RE = re.compile(rb"\x1b\[([0-9;:?]*)([A-Za-z~])")
+SS3_RE = re.compile(rb"\x1bO()([PQRS])")
+
+
+def name(usage: int) -> str:
+    if usage in NAMES:
+        return NAMES[usage]
+    if F1 <= usage < F1 + 12:
+        return f"F{usage - F1 + 1}"
+    return next(
+        (k for k, v in HID.items() if v == usage and k.isprintable()), hex(usage)
+    )
+
+
+class Keys:
+    """Terminal input → (usage, down) events. kitty=True: the terminal reports presses, repeats
+    and releases (CSI … u). Otherwise a key is down from its byte until the auto-repeat stops:
+    `hold` s for the first repeat, `again` s between repeats."""
+
+    def __init__(self, kitty: bool, hold: float = 0.6, again: float = 0.15) -> None:
+        self.kitty, self.hold, self.again = kitty, hold, again
+        self.down: dict[int, float] = {}  # legacy: usage → release deadline
+        self.repeating: set[int] = set()
+        self.pending = b""
+
+    def feed(self, data: bytes, now: float) -> list[tuple[int, bool] | str]:
+        data = self.pending + data
+        self.pending = b""
+        out: list[tuple[int, bool] | str] = []
+        i = 0
+        while i < len(data):
+            c = data[i]
+            if c == 0x1B:
+                m = CSI_RE.match(data, i) or SS3_RE.match(data, i)
+                if m:
+                    out += self._escape(m, now)
+                    i = m.end()
+                    continue
+                if i + 1 < len(data) and data[i + 1] in b"[O" and len(data) - i < 16:
+                    self.pending = data[i:]  # an escape split between reads
+                    break
+                out += self._legacy(0x29, now)
+                i += 1
+                continue
+            i += 1
+            if c == 0x03:
+                out.append(QUIT)
+            elif not self.kitty:
+                ch = chr(c).lower()
+                if ch in HID:
+                    out += self._legacy(HID[ch], now)
+                elif c == 0x0A:
+                    out += self._legacy(0x28, now)
+        return out
+
+    def _escape(self, m: re.Match[bytes], now: float) -> list[tuple[int, bool] | str]:
+        params, final = m[1].decode(), m[2].decode()
+        if params.startswith("?"):
+            return []  # a reply to a query
+        parts = params.split(";") if params else []
+        first = parts[0].split(":")[0] if parts else ""
+        mods, event = 1, 1
+        if len(parts) > 1:
+            mm = parts[1].split(":")
+            mods = int(mm[0] or 1)
+            event = int(mm[1]) if len(mm) > 1 and mm[1] else 1
+        usage: int | None = None
+        if final == "u" and first.isdigit():
+            code = int(first)
+            if code == ord("c") and (mods - 1) & 4:
+                return [QUIT] if event != 3 else []
+            usage = KITTY.get(code) or HID.get(
+                chr(code).lower() if code < 0x110000 else ""
+            )
+        elif final == "~" and first.isdigit():
+            usage = CSI_TILDE.get(int(first))
+        elif final in CSI_LETTER or final == "R":
+            usage = CSI_LETTER.get(final, F1 + 2)
+        if usage is None:
+            return []
+        if not self.kitty:
+            return self._legacy(usage, now)
+        if event == 2:
+            return []  # a repeat: still down
+        return [(usage, event != 3)]
+
+    def _legacy(self, usage: int, now: float) -> list[tuple[int, bool] | str]:
+        if usage in self.down:
+            self.repeating.add(usage)
+            self.down[usage] = now + self.again
+            return []
+        self.down[usage] = now + self.hold
+        return [(usage, True)]
+
+    def tick(self, now: float) -> list[tuple[int, bool]]:
+        """Legacy mode: releases of keys whose repeat stopped."""
+        gone = [u for u, t in self.down.items() if t <= now]
+        for u in gone:
+            del self.down[u]
+            self.repeating.discard(u)
+        return [(u, False) for u in gone]
+
+    def release_all(self) -> list[tuple[int, bool]]:
+        out = [(u, False) for u in self.down]
+        self.down.clear()
+        return out
+
+
+# --- sources ----------------------------------------------------------------------------------
+
+
+class Demo:
+    """A sender inside the viewer: colour bars, a palette cycle and a box the keys move — the same
+    packets a board sends, through the same decoder."""
+
+    W, H = 320, 200
+
+    def __init__(self) -> None:
+        self.out = bytearray(hello(self.W, self.H, (4, 3)))
+        rgb = bytearray()
+        for i in range(256):
+            hue = i / 256 * 2 * math.pi
+            rgb += bytes(
+                int(127.5 + 127.5 * math.sin(hue + k * 2.094)) for k in range(3)
+            )
+        rgb[0:3] = b"\0\0\0"
+        rgb[3:6] = b"\xff\xff\xff"
+        self.out += palette(bytes(rgb))
+        self.x, self.y, self.n = 140.0, 80.0, 0
+        self.held: set[int] = set()
+        self.bg = bytes(
+            2 + (x + y) % 254 if (x // 40 + y // 40) % 2 else 2 + x * 254 // self.W
+            for y in range(self.H)
+            for x in range(self.W)
+        )
+        self.box_at: tuple[int, int] | None = None
+        self.t = time.monotonic()
+
+    def write(self, data: bytes) -> None:
+        for kind, p in Decoder().feed(data):
+            if kind == T_KEY and len(p) >= 2:
+                (self.held.add if p[1] else self.held.discard)(p[0])
+
+    def read(self) -> bytes:
+        now = time.monotonic()
+        if now - self.t < 1 / 30:
+            out, self.out = bytes(self.out), bytearray()
+            return out
+        dt, self.t = now - self.t, now
+        sp = 120 * dt
+        self.x += sp * ((RIGHT in self.held) - (LEFT in self.held))
+        self.y += sp * ((DOWN in self.held) - (UP in self.held))
+        self.x, self.y = (
+            max(0, min(self.W - 40, self.x)),
+            max(0, min(self.H - 30, self.y)),
+        )
+        bx, by = int(self.x), int(self.y)
+        rows = set(range(by, by + 30))
+        if self.box_at:
+            rows |= set(range(self.box_at[1], self.box_at[1] + 30))
+        if self.n == 0:
+            rows = set(range(self.H))
+        colour = 1 if 0x2C in self.held else 0
+        for y in sorted(rows):
+            line = bytearray(self.bg[y * self.W : (y + 1) * self.W])
+            if by <= y < by + 30:
+                line[bx : bx + 40] = bytes([colour]) * 40
+            self.out += pixels(y * self.W, bytes(line))
+        self.box_at = (bx, by)
+        self.n += 1
+        self.out += frame(self.n)
+        if self.n % 90 == 0:
+            self.out += f"demo: frame {self.n}\r\n".encode()
+        out, self.out = bytes(self.out), bytearray()
+        return out
+
+
+def mate_port(serial: str | None) -> str:
+    """The CDC port of the (one) Mate, by-id."""
+    base = "/dev/serial/by-id"
+    try:
+        found = sorted(
+            os.path.join(base, n)
+            for n in os.listdir(base)
+            if "_XIAO_Debug_Mate_" in n
+            and n.endswith("-if00")
+            and (not serial or serial.upper() in n.upper())
+        )
+    except FileNotFoundError:
+        found = []
+    if len(found) != 1:
+        sys.exit(
+            f"ERROR: {'no' if not found else 'more than one'} Mate CDC port in {base}"
+            " (--serial MAC, or --port PATH)"
+        )
+    return found[0]
+
+
+# --- the terminal -----------------------------------------------------------------------------
+
+
+def kitty_supported(fd_in: int, fd_out: int, timeout: float = 0.3) -> bool:
+    """Ask for the kitty keyboard flags (CSI ? u) and the primary device attributes (CSI c):
+    a terminal with the protocol answers the first before the second."""
+    os.write(fd_out, b"\x1b[?u\x1b[c")
+    got = b""
+    end = time.monotonic() + timeout
+    sel = selectors.DefaultSelector()
+    sel.register(fd_in, selectors.EVENT_READ)
+    while time.monotonic() < end and not re.search(rb"\x1b\[\?[0-9;]*c", got):
+        if sel.select(max(0.0, end - time.monotonic())):
+            got += os.read(fd_in, 1024)
+    sel.close()
+    return re.search(rb"\x1b\[\?\d+u", got) is not None
+
+
+@dataclass
+class Stats:
+    rx: int = 0
+    t0: float = field(default_factory=time.monotonic)
+    frames0: int = 0
+    rate: float = 0.0
+    fps: float = 0.0
+    text: str = ""
+
+    def tick(self, now: float, frames: int) -> None:
+        """Once a second: the frame rate and the link's byte rate of the last second."""
+        if now - self.t0 >= 1:
+            self.fps = (frames - self.frames0) / (now - self.t0)
+            self.rate = self.rx / (now - self.t0)
+            self.t0, self.frames0, self.rx = now, frames, 0
+
+
+def clean(text: bytes) -> str:
+    s = text.decode("utf-8", errors="replace")
+    return "".join(ch for ch in s if ch.isprintable()).strip()
+
+
+def run(args: argparse.Namespace) -> int:
+    if args.demo:
+        src: Demo | None = Demo()
+        ser = None
+        label = "demo"
+    else:
+        import serial  # pyserial: any baud rate (termios2)
+
+        port = args.port or mate_port(args.serial)
+        ser = serial.Serial(port, args.baud, timeout=0)
+        src = None
+        label = f"{os.path.basename(port)} {args.baud} Bd"
+    fd_in, fd_out = sys.stdin.fileno(), sys.stdout.fileno()
+    if not os.isatty(fd_in):
+        sys.exit("ERROR: needs a terminal")
+    saved = termios.tcgetattr(fd_in)
+    tty.setraw(fd_in)
+    kitty = False if args.keys == "legacy" else kitty_supported(fd_in, fd_out)
+    keys = Keys(kitty, hold=args.hold)
+    dec, scr = Decoder(), Screen()
+    size = shutil.get_terminal_size()
+    ren = Renderer(size.columns, size.lines - 1, args.colors)
+    resized = [False]
+    signal.signal(signal.SIGWINCH, lambda *_: resized.__setitem__(0, True))
+    out = sys.stdout
+    out.write("\x1b[?1049h\x1b[?25l\x1b[2J" + ("\x1b[>11u" if kitty else ""))
+    out.flush()
+    sel = selectors.DefaultSelector()
+    sel.register(fd_in, selectors.EVENT_READ, "keys")
+    if ser:
+        sel.register(ser.fileno(), selectors.EVENT_READ, "link")
+    st = Stats()
+    dirty = False
+    last_draw = 0.0
+    last_status = 0.0
+    held_now: set[int] = set()
+
+    def send(events: list[tuple[int, bool]]) -> None:
+        data = b"".join(key(u, d) for u, d in events)
+        for u, d in events:
+            (held_now.add if d else held_now.discard)(u)
+        if not data:
+            return
+        if ser:
+            ser.write(data)
+        elif src:
+            src.write(data)
+
+    def take(data: bytes) -> bool:
+        """Decode received bytes into the screen; True when a frame completed."""
+        st.rx += len(data)
+        done = False
+        for kind, p in dec.feed(data):
+            if kind is None:
+                if t := clean(p):
+                    st.text = t[-200:]
+            elif scr.apply(kind, p):
+                done = True
+        return done
+
+    try:
+        while True:
+            now = time.monotonic()
+            for k, _ in sel.select(0.01):
+                if k.data == "keys":
+                    evs = keys.feed(os.read(fd_in, 4096), now)
+                    if QUIT in evs:
+                        return 0
+                    send([e for e in evs if isinstance(e, tuple)])
+                else:
+                    assert ser is not None
+                    dirty |= take(ser.read(ser.in_waiting or 1))
+            if src:
+                dirty |= take(src.read())
+            send(keys.tick(now))
+            if resized[0]:
+                resized[0] = False
+                size = shutil.get_terminal_size()
+                ren.resize(size.columns, size.lines - 1)
+                out.write("\x1b[0m\x1b[2J")
+                dirty = True
+            if dirty and now - last_draw >= 1 / args.fps:
+                out.write(ren.render(scr))
+                dirty, last_draw = False, now
+            st.tick(now, scr.frames)
+            if now - last_status >= 0.25:
+                last_status = now
+                mode = f"{scr.w}×{scr.h}" if scr.w else "waiting for a HELLO"
+                keys_s = (
+                    "kitty keys" if kitty else f"keys: auto-repeat ({args.hold:g} s)"
+                )
+                held = " ".join(sorted({name(u) for u in held_now})) or "-"
+                line = (
+                    f" {label} │ {mode} │ {st.fps:4.1f} fps │ {st.rate / 1024:6.1f} KiB/s │ "
+                    f"errors {dec.errors + scr.bad} │ {keys_s} │ held {held} │ Ctrl+C quits │ {st.text}"
+                )
+                out.write(
+                    f"\x1b[{size.lines};1H\x1b[0m\x1b[7m{line[: size.columns].ljust(size.columns)}\x1b[0m"
+                )
+            out.flush()
+    finally:
+        try:
+            send(keys.release_all())
+            send([(u, False) for u in list(held_now)])
+        except OSError:
+            pass
+        out.write(("\x1b[<u" if kitty else "") + "\x1b[0m\x1b[?25h\x1b[?1049l")
+        out.flush()
+        termios.tcsetattr(fd_in, termios.TCSADRAIN, saved)
+        if ser:
+            ser.close()
+
+
+def build_parser() -> argparse.ArgumentParser:
+    ap = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
+    add_arguments(ap)
+    return ap
+
+
+def add_arguments(ap: argparse.ArgumentParser) -> None:
+    src = ap.add_mutually_exclusive_group()
+    src.add_argument(
+        "--port", help="a serial port (default: the Mate's CDC port, by-id)"
+    )
+    src.add_argument("--demo", action="store_true", help="a test pattern, no hardware")
+    ap.add_argument(
+        "--baud", type=int, default=DEFAULT_BAUD, help=f"default {DEFAULT_BAUD}"
+    )
+    ap.add_argument("--colors", choices=("truecolor", "256"), default="truecolor")
+    ap.add_argument(
+        "--keys",
+        choices=("auto", "legacy"),
+        default="auto",
+        help="auto: the kitty keyboard protocol when the terminal has it",
+    )
+    ap.add_argument(
+        "--hold",
+        type=float,
+        default=0.6,
+        metavar="S",
+        help="legacy keys: how long a key stays down waiting for its first auto-repeat",
+    )
+    ap.add_argument("--fps", type=float, default=30, help="redraw at most this often")
+
+
+def main(
+    argv: list[str] | None = None, call: Callable[[argparse.Namespace], int] = run
+) -> int:
+    ap = build_parser()
+    ap.add_argument("--serial", help="the Mate's USB serial number (MAC)")
+    return call(ap.parse_args(argv))
+
+
+if __name__ == "__main__":
+    sys.exit(main())

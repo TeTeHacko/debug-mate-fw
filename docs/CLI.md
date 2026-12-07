@@ -48,6 +48,7 @@ The guide to what each feature is for: [`USAGE.md`](USAGE.md).
 |---|---|
 | [`web`](#web) | serve the Web UI locally over USB |
 | [`tui`](#tui) | full-screen terminal UI (tools/dmtui.py) |
+| [`display`](#display) | the board's frames in the terminal, the PC's keys back (tools/dmdisplay.py, docs/DISPLAY.md) |
 | [`press`](#press) | remote wheel / button: cw ccw click long (several allowed) |
 | [`view`](#view) | show a Power page view, the board page or the menu |
 | [`screenshot`](#screenshot) | save the display as PNG |
@@ -359,6 +360,25 @@ usage: dmctl tui [-h]
 
 options:
   -h, --help  show this help message and exit
+```
+
+## display
+
+```
+usage: dmctl display [-h] [--port PORT | --demo] [--baud BAUD] [--colors {truecolor,256}]
+                     [--keys {auto,legacy}] [--hold S] [--fps FPS] [--target {xiao,grove}]
+
+options:
+  -h, --help            show this help message and exit
+  --port PORT           a serial port (default: the Mate's CDC port, by-id)
+  --demo                a test pattern, no hardware
+  --baud BAUD           default 921600
+  --colors {truecolor,256}
+  --keys {auto,legacy}  auto: the kitty keyboard protocol when the terminal has it
+  --hold S              legacy keys: how long a key stays down waiting for its first auto-repeat
+  --fps FPS             redraw at most this often
+  --target {xiao,grove}
+                        the UART the frames come from (default xiao: the board in the socket)
 ```
 
 ## press

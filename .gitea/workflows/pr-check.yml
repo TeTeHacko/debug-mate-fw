@@ -53,7 +53,7 @@ jobs:
           set -euo pipefail
           uvx "ruff@$RUFF_VERSION" check tools tests/tools
           uvx "ruff@$RUFF_VERSION" format --check tools tests/tools
-          for t in tools/dmctl.py tools/dmplot.py tools/dmtui.py tools/gen_font_extra.py tools/bench_test.py; do
+          for t in tools/dmctl.py tools/dmplot.py tools/dmtui.py tools/dmdisplay.py tools/gen_font_extra.py tools/bench_test.py; do
             uv run --no-project --with-requirements "$t" --with "mypy==$MYPY_VERSION" mypy --ignore-missing-imports "$t"
           done
           # stdlib-only scripts of the private repo (not in the public export)
@@ -75,6 +75,8 @@ jobs:
         run: uv run --no-project --with-requirements tools/dmtui.py python -m unittest discover -v -s tests/tools -p test_dmtui.py
       - name: dmplot tests (renders a synthetic recording)
         run: uv run --no-project --with-requirements tools/dmplot.py python -m unittest discover -v -s tests/tools -p test_dmplot.py
+      - name: dmdisplay tests (display protocol, picture, keys, the demo in a pty)
+        run: uv run --no-project --with-requirements tools/dmdisplay.py python -m unittest discover -v -s tests/tools -p test_dmdisplay.py
 
   firmware:
     runs-on: ubuntu-latest

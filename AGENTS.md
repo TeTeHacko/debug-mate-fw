@@ -48,6 +48,7 @@ tools/dmctl.py web [--port 8080]               # Web UI (tools/web/index.html), 
 tools/dmctl.py update [--check] [FILE]         # firmware update over USB (main/ota.c): latest release, a zip or an app .bin
 tools/dmctl.py coredump [-o F] [--erase]       # the last crash's core dump (main/coredump.c): reason + backtrace
 tools/dmctl.py swd ["OpenOCD command" …]       # OpenOCD through the Mate under the lease; none = GDB server :3333
+tools/dmctl.py display [--demo | --port P]     # a board's frames in the terminal, keys back (tools/dmdisplay.py, docs/DISPLAY.md)
 ```
 
 **The Mate is shared between sessions:** `dmctl lock take --who …` before changing anything on it, the token with

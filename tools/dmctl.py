@@ -53,6 +53,7 @@ import contextlib
 import fcntl
 import hashlib
 import http.server
+import importlib.util
 import io as iolib
 import json
 import os
@@ -1433,6 +1434,7 @@ def lock_read_only(cmd: str, args: argparse.Namespace) -> bool:
         "update": bool(get("check")),
         "backlight": get("percent") is None,
         "corner": get("radius") is None,
+        "display": bool(get("demo") or get("port")),  # not through the Mate
     }.get(cmd, False)
 
 
@@ -2315,6 +2317,17 @@ def build_parser() -> argparse.ArgumentParser:
     pl.add_argument("--csv", metavar="FILE", help="also keep the samples as CSV")
     pl.add_argument("--title", help="plot title")
     sub.add_parser("tui", help="full-screen terminal UI (tools/dmtui.py)")
+    dp = sub.add_parser(
+        "display",
+        help="the board's frames in the terminal, the PC's keys back (tools/dmdisplay.py, docs/DISPLAY.md)",
+    )
+    dmdisplay_module().add_arguments(dp)
+    dp.add_argument(
+        "--target",
+        choices=("xiao", "grove"),
+        default="xiao",
+        help="the UART the frames come from (default xiao: the board in the socket)",
+    )
     sub.add_parser("docs", help="print docs/CLI.md (this reference, generated)")
     lk = sub.add_parser(
         "lock",
@@ -2446,6 +2459,7 @@ def cli_markdown(ap: argparse.ArgumentParser) -> str:
         "User interfaces and the display": [
             "web",
             "tui",
+            "display",
             "press",
             "view",
             "screenshot",
@@ -2481,6 +2495,54 @@ def cli_markdown(ap: argparse.ArgumentParser) -> str:
     return "\n".join(out)
 
 
+def dmdisplay_module():  # type: ignore[no-untyped-def]
+    """tools/dmdisplay.py, for its options (its own dependencies load only when it runs)."""
+    spec = importlib.util.spec_from_file_location(
+        "dmdisplay", Path(__file__).resolve().with_name("dmdisplay.py")
+    )
+    assert spec and spec.loader
+    mod = sys.modules.get("dmdisplay")
+    if mod is None:
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules["dmdisplay"] = mod  # its dataclasses look themselves up there
+        spec.loader.exec_module(mod)
+    return mod
+
+
+def display_argv(args: argparse.Namespace) -> list[str]:
+    """dmdisplay.py's command line for `dmctl display`'s options."""
+    argv = ["--baud", str(args.baud), "--colors", args.colors, "--keys", args.keys]
+    argv += ["--hold", f"{args.hold:g}", "--fps", f"{args.fps:g}"]
+    if args.demo:
+        return argv + ["--demo"]
+    if args.port:
+        return argv + ["--port", args.port]
+    return argv + (["--serial", args.serial] if args.serial else [])
+
+
+def display(args: argparse.Namespace) -> int:
+    """The frame viewer: through the Mate, its UART switched to the board (and to UART mode) and
+    the lease kept for the whole session; with --port / --demo without touching the Mate."""
+    child = [
+        str(Path(__file__).resolve().with_name("dmdisplay.py")),
+        *display_argv(args),
+    ]
+    if args.demo or args.port:
+        return subprocess.run(child, check=False).returncode
+    dev = find(args.serial)
+    if port_info(dev)["mode"] != "uart":
+        port_info(dev, "uart")
+    dev.ctrl_transfer(REQ_OUT, SET_TARGET, 1 if args.target == "grove" else 0, 0)
+    usb.util.dispose_resources(dev)
+    token = args.lock or os.environ.get("DMCTL_LOCK")
+    if not token:
+        return subprocess.run(child, check=False).returncode
+    path = lock_path(lock_serial(args))
+    ttl = (lock_state(path) or {}).get("ttl_min", LOCK_TTL_MIN)
+    with lock_heartbeat(path, token, ttl):
+        return subprocess.run(child, env=child_env(os.environ), check=False).returncode
+
+
 def main() -> int:
     ap = build_parser()
     argv = sys.argv[1:]
@@ -2509,6 +2571,8 @@ def main() -> int:
         return swd(args, lock_serial(args))
     if cmd == "web":
         return web(args)  # finds (and re-finds) the Mate itself
+    if cmd == "display":
+        return display(args)
     if cmd == "tui":  # likewise: starts without a Mate and waits for it
         tui = [str(Path(__file__).resolve().with_name("dmtui.py"))]
         return subprocess.run(

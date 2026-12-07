@@ -25,6 +25,7 @@ sniff, test or simulate sensors, a logic analyzer, and updates over USB.
 | see signals on two pins | Port → View → logic | `dmctl la -o cap.vcd --i2c`, Web UI | [logic analyzer](docs/USAGE.md#the-logic-analyzer) |
 | read levels, a DHT, an ultrasonic ranger | Port → IO | `dmctl io …` | [IO](docs/USAGE.md#the-two-ports-and-their-modes) |
 | know what is in the socket | BOARD: chip, firmware, bootloader, pins | `dmctl board`, `pins` | [the board](docs/USAGE.md#the-board-in-the-xiao-socket) |
+| show the board's own picture, play with the PC's keys | — | `dmctl display` ([protocol](docs/DISPLAY.md): COBS frames over the UART) | [display](docs/USAGE.md#the-boards-own-picture-dmctl-display) |
 | use it from a browser / terminal | — | `dmctl web` (localhost:8080), `dmctl tui` | [getting around](docs/USAGE.md#getting-around) |
 | update it, inspect a crash | — | `dmctl update`, `dmctl coredump` | [updates, crashes](docs/USAGE.md#updates-crashes-and-troubleshooting) |
 | share it between agents / scripts | — | `dmctl lock take --who …`, `--lock T`, `lock release` | [sharing](docs/USAGE.md#sharing-the-mate-between-sessions) |
@@ -149,9 +150,9 @@ a Mate with a test XIAO.
 | `components/dm_core/` | pure logic without ESP-IDF (current conversion, statistics, UI state, protocols, simulated sensors), host-tested |
 | `components/cmsis_dap/` | ARM CMSIS-DAP core (Apache-2.0) + the ESP32-S3 port |
 | `tests/` | host unit tests of `dm_core` (`tests/native`) and of the host tools (`tests/tools`) |
-| `tools/` | `dmctl.py` (CLI), `dmtui.py`, `dmplot.py`, `web/` (Web UI), `bench_test.py`, build / flash scripts, `xiao-console/` (test target) |
+| `tools/` | `dmctl.py` (CLI), `dmtui.py`, `dmplot.py`, `dmdisplay.py`, `web/` (Web UI), `bench_test.py`, build / flash scripts, `xiao-console/` (test target) |
 | `skills/` | the skill for coding agents |
-| `docs/` | `USAGE.md` (the guide), `CLI.md` (every command), `HARDWARE.md` (the hardware, verified from the schematic) |
+| `docs/` | `USAGE.md` (the guide), `CLI.md` (every command), `HARDWARE.md` (the hardware, verified from the schematic), `DISPLAY.md` (the display protocol) |
 | `AGENTS.md` | conventions and architecture notes for contributors (and coding agents) |
 
 ## Issues and contributions

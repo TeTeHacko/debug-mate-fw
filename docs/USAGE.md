@@ -94,6 +94,25 @@ the target's UART — on the XIAO socket (target TX on D6, RX on D7) or on the G
 - A firmware can name itself for the Mate with a line `FW-ID: <name> <version>`; ESP boards are
   recognized from their boot log (see the BOARD page).
 
+### The board's own picture: `dmctl display`
+
+A board can draw on the PC's terminal through the bridge: it sends frames in the
+[display protocol](DISPLAY.md) (COBS packets: a palette, 8-bit pixels, "frame done") over its UART, and
+`dmctl display` shows them — every cell a "▀" with two pixels in true colour — and sends the PC's keys
+back as key presses and releases. The board's plain log lines between the packets show in the status line.
+
+```bash
+dmctl display --demo                # a test pattern without hardware: the arrows move a box
+dmctl display --baud 921600         # the board in the XIAO socket (switches the bridge to XIAO + UART)
+dmctl display --port /dev/serial/by-id/usb-…-if00   # a board on its own USB port, the Mate not used
+```
+
+Keys: in a terminal with the kitty keyboard protocol (kitty, foot, WezTerm, Ghostty; not inside GNU
+Screen / tmux) every press and release, Ctrl / Shift / Alt too; elsewhere a key counts as held while
+its auto-repeat comes (`--hold` for the first repeat's delay). `--colors 256` for terminals without
+true colour. Ctrl+C quits and releases every key. The frames pass through the Mate's scrollback as
+binary lines, so `dmctl log` shows noise meanwhile.
+
 ## Flashing and debugging: SWD
 
 The Mate is a CMSIS-DAP v2 probe (~140 KiB/s) for the SWD targets in the XIAO socket (XIAO
