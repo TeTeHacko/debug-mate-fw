@@ -238,11 +238,19 @@ static void decode(dm_watch_dev_t *d, const txn_t *t)
         break;
     case DM_W_MAX17048:
         if (t->rn == 2 && (reg == 0x02 || reg == 0x04)) {
-            static char v[16], soc[16]; /* the two halves arrive in separate reads */
             if (reg == 0x02) {
-                snprintf(v, sizeof v, "%.3f V", dm_max17048_volts(be16(r)));
+                d->gauge_v = dm_max17048_volts(be16(r));
+                d->has_gauge_v = true;
             } else {
-                snprintf(soc, sizeof soc, "%.0f %%", dm_max17048_soc(be16(r)));
+                d->gauge_soc = dm_max17048_soc(be16(r));
+                d->has_gauge_soc = true;
+            }
+            char v[16] = "", soc[16] = "";
+            if (d->has_gauge_v) {
+                snprintf(v, sizeof v, "%.3f V", d->gauge_v);
+            }
+            if (d->has_gauge_soc) {
+                snprintf(soc, sizeof soc, "%.0f %%", d->gauge_soc);
             }
             snprintf(d->value, sizeof d->value, "%s%s%s", v, v[0] && soc[0] ? "  " : "", soc);
         }

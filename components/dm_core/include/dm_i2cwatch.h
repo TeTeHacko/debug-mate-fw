@@ -52,6 +52,8 @@ typedef struct {
     bool has_cal;
     double bus_v, shunt_mv; /* INA */
     bool has_bus, has_shunt;
+    double gauge_v, gauge_soc; /* MAX17048: the halves arrive in separate reads */
+    bool has_gauge_v, has_gauge_soc;
     char value[48];         /* decoded, ready to show */
     uint32_t win_ms, win_n, per_s;
 } dm_watch_dev_t;

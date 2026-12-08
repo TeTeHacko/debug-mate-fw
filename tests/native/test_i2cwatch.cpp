@@ -43,6 +43,23 @@ int main()
     CHECK(d && d->kind == DM_W_INA226 && std::string(d->value) == "5.000 V  -0.030 mV", "INA226: '%s'",
           d ? d->value : "");
 
+    // MAX17048: voltage and SoC arrive in separate reads, each half kept per watch and device —
+    // a fresh watch must not show a half seen by another one (they were function-static)
+    {
+        dm_i2cwatch_t a, b;
+        dm_i2cwatch_init(&a);
+        dm_i2cwatch_init(&b);
+        dm_i2cwatch_feed(&a, "0x36 W 02 | R D0 00", t);
+        const dm_watch_dev_t *g = find(a, 0x36);
+        CHECK(g && g->kind == DM_W_MAX17048 && std::string(g->value) == "4.160 V", "gauge A: '%s'",
+              g ? g->value : "");
+        dm_i2cwatch_feed(&b, "0x36 W 04 | R 5A 00", t);
+        g = find(b, 0x36);
+        CHECK(g && std::string(g->value) == "90 %", "gauge B, SoC only: '%s'", g ? g->value : "");
+        dm_i2cwatch_feed(&b, "0x36 W 02 | R D0 00", t);
+        CHECK(g && std::string(g->value) == "4.160 V  90 %", "gauge B: '%s'", g ? g->value : "");
+    }
+
     // BMP280: chip id, the calibration read at start-up (datasheet example), a forced measurement
     dm_i2cwatch_feed(&w, "0x77 W D0 | R 58", t);
     static const int dig[12] = {27504, 26435, -1000, 36477, -10685, 3024, 2855, 140, -7, 15500, -14600, 6000};

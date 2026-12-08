@@ -331,7 +331,7 @@ __STATIC_FORCEINLINE void PIN_DELAY_SLOW (uint32_t delay) {
   uint32_t count = delay;
   while (--count);
 }
-#elif defined(__XTENSA__)  /* debug-mate-fw: ESP32-S3 (Xtensa LX7) — the only modification of the ARM sources */
+#elif defined(__XTENSA__)  /* debug-mate-fw: ESP32-S3 (Xtensa LX7), see README.md */
 __STATIC_FORCEINLINE void PIN_DELAY_SLOW (uint32_t delay) {
   __asm__ volatile (
   "1:\n\t"

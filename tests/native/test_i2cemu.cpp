@@ -289,6 +289,29 @@ static void test_text()
     }
 }
 
+// 0x80000 is the BMP280's "skipped" raw value (compensation refuses it): the search visits it, so it
+// stood for stack garbage there, and a value right at it must not be emitted either.
+static void test_bmp280_skipped_raw()
+{
+    dm_i2cemu_t e;
+    dm_i2cemu_init(&e, DM_EMU_BMP280, 0x76);
+    uint8_t cal[24], d[6];
+    xfer(&e, {0x88}, cal, 24);
+    dm_bmp280_calib_t c;
+    dm_bmp280_calib(cal, &c);
+    double t_at, p_at, t, p;
+    CHECK(dm_bmp280_compensate(&c, 0x80001, 0x80001, &t_at, &p_at), "compensate at 0x80001");
+    dm_i2cemu_set(&e, 0, t_at); // the temperature / pressure right at the skipped raw value
+    dm_i2cemu_set(&e, 1, p_at / 100.0);
+    xfer(&e, {0xF4, 0x25}, d, 0);
+    xfer(&e, {0xF7}, d, 6);
+    int32_t raw_p = (int32_t)((uint32_t)d[0] << 12 | (uint32_t)d[1] << 4 | d[2] >> 4);
+    int32_t raw_t = (int32_t)((uint32_t)d[3] << 12 | (uint32_t)d[4] << 4 | d[5] >> 4);
+    CHECK(raw_t == 0x80001 && raw_p == 0x80001, "raw t 0x%x p 0x%x", raw_t, raw_p);
+    CHECK(dm_bmp280_decode(&c, d, &t, &p) && std::fabs(t - t_at) < 0.01 && std::fabs(p - p_at) < 1.0,
+          "decoded %.3f °C %.1f Pa, want %.3f %.1f", t, p, t_at, p_at);
+}
+
 // An out-of-range kind (also a negative one) falls back to the first device, not past the tables.
 static void test_bad_kind()
 {
@@ -308,6 +331,7 @@ int main()
     test_sht4x();
     bmp280_check(DM_EMU_BMP280);
     bmp280_check(DM_EMU_BME280);
+    test_bmp280_skipped_raw();
     test_bme280_humidity();
     test_bmp388();
     test_ina226();

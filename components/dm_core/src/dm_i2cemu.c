@@ -134,12 +134,19 @@ static int32_t search(double (*f)(const dm_i2cemu_t *, int32_t), const dm_i2cemu
 
 static int32_t s_adc_t; /* the temperature raw value while searching the pressure / humidity one */
 
+/* 0x80000 is the BMP280's "measurement skipped" value: compensation refuses it and a driver shows
+ * no reading. The search stands its neighbour in for it, and never emits it. */
+static int32_t bmp280_raw(int32_t v)
+{
+    return v == 0x80000 ? 0x80001 : v;
+}
+
 static double bmp280_t(const dm_i2cemu_t *e, int32_t adc_t)
 {
     dm_bmp280_calib_t c;
     dm_bmp280_calib(&e->reg[0x88], &c);
-    double t, p;
-    dm_bmp280_compensate(&c, adc_t, 0x40000, &t, &p);
+    double t = 0, p = 0;
+    dm_bmp280_compensate(&c, bmp280_raw(adc_t), 0x40000, &t, &p);
     return t;
 }
 
@@ -147,8 +154,8 @@ static double bmp280_p(const dm_i2cemu_t *e, int32_t adc_p)
 {
     dm_bmp280_calib_t c;
     dm_bmp280_calib(&e->reg[0x88], &c);
-    double t, p;
-    dm_bmp280_compensate(&c, s_adc_t, adc_p, &t, &p);
+    double t = 0, p = 0;
+    dm_bmp280_compensate(&c, bmp280_raw(s_adc_t), bmp280_raw(adc_p), &t, &p);
     return p;
 }
 
@@ -242,8 +249,8 @@ static void recompute(dm_i2cemu_t *e)
     }
     case DM_EMU_BMP280:
     case DM_EMU_BME280: {
-        s_adc_t = search(bmp280_t, e, 0xFFFFF, v[0]);
-        int32_t adc_p = search(bmp280_p, e, 0xFFFFF, v[1] * 100.0);
+        s_adc_t = bmp280_raw(search(bmp280_t, e, 0xFFFFF, v[0]));
+        int32_t adc_p = bmp280_raw(search(bmp280_p, e, 0xFFFFF, v[1] * 100.0));
         e->reg[0xF7] = (uint8_t)(adc_p >> 12);
         e->reg[0xF8] = (uint8_t)(adc_p >> 4);
         e->reg[0xF9] = (uint8_t)((adc_p & 15) << 4);

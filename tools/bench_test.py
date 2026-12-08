@@ -171,8 +171,15 @@ class Bench:
         time.sleep(0.3)
         s = self.seq()
         target_reset()
+        # the prompt, not just the banner: a command sent before it is lost (the console is not
+        # reading yet) — a firmware that delivers the log quickly got there first
         lines = self.wait_log(
-            s, lambda ls: any("XIAO test console" in x for x in ls), 8
+            s,
+            lambda ls: (
+                any("XIAO test console" in x for x in ls)
+                and any(x.startswith("xiao>") for x in ls)
+            ),
+            8,
         )
         check(
             any("XIAO test console" in x for x in lines),
@@ -704,8 +711,7 @@ def rom_reset(b: Bench) -> None:
 
 def t_rollback(b: Bench, a: argparse.Namespace) -> str:
     before = b.version()
-    data = Path(a.rollback).read_bytes()
-    old = dm.app_from_zip(data) if a.rollback.endswith(".zip") else data
+    old = a.rollback_img
     _p, old_version = dm.image_info(old)
     dm.ota_send(lambda fn: fn(b.dev), old)
     b.refind(40, reboot=True)
@@ -827,7 +833,27 @@ def main() -> int:
             dm.lock_release(lock, token)
 
 
+def rollback_image(path: str) -> bytes:
+    """The --rollback app image; refuses a release from v0.3.0 on: it confirms itself after an
+    update, so a reset keeps it and the rollback part would fail only after the whole run."""
+    data = Path(path).read_bytes()
+    img = dm.app_from_zip(data) if path.endswith(".zip") else data
+    _p, version = dm.image_info(img)
+    m = re.match(r"v(\d+)\.(\d+)", version)
+    if not m or (int(m[1]), int(m[2])) >= (0, 3):
+        raise ValueError(
+            f"--rollback {path} is {version}: it must be a release before v0.3.0"
+        )
+    return img
+
+
 def run_parts(a: argparse.Namespace) -> int:
+    if a.rollback:
+        try:
+            a.rollback_img = rollback_image(a.rollback)
+        except (ValueError, dm.UpdateError) as e:
+            print(f"ERROR: {e}", file=sys.stderr)
+            return 100
     want = os.environ.get("TARGET_DEVICEID", "")
     tid = target_id()
     if not tid or tid != want:

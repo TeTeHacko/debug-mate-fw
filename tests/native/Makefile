@@ -24,7 +24,7 @@ INC      := -I$(CORE)/include
 CORE_SRCS := $(wildcard $(CORE)/src/*.c)
 CORE_OBJS := $(patsubst $(CORE)/src/%.c,$(BUILD)/core_%.o,$(CORE_SRCS))
 
-TESTS := $(BUILD)/test_current $(BUILD)/test_ui $(BUILD)/test_power $(BUILD)/test_bridge $(BUILD)/test_remote $(BUILD)/test_settings $(BUILD)/test_sampler $(BUILD)/test_stream $(BUILD)/test_chart $(BUILD)/test_uartlog $(BUILD)/test_target $(BUILD)/test_nrfpins $(BUILD)/test_i2c $(BUILD)/test_io $(BUILD)/test_i2csniff $(BUILD)/test_i2cemu $(BUILD)/test_i2ccensus $(BUILD)/test_la $(BUILD)/test_i2cwatch $(BUILD)/test_uartrx $(BUILD)/test_ota $(BUILD)/test_coredump $(BUILD)/test_display $(BUILD)/test_dispenc
+TESTS := $(BUILD)/test_current $(BUILD)/test_ui $(BUILD)/test_power $(BUILD)/test_bridge $(BUILD)/test_remote $(BUILD)/test_settings $(BUILD)/test_sampler $(BUILD)/test_stream $(BUILD)/test_chart $(BUILD)/test_uartlog $(BUILD)/test_target $(BUILD)/test_nrfpins $(BUILD)/test_i2c $(BUILD)/test_io $(BUILD)/test_i2csniff $(BUILD)/test_i2cemu $(BUILD)/test_i2ccensus $(BUILD)/test_la $(BUILD)/test_i2cwatch $(BUILD)/test_uartrx $(BUILD)/test_ota $(BUILD)/test_coredump $(BUILD)/test_display $(BUILD)/test_dispenc $(BUILD)/test_cmsis_dap
 
 .PHONY: all test clean
 all: $(TESTS)
@@ -56,6 +56,20 @@ $(BUILD)/test_%: test_%.cpp check.h $(CORE_OBJS) | $(BUILD)
 # test_display: zlib stands in for the ROM's inflate (DEFLATE-encoded pixels)
 $(BUILD)/test_display: test_display.cpp check.h $(CORE_OBJS) | $(BUILD)
 	$(CXX) $(CXXFLAGS) $(INC) $< $(CORE_OBJS) -lm -lz -o $@
+
+# test_cmsis_dap: the vendored ARM CMSIS-DAP core against mocked pins (cmsis_dap_host/DAP_config.h).
+# ARM code: compiled without -Werror. -D__CC_ARM picks DAP.h's plain C PIN_DELAY_SLOW loop; -O0 keeps
+# that empty loop, so a delay of 0 (2^32 iterations) would really hang and trip the test's alarm.
+DAP       := ../../components/cmsis_dap
+DAP_INC   := -Icmsis_dap_host -I$(DAP)/vendor/Include -I$(DAP)/port
+DAP_SRCS  := DAP.c SW_DP.c DAP_vendor.c
+DAP_OBJS  := $(patsubst %.c,$(BUILD)/dap_%.o,$(DAP_SRCS))
+
+$(BUILD)/dap_%.o: $(DAP)/vendor/Source/%.c $(DAP)/vendor/Include/DAP.h cmsis_dap_host/DAP_config.h | $(BUILD)
+	$(CC) -std=c11 -O0 -w -D__CC_ARM $(DAP_INC) -c $< -o $@
+
+$(BUILD)/test_cmsis_dap: test_cmsis_dap.cpp check.h cmsis_dap_host/DAP_config.h $(DAP_OBJS) | $(BUILD)
+	$(CXX) $(CXXFLAGS) -D__CC_ARM $(DAP_INC) $< $(DAP_OBJS) -o $@
 
 $(BUILD)/test_current: test_current.cpp check.h current_vectors.h golden_current.h $(CORE_OBJS) | $(BUILD)
 	$(CXX) $(CXXFLAGS) $(INC) $< $(CORE_OBJS) -lm -o $@

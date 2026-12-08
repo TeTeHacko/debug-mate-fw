@@ -202,7 +202,9 @@ static uint32_t DAP_Delay(const uint8_t *request, uint8_t *response) {
            (uint32_t)(*(request+1) << 8);
   delay *= ((CPU_CLOCK/1000000U) + (DELAY_SLOW_CYCLES-1U)) / DELAY_SLOW_CYCLES;
 
-  PIN_DELAY_SLOW(delay);
+  if (delay != 0U) {  /* debug-mate-fw: PIN_DELAY_SLOW(0) wraps to 2^32 iterations */
+    PIN_DELAY_SLOW(delay);
+  }
 
   *response = DAP_OK;
   return ((2U << 16) | 1U);
@@ -353,27 +355,27 @@ static uint32_t DAP_SWJ_Pins(const uint8_t *request, uint8_t *response) {
     timestamp = TIMESTAMP_GET();
     do {
       if ((select & (1U << DAP_SWJ_SWCLK_TCK)) != 0U) {
-        if ((value >> DAP_SWJ_SWCLK_TCK) ^ PIN_SWCLK_TCK_IN()) {
+        if (((value >> DAP_SWJ_SWCLK_TCK) & 1U) ^ PIN_SWCLK_TCK_IN()) {  /* debug-mate-fw: mask the bit */
           continue;
         }
       }
       if ((select & (1U << DAP_SWJ_SWDIO_TMS)) != 0U) {
-        if ((value >> DAP_SWJ_SWDIO_TMS) ^ PIN_SWDIO_TMS_IN()) {
+        if (((value >> DAP_SWJ_SWDIO_TMS) & 1U) ^ PIN_SWDIO_TMS_IN()) {  /* debug-mate-fw: mask the bit */
           continue;
         }
       }
       if ((select & (1U << DAP_SWJ_TDI)) != 0U) {
-        if ((value >> DAP_SWJ_TDI) ^ PIN_TDI_IN()) {
+        if (((value >> DAP_SWJ_TDI) & 1U) ^ PIN_TDI_IN()) {  /* debug-mate-fw: mask the bit */
           continue;
         }
       }
       if ((select & (1U << DAP_SWJ_nTRST)) != 0U) {
-        if ((value >> DAP_SWJ_nTRST) ^ PIN_nTRST_IN()) {
+        if (((value >> DAP_SWJ_nTRST) & 1U) ^ PIN_nTRST_IN()) {  /* debug-mate-fw: mask the bit */
           continue;
         }
       }
       if ((select & (1U << DAP_SWJ_nRESET)) != 0U) {
-        if ((value >> DAP_SWJ_nRESET) ^ PIN_nRESET_IN()) {
+        if (((value >> DAP_SWJ_nRESET) & 1U) ^ PIN_nRESET_IN()) {  /* debug-mate-fw: mask the bit */
           continue;
         }
       }

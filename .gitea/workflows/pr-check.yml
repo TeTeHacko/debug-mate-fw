@@ -27,6 +27,14 @@ jobs:
               main/calib.c tools/eeprom_dump/main/eeprom_dump.c; then
             echo "::error::I²C write call in the calibration EEPROM code"; exit 1
           fi
+      # Two headers whose names differ only in case (main/dap.h vs. the vendored DAP.h) break
+      # the build on case-insensitive filesystems: the first one on the include path wins.
+      - name: Header names unique ignoring case
+        run: |
+          dups=$(git ls-files '*.h' | xargs -n1 basename | sort -u | tr '[:upper:]' '[:lower:]' | sort | uniq -d)
+          if [ -n "$dups" ]; then
+            echo "::error::header names differing only in case: $dups"; exit 1
+          fi
 
   # Host tools (dmctl, dmplot): run with the exact dependencies pinned in their PEP 723 headers,
   # so a Renovate bump of pyusb / matplotlib / numpy is tested before it automerges.

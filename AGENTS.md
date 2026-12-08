@@ -82,7 +82,7 @@ firmware, see its header). Test sender of the display protocol (`docs/DISPLAY.md
 `tools/display-sender/` for a XIAO ESP32-S3 (`run.sh PORT` builds and flashes it over the XIAO's own USB). After OpenOCD the nRF52 debug interface stays powered (~+1 mA, System OFF only
 emulated) — `tools/xiao-console/run.sh` powers it down.
 
-Before a release: `TARGET_DEVICEID="…" tools/bench_test.py --soak 30 --rollback <older release>.zip` on the bench
+Before a release: `TARGET_DEVICEID="…" tools/bench_test.py --soak 30 --rollback debug-mate-fw-v0.2.0.zip` on the bench (a release before v0.3.0: later ones confirm themselves after an update, so the rollback part needs an older one)
 (the test XIAO in the socket running the console): every port mode, the simulator, OTA and rollback, a soak.
 `--flash-console release` installs the latest release's console instead of a build (and checks it identifies with that
 version). After a release the bench runs the released builds of both: `dmctl update` (the Mate, from GitHub) and
