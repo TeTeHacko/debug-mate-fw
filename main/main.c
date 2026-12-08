@@ -20,7 +20,7 @@
 #include "coredump.h"
 #include "ota.h"
 #include "port.h"
-#include "dap.h"
+#include "dap_usb.h"
 #include "target.h"
 #include "ui.h"
 

@@ -31,7 +31,7 @@
 #include "port.h"
 #include "power.h"
 #include "settings.h"
-#include "dap.h"
+#include "dap_usb.h"
 #include "stream.h"
 #include "remote.h"
 #include "target.h"

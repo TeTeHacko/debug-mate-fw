@@ -3,7 +3,7 @@
  * tud_vendor_rx_cb). Packets go through a queue to a task that calls DAP_ExecuteCommand and sends
  * the response as one IN transfer. DAP_TransferAbort is handled right in the callback (like DAPLink).
  */
-#include "dap.h"
+#include "dap_usb.h"
 
 #include <string.h>
 

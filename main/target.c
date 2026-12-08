@@ -25,7 +25,7 @@
 #include "DAP.h"
 #include "DAP_config.h"
 #include "bridge.h"
-#include "dap.h"
+#include "dap_usb.h"
 #include "dm_nrfpins.h"
 #include "dm_target.h"
 #include "esp_log.h"
