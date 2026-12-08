@@ -361,8 +361,10 @@ class MeasureTest(unittest.TestCase):
         demo = dd.Demo()
         r = dd.measure(demo.read, 0.5)
         self.assertEqual((r["mode"], r["lost"], r["errors"]), ("320x200", 0, 0))
-        self.assertGreater(r["frames"], 5)
-        self.assertGreater(r["fps"], 10)
+        # what measure() counts, not how fast the host draws the demo (a busy CI runner made
+        # 4 frames in 0.5 s instead of ~15)
+        self.assertGreaterEqual(r["frames"], 2)
+        self.assertGreater(r["fps"], 0)
 
     def test_command(self) -> None:
         self.assertEqual(dd.command("baud 2000000"), b"\0baud 2000000\r\n\0")
