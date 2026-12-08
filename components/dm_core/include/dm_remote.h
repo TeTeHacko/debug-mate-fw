@@ -59,13 +59,16 @@ enum {
     DM_REQ_OTA = 0x2B,         /* firmware update (dm_ota.h): OUT wValue 1 + "<I" size = begin; IN wValue 0 = status, 2 = finish (STALL until all written), 3 = abort; IN returns the dm_ota status (16 B); the image goes to bulk OUT 0x04 in 4 KB chunks, each after READY */
     DM_REQ_COREDUMP = 0x2D,    /* IN: the stored crash core dump's summary (dm_coredump_text); wValue 1 = erase it, 2 with wIndex 0xC0DE = crash test (abort after the answer) */
     DM_REQ_COREDUMP_READ = 0x2E, /* IN: the core dump's bytes from offset wValue | wIndex << 16, up to wLength (≤ 4096); STALL past the end */
-    DM_REQ_DIAG = 0x26,        /* IN: "<II" esp_reset_reason() of the last boot, port breadcrumb (RTC no-init) */
+    DM_REQ_DIAG = 0x26,        /* IN: "<II" esp_reset_reason() of the last boot (or DM_RESET_USB_STALL), port breadcrumb (RTC no-init) */
     DM_REQ_PORT = 0x21,        /* IN: wValue = dm_port_mode_t, wIndex = dm_io_type_t | dm_i2c_role_t << 8 (wValue 0xFFFF = query only); returns "<BBBBB" mode, IO type, grove, I2C role (normalized to what the port allows), pull-ups (DM_REQ_PULLUP) */
     DM_REQ_PINS = 0x20,        /* IN: XIAO pin state over SWD (nRF52840): "age_ms=N\n" + dm_nrfpins_text lines, or empty; wValue 1 = read again (async) */
     DM_REQ_UART_TX = 0x1E,     /* OUT data (≤ DM_UART_TX_MAX B): bytes sent to the target UART, like typing into the CDC port */
     DM_REQ_STATS = 0x1D,       /* IN: session extremes "<ffff" I avg, I min, I max [A], P max [W] (0 before the first sample) */
     DM_REQ_STREAM = 0x0D,      /* IN: wValue 1 = start a new stream session, 0 = stop; returns u8 session (dm_stream.h) */
 };
+
+/* DIAG's reason when the USB stall watch restarted the Mate (dm_usbwatch.h); esp_reset_reason_t ends far below. */
+#define DM_RESET_USB_STALL 100u
 
 enum {
     DM_STATUS_FLAG_INA_OK = 1u << 0,

@@ -1149,7 +1149,7 @@ static lv_obj_t *build_splash(void)
     lv_anim_set_path_cb(&a, lv_anim_path_ease_out);
     lv_anim_start(&a);
 
-    lv_obj_t *small = make_label(scr, &s_font20, COL_DIM, "XIAO");
+    lv_obj_t *small = make_label(scr, &s_font20, COL_DIM, "TTH");
     lv_obj_align(small, LV_ALIGN_CENTER, 0, -8);
     lv_obj_t *name = make_label(scr, &s_font28, COL_FG, "Debug Mate");
     lv_obj_align(name, LV_ALIGN_CENTER, 0, 20);

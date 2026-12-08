@@ -38,20 +38,48 @@ The board has no antenna, so there is no WiFi / BLE ([`docs/HARDWARE.md`](docs/H
 
 The wheel browses at the current level, a click acts or goes deeper, a long press goes one level up.
 
-| | | |
-|---|---|---|
-| ![menu](docs/img/menu.png) | ![UART live view](docs/img/port-uart.png) | ![UART settings](docs/img/port-uart-settings.png) |
-| Menu: port (mode in the title), power, the board in the socket | Port, UART: the target's log | Port settings (click; rows follow the mode) |
-| ![I2C](docs/img/port-i2c-device.png) | ![I2C settings](docs/img/port-i2c-settings.png) | ![IO](docs/img/port-io.png) |
-| I2C sniff / device: one line per transaction | I2C on XIAO: sniff or a simulated sensor | IO levels: level, frequency, edges |
-| ![I2C devices](docs/img/port-i2c-devices.png) | ![logic view](docs/img/port-i2c-logic.png) | ![View setting](docs/img/port-i2c-view.png) |
-| I2C sniff, devices: every device on the bus with its decoded values | Logic view: both pins live, the newest transactions with their meaning | View: the mode's own view, the log or logic |
-| ![U I P](docs/img/power-u.png) | ![low power](docs/img/power-low.png) | ![statistics](docs/img/power-stats.png) |
-| Power: U / I / P | Low power view | Statistics of the session |
-| ![graph](docs/img/power-graph.png) | ![board](docs/img/board.png) | ![pins](docs/img/pins.png) |
-| Current graph (log), click = time base | Board: chip, firmware, bootloader (SWD) | Pins of a XIAO nRF52840 as it sits in the Mate |
-| ![display view](docs/img/port-display.png) | ![display settings](docs/img/port-display-settings.png) | ![Web UI board display](docs/img/web-board-display.png) |
-| Display view: the board's own picture (Doom on a XIAO nRF52840) | Its settings: Fit fill / inside, View | The same frames in the Web UI, the PC's keys to the board |
+<table>
+<tr>
+<td width="296" valign="top"><img src="docs/img/splash.gif" alt="boot splash" width="296"><br>Boot splash (<code>dmctl view splash</code>)</td>
+<td width="296" valign="top"><img src="docs/img/menu.png" alt="menu" width="296"><br>Menu: port (mode in the title), power, the board in the socket</td>
+</tr>
+<tr>
+<td width="296" valign="top"><img src="docs/img/port-uart.png" alt="UART live view" width="296"><br>Port, UART: the target's log</td>
+<td width="296" valign="top"><img src="docs/img/port-uart-settings.png" alt="UART settings" width="296"><br>Port settings (click; rows follow the mode)</td>
+</tr>
+<tr>
+<td width="296" valign="top"><img src="docs/img/port-i2c-device.png" alt="I2C" width="296"><br>I2C sniff / device: one line per transaction</td>
+<td width="296" valign="top"><img src="docs/img/port-i2c-settings.png" alt="I2C settings" width="296"><br>I2C on XIAO: sniff or a simulated sensor</td>
+</tr>
+<tr>
+<td width="296" valign="top"><img src="docs/img/port-i2c-devices.png" alt="I2C devices" width="296"><br>I2C sniff, devices: every device on the bus with its decoded values</td>
+<td width="296" valign="top"><img src="docs/img/port-i2c-logic.png" alt="logic view" width="296"><br>Logic view: both pins live, the newest transactions with their meaning</td>
+</tr>
+<tr>
+<td width="296" valign="top"><img src="docs/img/port-i2c-view.png" alt="View setting" width="296"><br>View: the mode's own view, the log or logic</td>
+<td width="296" valign="top"><img src="docs/img/port-io.png" alt="IO" width="296"><br>IO levels: level, frequency, edges</td>
+</tr>
+<tr>
+<td width="296" valign="top"><img src="docs/img/port-display.png" alt="display view" width="296"><br>Display view: the board's own picture (Doom on a XIAO nRF52840)</td>
+<td width="296" valign="top"><img src="docs/img/port-display-settings.png" alt="display settings" width="296"><br>Its settings: Fit fill / inside, View</td>
+</tr>
+<tr>
+<td width="296" valign="top"><img src="docs/img/power-u.png" alt="U I P" width="296"><br>Power: U / I / P</td>
+<td width="296" valign="top"><img src="docs/img/power-low.png" alt="low power" width="296"><br>Low power view</td>
+</tr>
+<tr>
+<td width="296" valign="top"><img src="docs/img/power-stats.png" alt="statistics" width="296"><br>Statistics of the session</td>
+<td width="296" valign="top"><img src="docs/img/power-graph.png" alt="graph" width="296"><br>Current graph (log), click = time base</td>
+</tr>
+<tr>
+<td width="296" valign="top"><img src="docs/img/board.png" alt="board" width="296"><br>Board: chip, firmware, bootloader (SWD)</td>
+<td width="296" valign="top"><img src="docs/img/pins.png" alt="pins" width="296"><br>Pins of a XIAO nRF52840 as it sits in the Mate</td>
+</tr>
+</table>
+
+The display view's frames in the Web UI (`dmctl web`), the PC's keys to the board:
+
+![Web UI board display](docs/img/web-board-display.png)
 
 ## Quick start
 

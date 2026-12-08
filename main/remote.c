@@ -21,6 +21,7 @@
 #include "target.h"
 #include "display.h"
 #include "ui.h"
+#include "usb.h"
 #include "tusb.h"
 
 static const char *TAG = "remote";
@@ -283,7 +284,7 @@ bool tud_vendor_control_xfer_cb(uint8_t rhport, uint8_t stage, tusb_control_requ
         return tud_control_xfer(rhport, req, chunk, (uint16_t)n);
     }
     case DM_REQ_DIAG: {
-        uint32_t d[2] = {(uint32_t)esp_reset_reason(), port_breadcrumb};
+        uint32_t d[2] = {usb_watch_restarted() ? DM_RESET_USB_STALL : (uint32_t)esp_reset_reason(), port_breadcrumb};
         memcpy(s_buf, d, sizeof d);
         return reply(rhport, req, s_buf, sizeof d);
     }

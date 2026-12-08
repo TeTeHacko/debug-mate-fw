@@ -200,11 +200,14 @@ RESET_REASONS = {  # esp_reset_reason_t
     7: "other watchdog",
     9: "brownout",
     12: "USB",
+    100: "USB stall",  # DM_RESET_USB_STALL: the firmware's USB stall watch, not an esp_reset_reason_t
 }
 RESET_WHY = {  # what each reason means on the Mate
     1: "plugged in",
     3: "restarted on purpose: an update, the ROM bootloader (1200 Bd touch) or a crash test",
     12: "reset through USB",
+    100: "the Mate restarted itself: a host gave a control transfer up halfway, which leaves the USB "
+    "deaf until a replug",
 }
 CRASH_REASONS = {
     4,

@@ -116,7 +116,7 @@ as the sniffer; never restored at boot). Pins are only ever driven low (open dra
 
 **Display layout:** the red rounded frame of the calibration pattern (`dmctl pattern <radius>`, long press in the
 menu) outlines exactly the visible area of the enclosure cut-out (radius = calibrated `corner_r`, `dmctl corner`);
-whatever is inside it is visible. `dmctl view splash` shows the boot splash.
+whatever is inside it is visible. `dmctl view splash` shows the boot splash; `tools/splash-gif.sh` builds its animated GIF for the docs.
 
 **No WiFi / BLE:** the board has **no antenna** (`LNA_IN` not connected, `docs/HARDWARE.md` §9); the radio is unused.
 

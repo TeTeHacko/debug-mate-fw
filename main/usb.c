@@ -8,6 +8,12 @@
  */
 #include "usb.h"
 
+#include "dm_usbwatch.h"
+#include "esp_attr.h"
+#include "esp_log.h"
+#include "esp_system.h"
+#include "esp_timer.h"
+#include "soc/usb_dwc_struct.h"
 #include "tinyusb.h"
 #include "tinyusb_default_config.h"
 #include "tusb.h"
@@ -61,6 +67,42 @@ static const char *s_strings[STR_COUNT] = {
     [STR_STREAM] = "Debug Mate Sample Stream",
 };
 
+/* USB stall watch (dm_usbwatch.h): an aborted control IN transfer leaves the OTG core deaf until a
+ * replug; seen on HW (killing `dmctl screenshot` mid-read, the first kill). Sampled every 100 ms; on
+ * a stall the Mate restarts, marked in RTC memory (kept over the restart) for DIAG. */
+#define USB_WATCH_MAGIC 0x55534257u /* "USBW" */
+static RTC_NOINIT_ATTR uint32_t s_watch_mark;
+static bool s_watch_restarted;
+static dm_usbwatch_t s_watch;
+
+bool usb_watch_restarted(void)
+{
+    return s_watch_restarted;
+}
+
+static void watch_tick(void *arg)
+{
+    (void)arg;
+    dm_usbwatch_regs_t r = {USB_DWC.diepctl0_reg.val, USB_DWC.dieptsiz0_reg.val, USB_DWC.dsts_reg.val};
+    if (dm_usbwatch_step(&s_watch, &r, (uint32_t)(esp_timer_get_time() / 1000))) {
+        ESP_LOGE("usb", "control IN transfer stuck (DIEPCTL0 %08lx DIEPTSIZ0 %08lx): restarting",
+                 (unsigned long)r.diepctl0, (unsigned long)r.dieptsiz0);
+        s_watch_mark = USB_WATCH_MAGIC;
+        esp_restart();
+    }
+}
+
+static void watch_start(void)
+{
+    s_watch_restarted = s_watch_mark == USB_WATCH_MAGIC && esp_reset_reason() == ESP_RST_SW;
+    s_watch_mark = 0;
+    dm_usbwatch_init(&s_watch);
+    const esp_timer_create_args_t a = {.callback = watch_tick, .name = "usbwatch"};
+    esp_timer_handle_t t;
+    ESP_ERROR_CHECK(esp_timer_create(&a, &t));
+    ESP_ERROR_CHECK(esp_timer_start_periodic(t, 100 * 1000));
+}
+
 void usb_init(void)
 {
     tinyusb_config_t cfg = TINYUSB_DEFAULT_CONFIG();
@@ -80,4 +122,5 @@ void usb_init(void)
     cfg.descriptor.string = s_strings;
     cfg.descriptor.string_count = STR_COUNT;
     ESP_ERROR_CHECK(tinyusb_driver_install(&cfg));
+    watch_start();
 }

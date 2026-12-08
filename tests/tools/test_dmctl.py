@@ -401,6 +401,15 @@ class Update(unittest.TestCase):
         t = dmctl.diag_text(6, 0xB7, 5, now)
         self.assertIn("task watchdog", t)
         self.assertIn("breadcrumb: 0x000000b7", t)
+        t = dmctl.diag_text(100, 0xB7, 5, now)
+        self.assertIn("USB stall (the Mate restarted itself", t)
+        self.assertNotIn("breadcrumb", t)
+        # the firmware's code for it (dm_remote.h) is the one dmctl names
+        hdr = (ROOT / "components/dm_core/include/dm_remote.h").read_text()
+        code = re.search(r"#define DM_RESET_USB_STALL (\d+)u", hdr)
+        self.assertIsNotNone(code)
+        assert code is not None
+        self.assertEqual(dmctl.RESET_REASONS[int(code[1])], "USB stall")
 
     def test_child_env(self) -> None:
         env = {"VIRTUAL_ENV": "/v", "PATH": f"/v/bin{os.pathsep}/usr/bin", "X": "1"}

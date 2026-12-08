@@ -1,0 +1,56 @@
+#!/usr/bin/env bash
+# tools/splash-gif.sh — the animated boot splash for the docs (docs/img/splash.gif) from its frames.
+#
+#   tools/splash-gif.sh FRAMES_DIR [OUT.gif]      # default OUT: docs/img/splash.gif
+#
+# FRAMES_DIR holds the splash at the display's 296×240: f000.png … (the trace drawing itself, one
+# frame per 30 ms as on the Mate) and hold.png (the finished splash, held 1.5 s). They are rendered
+# on the host by the Rust port's UI code, which draws the splash as the firmware does (branch `rust`,
+# crates/dm-ui/examples/splash_frames.rs):
+#
+#   tools/rust.sh cargo run --locked -q -p dm-ui --example splash_frames -- FRAMES_DIR vX.Y.Z
+#
+# The GIF is the display at 2× (592×480, nearest neighbour), like `dmctl screenshot`. Colours stay
+# exact: the frames' own palette (they have fewer than 256 colours together) without dithering, and
+# -layers OptimizeFrame (crops frames only). -layers Optimize would add transparency, re-quantize
+# the palette and turn the black background into #000408, unlike the other screenshots.
+# Needs ImageMagick 7 (`magick`). Checks every frame of the result against its source.
+set -euo pipefail
+
+FW_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+FRAMES="${1:?usage: $0 FRAMES_DIR [OUT.gif]}"
+OUT="${2:-$FW_DIR/docs/img/splash.gif}"
+
+shopt -s nullglob
+frames=("$FRAMES"/f[0-9][0-9][0-9].png)
+[ "${#frames[@]}" -gt 0 ] && [ -f "$FRAMES/hold.png" ] || {
+  echo "ERROR: $FRAMES needs f000.png … and hold.png" >&2
+  exit 1
+}
+
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+
+magick "${frames[@]}" "$FRAMES/hold.png" -append -unique-colors "$tmp/palette.png"
+colors=$(magick "$tmp/palette.png" -format '%w' info:)
+[ "$colors" -le 256 ] || {
+  echo "ERROR: the frames have $colors colours, a GIF palette holds 256" >&2
+  exit 1
+}
+
+magick -delay 3 -loop 0 "${frames[@]}" -delay 150 "$FRAMES/hold.png" -filter point -resize 200% \
+  -dither None -remap "$tmp/palette.png" -layers OptimizeFrame "$OUT"
+
+# every frame of the GIF equals its source at 2×
+magick "$OUT" -coalesce "$tmp/out-%03d.png"
+i=0
+for src in "${frames[@]}" "$FRAMES/hold.png"; do
+  magick "$src" -filter point -resize 200% "$tmp/src.png"
+  ae=$(magick compare -metric AE "$(printf '%s/out-%03d.png' "$tmp" "$i")" "$tmp/src.png" null: 2>&1 || true)
+  [ "${ae%% *}" = 0 ] || {
+    echo "ERROR: frame $i differs from $src ($ae pixels)" >&2
+    exit 1
+  }
+  i=$((i + 1))
+done
+echo "OK: $OUT ($i frames, $colors colours, $(stat -c %s "$OUT") bytes)"

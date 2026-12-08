@@ -116,10 +116,12 @@ next one goes to the menu (Port there brings the game back); set the
 Mate's UART to the board's rate first (`dmctl baud 5000000` for tools/display-sender or a Doom port at 5 Mbaud).
 The **Fit** row (in place of Timestamps) switches between filling the screen and fitting the picture inside the enclosure's rounded corners (the calibrated corner radius), so a status bar at the picture's edge is not cut off.
 
-| | |
-|---|---|
-| ![display view](img/port-display.png) | ![display settings](img/port-display-settings.png) |
-| Doom on a XIAO nRF52840 in the display view | Its settings: Fit, View |
+<table>
+<tr>
+<td width="296" valign="top"><img src="img/port-display.png" alt="display view" width="296"><br>Doom on a XIAO nRF52840 in the display view</td>
+<td width="296" valign="top"><img src="img/port-display-settings.png" alt="display settings" width="296"><br>Its settings: Fit, View</td>
+</tr>
+</table>
 
 Keys: in a terminal with the kitty keyboard protocol (kitty, foot, WezTerm, Ghostty; not inside GNU
 Screen / tmux) every press and release, Ctrl / Shift / Alt too. Elsewhere under X11 (any terminal, GNU Screen
@@ -322,6 +324,9 @@ works as without it.
   panic reason, the task and its backtrace as functions and source lines (the release's ELF is
   fetched by its SHA, or `--elf` of your build); `-o core.bin` saves the dump for `esp-coredump
   info_corefile --core-format raw -c core.bin <app.elf>`, `--erase` clears it.
+- **The Mate restarted by itself** (`dmctl diag`: "USB stall"): a program on the PC was killed in the
+  middle of a request (e.g. Ctrl+C during `dmctl screenshot`), which leaves the Mate's USB deaf; it
+  notices within 3 s and restarts, and the PC finds it again.
 - **The Mate does not answer:** replug it; if it does not start, hold BOOT while connecting USB and
   install a release (README).
 - **No UART text:** port XIAO vs Grove, the baud (`dmctl baud auto` while the target talks), the mode
