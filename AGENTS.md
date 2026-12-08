@@ -84,6 +84,8 @@ emulated) — `tools/xiao-console/run.sh` powers it down.
 
 Before a release: `TARGET_DEVICEID="…" tools/bench_test.py --soak 30 --rollback debug-mate-fw-v0.2.0.zip` on the bench (a release before v0.3.0: later ones confirm themselves after an update, so the rollback part needs an older one)
 (the test XIAO in the socket running the console): every port mode, the simulator, OTA and rollback, a soak.
+**Long soaks (`--soak 30` and more) only before a release** — while developing, verify with the bench and a
+short one (`--soak 5`) and leave the long ones to run overnight; do not hold a session (or the Mate) for them.
 `--flash-console release` installs the latest release's console instead of a build (and checks it identifies with that
 version). After a release the bench runs the released builds of both: `dmctl update` (the Mate, from GitHub) and
 `TARGET_DEVICEID="…" tools/xiao-console/run.sh --release` (the test XIAO's console, the release's `.hex`) — each then
