@@ -123,7 +123,7 @@ static void test_encoder()
 
 static std::string rows_of(const dm_ui_t &ui)
 {
-    static const char *names[] = {"port", "mode", "baud", "time", "type", "role", "device", "view"};
+    static const char *names[] = {"port", "mode", "baud", "time", "type", "role", "device", "view", "fit"};
     dm_port_row_t r[DM_PORT_ROWS_MAX];
     int n = dm_ui_port_rows(&ui, r);
     std::string s;
@@ -261,13 +261,32 @@ static void test_port_views()
     CHECK(ui.port_view == DM_VIEW_LOGIC, "UART: main → logic (no separate raw log)");
     dm_ui_handle(&ui, DM_EV_CLICK);
     CHECK(ui.port_view == DM_VIEW_DISPLAY && std::string(dm_ui_view_name(&ui)) == "display", "→ display");
-    // the display view: the wheel turns the board's game, click and long press keep the grammar
+    // the display view's fit replaces the timestamps row (the screen has room for 5 rows)
+    CHECK(rows_of(ui) == "port,mode,baud,fit,view", "%s", rows_of(ui).c_str());
+    CHECK(!ui.disp_inside, "fills by default");
+    ui.port_sel = 3;
+    dm_ui_handle(&ui, DM_EV_CLICK);
+    CHECK(ui.disp_inside, "fit: inside");
+    dm_ui_handle(&ui, DM_EV_CLICK);
+    CHECK(!ui.disp_inside, "fit: fill again");
+    ui.port_sel = 4;
+    // the display view: the wheel and the click belong to the board's game; the game is the innermost
+    // level: long → the settings, their long → the menu, the menu's Port → the game again
     int sel = ui.port_sel;
-    dm_ui_handle(&ui, DM_EV_LONG); // live
-    CHECK(ui.port_live, "display live");
+    dm_ui_handle(&ui, DM_EV_LONG); // the display view's settings: long goes to the menu
+    CHECK(ui.page == DM_PAGE_MENU, "settings (view display) long → the menu");
+    ui.menu_sel = DM_MENU_PORT;
+    dm_ui_handle(&ui, DM_EV_CLICK); // Port: the live view, i.e. the game
+    CHECK(ui.page == DM_PAGE_PORT && ui.port_live, "menu → the game");
     CHECK(dm_ui_handle(&ui, DM_EV_CW) == DM_ACT_DISP_RIGHT && dm_ui_handle(&ui, DM_EV_CCW) == DM_ACT_DISP_LEFT,
           "wheel → Right / Left");
-    dm_ui_handle(&ui, DM_EV_CLICK); // back to the settings, on the view row
+    CHECK(dm_ui_handle(&ui, DM_EV_CLICK) == DM_ACT_DISP_CLICK && ui.port_live, "click → the board's key, stays");
+    dm_ui_handle(&ui, DM_EV_LONG); // out of the game: the settings
+    CHECK(!ui.port_live && ui.page == DM_PAGE_PORT, "long → the settings");
+    dm_ui_handle(&ui, DM_EV_LONG); // the settings' long press: the menu, not back into the game
+    CHECK(ui.page == DM_PAGE_MENU && ui.port_live, "settings long → the menu");
+    ui.page = DM_PAGE_PORT;
+    ui.port_live = false;
     ui.port_sel = sel;
     dm_ui_handle(&ui, DM_EV_CLICK);
     CHECK(ui.port_view == DM_VIEW_MAIN, "→ main");

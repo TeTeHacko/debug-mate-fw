@@ -114,6 +114,28 @@ static void decode(const uint8_t *data, size_t n)
     }
 }
 
+/* The sender sends only the rows that changed since what it believes we have: a packet lost on the
+ * way (bytes dropped here, a damaged packet, a gap in the frame numbers) leaves rows stale until they
+ * change again — a menu drawn half. On a loss ask for the mode and a whole frame ("hello"), at most
+ * once a second. */
+static void resync_on_loss(void)
+{
+    static uint32_t seen;
+    static int64_t last;
+    uint32_t loss = s_dropped + s_rx->errors + s_scr.bad + s_scr.lost;
+    if (loss == seen) {
+        return;
+    }
+    int64_t now = esp_timer_get_time();
+    if (now - last < 1000000) {
+        return; /* counted next time */
+    }
+    seen = loss;
+    last = now;
+    static const uint8_t hello[] = "\0hello\r\n";
+    bridge_write(hello, sizeof hello);
+}
+
 static void decode_task(void *arg)
 {
     (void)arg;
@@ -127,6 +149,7 @@ static void decode_task(void *arg)
         }
         if (n) {
             decode(buf, n);
+            resync_on_loss();
         } else if (s_scr.copy_pending && xSemaphoreTake(s_lock, 0) == pdTRUE) {
             if (dm_disp_screen_publish(&s_scr)) { /* a frame that waited for the UI: no more bytes came */
                 s_new = true;
@@ -136,7 +159,7 @@ static void decode_task(void *arg)
     }
 }
 
-bool dispview_render(uint16_t *dst, int dst_w, int dst_h)
+bool dispview_render(uint16_t *dst, int dst_w, int dst_h, int corner_r)
 {
     if (!s_new || !s_rx) {
         return false;
@@ -144,7 +167,7 @@ bool dispview_render(uint16_t *dst, int dst_w, int dst_h)
     xSemaphoreTake(s_lock, portMAX_DELAY);
     s_new = false;
     int ow, oh;
-    dm_disp_fit(s_scr.w, s_scr.h, s_scr.aspect_w, s_scr.aspect_h, dst_w, dst_h, &ow, &oh);
+    dm_disp_fit_rounded(s_scr.w, s_scr.h, s_scr.aspect_w, s_scr.aspect_h, dst_w, dst_h, corner_r, &ow, &oh);
     int x0 = (dst_w - ow) / 2, y0 = (dst_h - oh) / 2;
     static int last_ow, last_oh;
     if (ow != last_ow || oh != last_oh) { /* another size: clear the borders */
@@ -202,10 +225,32 @@ void dispview_wheel(uint8_t usage)
     send_events(ev, dm_disp_wheel_turn(&s_wheel, usage, now_ms(), ev));
 }
 
+/* The button: Enter + Ctrl down, up after CLICK_MS (a game reads keys once a tic: a tap of zero
+ * length could fall between two). Doom: Enter selects in a menu, Ctrl fires in the game. */
+#define CLICK_MS 120u
+static bool s_click_down;
+static uint32_t s_click_up_ms;
+
+void dispview_click(void)
+{
+    if (s_click_down) {
+        return;
+    }
+    static const uint8_t down[2][2] = {{0xE0, 1}, {0x28, 1}};
+    send_events(down, 2);
+    s_click_down = true;
+    s_click_up_ms = now_ms() + CLICK_MS;
+}
+
 void dispview_tick(void)
 {
     uint8_t ev[1][2];
     send_events(ev, dm_disp_wheel_tick(&s_wheel, now_ms(), !s_active, ev));
+    if (s_click_down && (!s_active || (int32_t)(now_ms() - s_click_up_ms) >= 0)) {
+        static const uint8_t up[2][2] = {{0x28, 0}, {0xE0, 0}};
+        send_events(up, 2);
+        s_click_down = false;
+    }
 }
 
 void dispview_status(char *out, size_t n)

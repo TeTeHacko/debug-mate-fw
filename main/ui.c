@@ -332,9 +332,10 @@ static void build_uart(void)
     lv_obj_t *t = s_w.lbl_uart_title = make_label(s_w.uart, &s_font28, COL_UART, "UART");
     lv_obj_align(t, LV_ALIGN_TOP_MID, 0, 10);
 
-    /* Settings: up to DM_PORT_ROWS_MAX rows (dm_ui_port_rows), label left, value right. */
+    /* Settings: up to DM_PORT_ROWS_MAX rows (dm_ui_port_rows), label left, value right. Pitch 34 px:
+     * with five rows the last ends at 210, clear of the hint line at the bottom (36 px overlapped it). */
     for (int i = 0; i < DM_PORT_ROWS_MAX; i++) {
-        lv_obj_t *r = s_w.prow[i] = make_box(s_w.uart, 30, 44 + 36 * i, 236, 34);
+        lv_obj_t *r = s_w.prow[i] = make_box(s_w.uart, 30, 42 + 34 * i, 236, 32);
         lv_obj_set_style_pad_ver(r, 0, 0);
         lv_obj_set_overflow_visible(r, true); /* the 28 px value is taller than the row's inside */
         s_w.prow_label[i] = make_label(r, &s_font20, COL_DIM, "");
@@ -418,7 +419,7 @@ static void update_display_view(void)
     if (!display_view()) {
         return;
     }
-    if (s_disp_buf && dispview_render(s_disp_buf, DISP_HRES, DISP_VRES)) {
+    if (s_disp_buf && dispview_render(s_disp_buf, DISP_HRES, DISP_VRES, s_ui.disp_inside ? s_corner_r : 0)) {
         lv_obj_invalidate(s_w.disp_cv);
     }
     bool have = dispview_have_frame();
@@ -1288,7 +1289,7 @@ static void render_page(void)
     {
         dm_port_row_t rows[DM_PORT_ROWS_MAX];
         int n = dm_ui_port_rows(&s_ui, rows);
-        static const char *const label[] = {"Port", "Mode", "Baud", "Timestamps", "Type", "Role", "Device", "View"};
+        static const char *const label[] = {"Port", "Mode", "Baud", "Timestamps", "Type", "Role", "Device", "View", "Fit"};
         for (int i = 0; i < DM_PORT_ROWS_MAX; i++) {
             bool on = !s_ui.port_live && i < n;
             lv_obj_set_hidden(s_w.prow[i], !on);
@@ -1318,6 +1319,9 @@ static void render_page(void)
                 break;
             case DM_ROW_VIEW:
                 v = dm_ui_view_name(&s_ui);
+                break;
+            case DM_ROW_DISP_FIT:
+                v = s_ui.disp_inside ? "inside" : "fill";
                 break;
             case DM_ROW_I2C_EMU:
                 v = dm_emu_name[s_ui.i2c_emu];
@@ -1424,10 +1428,14 @@ static void apply_action(dm_ui_act_t act)
         port_emu_set(s_ui.i2c_emu, 0, 0, NULL);
         break;
     case DM_ACT_DISP_LEFT:
-        dispview_wheel(0x50); /* HID Left, held while the wheel turns */
+        dispview_wheel(0x5C); /* HID Keypad 4 (KP Left), held while the wheel turns: a board can tell
+                               * the wheel from a keyboard's arrows (Doom: turn, or up in its menu) */
         break;
     case DM_ACT_DISP_RIGHT:
-        dispview_wheel(0x4F); /* HID Right */
+        dispview_wheel(0x5E); /* HID Keypad 6 (KP Right) */
+        break;
+    case DM_ACT_DISP_CLICK:
+        dispview_click(); /* Enter + Ctrl: select in a menu, fire in Doom */
         break;
     case DM_ACT_NONE:
         break;

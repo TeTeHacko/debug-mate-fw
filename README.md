@@ -25,7 +25,7 @@ sniff, test or simulate sensors, a logic analyzer, and updates over USB.
 | see signals on two pins | Port → View → logic | `dmctl la -o cap.vcd --i2c`, Web UI | [logic analyzer](docs/USAGE.md#the-logic-analyzer) |
 | read levels, a DHT, an ultrasonic ranger | Port → IO | `dmctl io …` | [IO](docs/USAGE.md#the-two-ports-and-their-modes) |
 | know what is in the socket | BOARD: chip, firmware, bootloader, pins | `dmctl board`, `pins` | [the board](docs/USAGE.md#the-board-in-the-xiao-socket) |
-| show the board's own picture, play with the PC's keys | Port → View → display | `dmctl display` ([protocol](docs/DISPLAY.md): COBS frames over the UART) | [display](docs/USAGE.md#the-boards-own-picture-dmctl-display) |
+| show the board's own picture, play with the PC's keys | Port → View → display | `dmctl display`, Web UI ([protocol](docs/DISPLAY.md): COBS frames over the UART) | [display](docs/USAGE.md#the-boards-own-picture-dmctl-display) |
 | use it from a browser / terminal | — | `dmctl web` (localhost:8080), `dmctl tui` | [getting around](docs/USAGE.md#getting-around) |
 | update it, inspect a crash | — | `dmctl update`, `dmctl coredump` | [updates, crashes](docs/USAGE.md#updates-crashes-and-troubleshooting) |
 | share it between agents / scripts | — | `dmctl lock take --who …`, `--lock T`, `lock release` | [sharing](docs/USAGE.md#sharing-the-mate-between-sessions) |
@@ -50,6 +50,8 @@ The wheel browses at the current level, a click acts or goes deeper, a long pres
 | Power: U / I / P | Low power view | Statistics of the session |
 | ![graph](docs/img/power-graph.png) | ![board](docs/img/board.png) | ![pins](docs/img/pins.png) |
 | Current graph (log), click = time base | Board: chip, firmware, bootloader (SWD) | Pins of a XIAO nRF52840 as it sits in the Mate |
+| ![display view](docs/img/port-display.png) | ![display settings](docs/img/port-display-settings.png) | ![Web UI board display](docs/img/web-board-display.png) |
+| Display view: the board's own picture (Doom on a XIAO nRF52840) | Its settings: Fit fill / inside, View | The same frames in the Web UI, the PC's keys to the board |
 
 ## Quick start
 

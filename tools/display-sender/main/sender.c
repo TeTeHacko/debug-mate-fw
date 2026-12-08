@@ -217,7 +217,8 @@ void app_main(void)
         }
         float dt = (float)(now - last) / 1e6f;
         last = now;
-        x += 120 * dt * (float)(s_held[K_RIGHT] - s_held[K_LEFT]);
+        /* the arrows, or the Mate's wheel (Keypad 6 / Keypad 4) */
+        x += 120 * dt * (float)((s_held[K_RIGHT] || s_held[0x5E]) - (s_held[K_LEFT] || s_held[0x5C]));
         y += 120 * dt * (float)(s_held[K_DOWN] - s_held[K_UP]);
         x = x < 0 ? 0 : x > W - BOX_W ? W - BOX_W : x;
         y = y < 0 ? 0 : y > H - BOX_H ? H - BOX_H : y;

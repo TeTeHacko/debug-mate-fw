@@ -10,6 +10,7 @@ import importlib.util
 import os
 import re
 import struct
+import subprocess
 import sys
 import tempfile
 import time
@@ -318,6 +319,40 @@ class Update(unittest.TestCase):
             dmctl.lock_take(path, "agent D", 30)
             self.assertEqual(
                 dmctl.lock_release(path, None, force=True)["who"], "agent D"
+            )
+
+    def test_lock_dies_with_its_process(self) -> None:
+        """A lease taken for a process (web, display, `lock run`) is free once that process is gone,
+        whatever its time left; a session's lease (no pid) and a live process's stay."""
+        with (
+            tempfile.TemporaryDirectory() as d,
+            unittest.mock.patch.dict(os.environ, {"XDG_RUNTIME_DIR": d}),
+        ):
+            path = dmctl.lock_path("0a1b2c3d4e5f")
+            gone = subprocess.Popen([sys.executable, "-c", "pass"])
+            gone.wait()
+            dmctl.lock_take(path, "dmctl web display", 30, None, gone.pid)
+            self.assertIsNone(dmctl.lock_state(path), "its process exited: free")
+            tok = dmctl.lock_take(path, "agent", 30, None, os.getpid())
+            st = dmctl.lock_state(path)
+            self.assertEqual(st["pid"], os.getpid())
+            self.assertIn(f"while pid {os.getpid()} runs", dmctl.lock_describe(st))
+            dmctl.lock_take(path, "renewal", None, tok, gone.pid)
+            self.assertEqual(
+                dmctl.lock_state(path)["pid"],
+                os.getpid(),
+                "a renewal keeps the holder's pid",
+            )
+            dmctl.lock_release(path, tok)
+            dmctl.lock_take(path, "session", 30)
+            self.assertNotIn("pid", dmctl.lock_state(path))
+            with unittest.mock.patch.object(
+                dmctl.socket, "gethostname", return_value="other"
+            ):
+                dmctl.lock_release(path, None, force=True)
+                dmctl.lock_take(path, "elsewhere", 30, None, gone.pid)
+            self.assertIsNotNone(
+                dmctl.lock_state(path), "another host's process cannot be checked: kept"
             )
 
     def test_run_locked(self) -> None:

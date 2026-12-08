@@ -5,7 +5,8 @@ Two receivers: `dmctl display` on the PC (the board in the XIAO socket talks thr
 UART bridge, or a board on its own USB serial port talks to it directly: `--port`), and the Mate itself —
 the port's **display view** (UART mode, Port → View → display, or `dmctl view display`) draws the
 board's frames on its screen, scaled to fit (296×222 for 4:3), while the PC still gets the same bytes, so
-both can show it at once. The Mate's wheel holds Left / Right down while it turns; the Mate's UART
+both can show it at once. The Mate's wheel holds Keypad 4 / Keypad 6 (KP Left / KP Right: a board can tell it from a keyboard's
+arrows; treat them as Left / Right, or e.g. as Up / Down in a menu) down while it turns and its click sends Enter + Ctrl; the Mate's UART
 must run at the board's rate (`dmctl baud 5000000`).
 
 The protocol is small enough for any MCU: COBS framing, CRC-16, 8-bit indexed pixels at an offset.
@@ -53,7 +54,7 @@ with it reads no keys.
 
 | Type | Name | Payload | Meaning |
 |---|---|---|---|
-| `0x10` | KEY | `usage:u8 state:u8` | a key went down (state 1) or up (0): USB HID usage, keyboard page (0x07) — `a` 0x04 … `z` 0x1D, `1` 0x1E … `0` 0x27, Enter 0x28, Esc 0x29, Backspace 0x2A, Tab 0x2B, Space 0x2C, F1 0x3A … F12 0x45, Right 0x4F, Left 0x50, Down 0x51, Up 0x52, Left Ctrl 0xE0, Left Shift 0xE1, Left Alt 0xE2, Right Ctrl 0xE4, Right Shift 0xE5, Right Alt 0xE6 |
+| `0x10` | KEY | `usage:u8 state:u8` | a key went down (state 1) or up (0): USB HID usage, keyboard page (0x07) — `a` 0x04 … `z` 0x1D, `1` 0x1E … `0` 0x27, Enter 0x28, Esc 0x29, Backspace 0x2A, Tab 0x2B, Space 0x2C, F1 0x3A … F12 0x45, Right 0x4F, Left 0x50, Down 0x51, Up 0x52, Keypad 4 0x5C / Keypad 6 0x5E (the Mate's wheel), Left Ctrl 0xE0, Left Shift 0xE1, Left Alt 0xE2, Right Ctrl 0xE4, Right Shift 0xE5, Right Alt 0xE6 |
 
 Usages name physical keys, not characters: the board maps them to its own actions (Doom: arrows to
 move, Ctrl to fire, Space to open, …). On exit the receiver releases every key it pressed.

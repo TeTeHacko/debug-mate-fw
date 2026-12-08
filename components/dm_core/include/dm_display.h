@@ -112,6 +112,10 @@ uint16_t dm_disp_rgb565(uint8_t r, uint8_t g, uint8_t b);
  * frame's own when 0:0). */
 void dm_disp_fit(uint16_t w, uint16_t h, uint8_t aspect_w, uint8_t aspect_h, int dst_w, int dst_h,
                  int *out_w, int *out_h);
+/* Like dm_disp_fit, but the four corners of the centred rectangle must lie inside the rounded
+ * rectangle dst_w x dst_h with corner radius `radius` (the enclosure's cut-out). radius 0 = dm_disp_fit. */
+void dm_disp_fit_rounded(uint16_t w, uint16_t h, uint8_t aspect_w, uint8_t aspect_h, int dst_w, int dst_h,
+                         int radius, int *out_w, int *out_h);
 /* `shown` scaled (nearest) to out_w × out_h in RGB565, written at dst (row stride dst_stride pixels). */
 void dm_disp_scale565(const dm_disp_screen_t *s, uint16_t *dst, int dst_stride, int out_w, int out_h);
 
@@ -127,7 +131,8 @@ typedef struct {
     uint32_t release_ms;  /* when it goes up without another detent */
 } dm_disp_wheel_t;
 
-/* A detent of `usage`: up to 2 events (release the other key, press this one). */
+/* A detent of `usage`: up to 2 events (release the other key, press this one — again while it is
+ * held, like a key's auto-repeat: a menu moves one item per detent). */
 int dm_disp_wheel_turn(dm_disp_wheel_t *w, uint8_t usage, uint32_t now_ms, uint8_t ev[2][2]);
 /* Time passes: the release when the hold ran out (0 or 1 event). `force` releases now. */
 int dm_disp_wheel_tick(dm_disp_wheel_t *w, uint32_t now_ms, bool force, uint8_t ev[1][2]);

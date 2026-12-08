@@ -14,13 +14,13 @@ header .meta{color:var(--dim);font-size:13px}
 #conn{margin-left:auto;font-size:13px}
 #conn.ok{color:var(--uart)}#conn.bad{color:var(--warn)}
 main{display:grid;gap:12px;padding:12px 16px;max-width:1500px;margin:auto;grid-template-columns:1fr;
-  grid-template-areas:"power" "stats" "chart" "uart" "logic" "board" "display" "settings"}
-@media (min-width:760px){main{grid-template-columns:1fr 1fr;grid-template-areas:"power stats" "display settings" "chart chart" "uart uart" "logic logic" "board board"}}
-@media (min-width:1280px){main{grid-template-columns:1fr 1fr 1fr 326px;grid-template-areas:"power stats settings display" "chart chart chart chart" "uart uart uart uart" "logic logic logic logic" "board board board board"}}
+  grid-template-areas:"power" "stats" "chart" "uart" "logic" "board" "display" "live" "settings"}
+@media (min-width:760px){main{grid-template-columns:1fr 1fr;grid-template-areas:"power stats" "display settings" "live live" "chart chart" "uart uart" "logic logic" "board board"}}
+@media (min-width:1280px){main{grid-template-columns:1fr 1fr 1fr 326px;grid-template-areas:"power stats settings display" "live live live live" "chart chart chart chart" "uart uart uart uart" "logic logic logic logic" "board board board board"}}
 #s-logic{grid-area:logic}#s-board{grid-area:board}
 #lacv{width:100%;height:160px;display:block;background:#07090b;border:1px solid var(--line);border-radius:8px;cursor:grab}
 @media (min-width:1280px){#s-power .big{grid-template-columns:1fr;gap:4px}#s-power .big div{display:flex;align-items:baseline;gap:12px}#s-power .big span{order:-1;width:60px}}
-#s-power{grid-area:power}#s-stats{grid-area:stats}#s-settings{grid-area:settings}#s-display{grid-area:display}#s-chart{grid-area:chart}#s-uart{grid-area:uart}
+#s-power{grid-area:power}#s-stats{grid-area:stats}#s-settings{grid-area:settings}#s-display{grid-area:display}#s-live{grid-area:live}#s-chart{grid-area:chart}#s-uart{grid-area:uart}
 section{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:12px 14px;min-width:0}
 h2{font-size:13px;margin:0 0 8px;text-transform:uppercase;letter-spacing:.06em;color:var(--dim);font-weight:600;display:flex;gap:8px;align-items:center}
 h2 .sp{flex:1}
@@ -65,6 +65,8 @@ button.u.sel{border-color:var(--uart);color:var(--uart)}
 .console input:focus{outline:none;border-color:var(--uart)}
 .led{display:inline-block;width:9px;height:9px;border-radius:50%;background:#2a3038;margin-right:4px;vertical-align:middle}
 .led.rx{background:var(--uart)}.led.tx{background:var(--accent)}
+#bdv{display:block;width:100%;max-width:960px;margin:0 auto;image-rendering:pixelated;background:#000;border-radius:8px;outline:2px solid transparent}
+#bdv:focus{outline-color:var(--accent)}
 #screen{width:296px;max-width:100%;image-rendering:pixelated;border-radius:8px;background:#000;display:block}
 input[type=range]{accent-color:var(--power);flex:1;min-width:120px}
 .dim{color:var(--dim)}
@@ -155,6 +157,13 @@ input[type=range]{accent-color:var(--power);flex:1;min-width:120px}
     <h2>Display<span class="sp"></span><button id="shot">Snapshot</button></h2>
     <canvas id="screen" width="296" height="240"></canvas>
     <p class="dim" id="shotinfo">Snapshot = what the Mate display shows right now (~140 KB).</p>
+  </section>
+  <section id="s-live">
+    <h2>Board display<span class="sp"></span><span class="dim" id="bdinfo"></span>
+      <select id="bdtarget" title="the UART the frames come from"><option value="xiao">XIAO</option><option value="grove">Grove</option></select>
+      <button id="bdtoggle">Start</button></h2>
+    <canvas id="bdv" tabindex="0" width="296" height="240" hidden></canvas>
+    <p class="dim" id="bdhelp">The board's own picture (frames over its UART, docs/DISPLAY.md). Start takes the Mate's CDC port and UART mode; click the picture, then the keys go to the board (arrows, letters, digits, Enter, Esc, Space, Ctrl, Shift, Alt, F1–F12).</p>
   </section>
 </main>
 <script>
@@ -584,6 +593,107 @@ $("shot").onclick = async () => {
   } catch (e) { $("shotinfo").textContent = "snapshot failed: " + e.message; }
   $("shot").disabled = false;
 };
+
+/* ── the board's own picture: frames in, the browser's keys back (dmctl display, docs/DISPLAY.md) ── */
+const HIDKEYS = {
+  ArrowUp: 0x52, ArrowDown: 0x51, ArrowLeft: 0x50, ArrowRight: 0x4F, Enter: 0x28, NumpadEnter: 0x28, Escape: 0x29,
+  Backspace: 0x2A, Tab: 0x2B, Space: 0x2C, Minus: 0x2D, Equal: 0x2E, Comma: 0x36, Period: 0x37,
+  ControlLeft: 0xE0, ShiftLeft: 0xE1, AltLeft: 0xE2, ControlRight: 0xE4, ShiftRight: 0xE5, AltRight: 0xE6,
+};
+for (let i = 0; i < 26; i++) HIDKEYS["Key" + String.fromCharCode(65 + i)] = 0x04 + i;
+for (let i = 1; i <= 9; i++) HIDKEYS["Digit" + i] = 0x1E + i - 1;
+HIDKEYS.Digit0 = 0x27;
+for (let i = 1; i <= 12; i++) HIDKEYS["F" + i] = 0x39 + i;
+const NOPREVENT = new Set(["Tab"]); /* focus must stay leavable; the blur releases it */
+let bdRun = false, bdSeq = -1, bdHeld = new Map(), bdQueue = Promise.resolve(), bdShown = 0, bdT0 = 0, bdLost = 0, bdSize = "";
+function bdPost(path, q) {
+  return fetch("/api/display/" + path + (q ? "?" + new URLSearchParams(q) : ""), {method: "POST"});
+}
+function bdSend(usage, down) { /* in order, one at a time */
+  bdQueue = bdQueue.then(() => bdPost("key", {usage, down: down ? 1 : 0})).catch(() => {});
+}
+function bdReleaseAll() {
+  for (const u of bdHeld.keys()) bdSend(u, false);
+  bdHeld.clear();
+}
+function bdUi(run, msg) {
+  bdRun = run;
+  $("bdtoggle").textContent = run ? "Stop" : "Start";
+  $("bdtoggle").disabled = false; $("bdtarget").disabled = run;
+  $("bdv").hidden = !run && !bdSize;
+  if (msg !== undefined) $("bdinfo").textContent = msg;
+}
+function bdDraw(buf) {
+  const dv = new DataView(buf);
+  const w = dv.getUint16(4, true), h = dv.getUint16(6, true), an = dv.getUint8(8), ad = dv.getUint8(9);
+  bdSeq = dv.getUint32(0, true); bdLost = dv.getUint32(10, true);
+  const cv = $("bdv");
+  if (cv.width !== w || cv.height !== h) { cv.width = w; cv.height = h; }
+  cv.style.aspectRatio = an && ad ? an + " / " + ad : w + " / " + h;
+  bdSize = w + "×" + h;
+  const pal = new Uint32Array(256), px = new Uint8Array(buf, 14 + 768, w * h);
+  for (let i = 0; i < 256; i++) pal[i] = 0xFF000000 | dv.getUint8(14 + 3 * i + 2) << 16 | dv.getUint8(14 + 3 * i + 1) << 8 | dv.getUint8(14 + 3 * i);
+  const g = cv.getContext("2d"), img = g.createImageData(w, h), out = new Uint32Array(img.data.buffer);
+  for (let i = 0; i < w * h; i++) out[i] = pal[px[i]];
+  g.putImageData(img, 0, 0);
+  bdShown++;
+  const now = performance.now();
+  if (now - bdT0 >= 1000) {
+    $("bdinfo").textContent = bdSize + " · " + (bdShown * 1000 / (now - bdT0)).toFixed(1) + " fps · lost " + bdLost;
+    bdShown = 0; bdT0 = now;
+  }
+}
+async function bdLoop() {
+  bdT0 = performance.now(); bdShown = 0;
+  while (bdRun) {
+    try {
+      const r = await fetch("/api/display/frame?after=" + bdSeq + "&wait=500", {cache: "no-store"});
+      if (r.status === 200) bdDraw(await r.arrayBuffer());
+      else if (r.status === 204) {
+        const st = await get("/api/display/state");
+        if (!st.running) { bdHeld.clear(); bdUi(false, st.error || "stopped"); return; }
+      } else throw new Error(await r.text());
+    } catch (e) {
+      bdHeld.clear(); bdUi(false, "lost: " + e.message); return;
+    }
+  }
+}
+async function bdStart() {
+  $("bdtoggle").disabled = true; $("bdinfo").textContent = "starting…";
+  const r = await bdPost("start", {target: $("bdtarget").value});
+  if (!r.ok) { bdUi(false, (await r.text()).trim()); return; }
+  bdSeq = -1; bdSize = ""; bdUi(true, "waiting for a HELLO…");
+  $("bdv").hidden = false; $("bdv").focus();
+  bdLoop();
+}
+async function bdStop() {
+  $("bdtoggle").disabled = true;
+  bdReleaseAll();
+  await bdQueue;
+  bdRun = false;
+  await bdPost("stop");
+  bdUi(false, "stopped");
+}
+$("bdtoggle").onclick = () => bdRun ? bdStop() : bdStart();
+/* a display already running (started in another tab or through the API): show it right away */
+get("/api/display/state").then(st => {
+  if (st.running && !bdRun) { bdSeq = -1; bdSize = ""; bdUi(true, "attached"); $("bdv").hidden = false; bdLoop(); }
+}).catch(() => {});
+$("bdv").addEventListener("keydown", e => {
+  const u = HIDKEYS[e.code];
+  if (u === undefined || !bdRun) return;
+  if (!NOPREVENT.has(e.code)) e.preventDefault();
+  if (e.repeat || bdHeld.has(u)) return; /* the board keeps its own held state */
+  bdHeld.set(u, true); bdSend(u, true);
+});
+$("bdv").addEventListener("keyup", e => {
+  const u = HIDKEYS[e.code];
+  if (u === undefined || !bdRun) return;
+  e.preventDefault();
+  if (bdHeld.delete(u)) bdSend(u, false);
+});
+$("bdv").addEventListener("blur", bdReleaseAll);
+addEventListener("pagehide", () => { if (bdRun) navigator.sendBeacon("/api/display/stop"); }); /* the server releases held keys */
 
 /* ── controls ───────────────────────────────────────── */
 BAUDS.forEach(b => $("baud").add(new Option(b, b)));

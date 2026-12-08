@@ -286,6 +286,54 @@ class KeysTest(unittest.TestCase):
                          ["up", "ctrl", "F10", "a"])  # fmt: skip
 
 
+class FakeX:
+    """A stand-in for Xlib's Display: a focus window and a 256-bit key state."""
+
+    def __init__(self) -> None:
+        self.focus_id = 7
+        self.pressed: set[int] = set()
+        self.assigned: dict[int, int] = {}  # keysym -> keycode, unique, from 8
+
+    def get_input_focus(self):  # type: ignore[no-untyped-def]
+        return type("F", (), {"focus": type("W", (), {"id": self.focus_id})()})()
+
+    def keysym_to_keycodes(self, ks: int):  # type: ignore[no-untyped-def]
+        return [(self.assigned.setdefault(ks, 8 + len(self.assigned)), 0)]
+
+    def query_keymap(self) -> list[int]:
+        bits = [0] * 32
+        for c in self.pressed:
+            bits[c >> 3] |= 1 << (c & 7)
+        return bits
+
+
+class X11KeysTest(unittest.TestCase):
+    def test_press_release_and_focus(self) -> None:
+        from Xlib import XK
+
+        x = FakeX()
+        k = dd.X11Keys(x)
+
+        def code(name: str) -> int:
+            return x.assigned[XK.string_to_keysym(name)]
+
+        self.assertEqual(k.poll(), [])
+        x.pressed = {code("Control_L"), code("Up")}
+        self.assertEqual(
+            sorted(k.poll()), [(dd.UP, True), (dd.LCTRL, True)]
+        )  # Ctrl alone too
+        self.assertEqual(k.poll(), [])  # held: nothing new
+        x.pressed = {code("Up")}
+        self.assertEqual(k.poll(), [(dd.LCTRL, False)])
+        x.focus_id = 9  # another window: everything up, nothing sent
+        self.assertEqual(k.poll(), [(dd.UP, False)])
+        x.pressed = {code("a")}
+        self.assertEqual(k.poll(), [])
+        x.focus_id = 7
+        self.assertEqual(k.poll(), [(0x04, True)])
+        self.assertEqual(k.release_all(), [(0x04, False)])
+
+
 class DemoTest(unittest.TestCase):
     def test_demo_frames_and_keys(self) -> None:
         demo = dd.Demo()

@@ -53,8 +53,19 @@ static dm_ui_act_t handle_menu(dm_ui_t *ui, dm_ev_t ev)
 /* Port live view: the UART monitor's history; in IO output mode the wheel sets the level. */
 static dm_ui_act_t handle_monitor(dm_ui_t *ui, dm_ev_t ev)
 {
-    if (ui->port_view == DM_VIEW_DISPLAY && (ev == DM_EV_CW || ev == DM_EV_CCW)) {
-        return ev == DM_EV_CW ? DM_ACT_DISP_RIGHT : DM_ACT_DISP_LEFT; /* the board's game turns */
+    if (ui->port_view == DM_VIEW_DISPLAY) { /* the board's game: the wheel and the click are its keys */
+        switch (ev) {
+        case DM_EV_CW:
+            return DM_ACT_DISP_RIGHT;
+        case DM_EV_CCW:
+            return DM_ACT_DISP_LEFT;
+        case DM_EV_CLICK:
+            return DM_ACT_DISP_CLICK;
+        case DM_EV_LONG: /* out of the game: the settings (their long press then leads to the menu) */
+            ui->port_live = false;
+            ui->port_sel = 0;
+            return DM_ACT_NONE;
+        }
     }
     if (ui->port_view == DM_VIEW_LOGIC && (ev == DM_EV_CW || ev == DM_EV_CCW)) {
         int z = ui->la_zoom + (ev == DM_EV_CW ? 1 : -1); /* right = a longer time base */
@@ -175,7 +186,8 @@ int dm_ui_port_rows(const dm_ui_t *ui, dm_port_row_t rows[DM_PORT_ROWS_MAX])
     rows[n++] = DM_ROW_MODE;
     if (ui->port_mode == DM_PORT_UART) {
         rows[n++] = DM_ROW_BAUD;
-        rows[n++] = DM_ROW_TIME;
+        /* the display view has no log to timestamp: its row is the fit (the screen has room for 5) */
+        rows[n++] = ui->port_view == DM_VIEW_DISPLAY ? DM_ROW_DISP_FIT : DM_ROW_TIME;
     } else if (ui->port_mode == DM_PORT_IO && ui->grove) {
         rows[n++] = DM_ROW_IO_TYPE; /* the XIAO port has the passive levels only */
     } else if (ui->port_mode == DM_PORT_I2C) {
@@ -255,6 +267,9 @@ static dm_ui_act_t handle_port(dm_ui_t *ui, dm_ev_t ev)
             ui->page = DM_PAGE_BAUD;
             ui->baud_cursor = ui->baud_idx;
             return DM_ACT_NONE;
+        case DM_ROW_DISP_FIT:
+            ui->disp_inside = !ui->disp_inside;
+            return DM_ACT_NONE;
         case DM_ROW_TIME:
             ui->uart_ts = !ui->uart_ts;
             return DM_ACT_NONE;
@@ -264,9 +279,13 @@ static dm_ui_act_t handle_port(dm_ui_t *ui, dm_ev_t ev)
             return DM_ACT_PORT_CHANGED;
         }
         return DM_ACT_NONE;
-    case DM_EV_LONG: /* up: back to the live view */
+    case DM_EV_LONG: /* up: back to the live view; from the display view's settings to the menu (the
+                      * display view's long press leads here, its click belongs to the board) */
         ui->port_live = true;
         ui->port_sel = -1;
+        if (ui->port_view == DM_VIEW_DISPLAY && ui->port_mode == DM_PORT_UART) {
+            ui->page = DM_PAGE_MENU;
+        }
         return DM_ACT_NONE;
     }
     return DM_ACT_NONE;

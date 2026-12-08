@@ -9,13 +9,18 @@ from __future__ import annotations
 import contextlib
 import io
 import json
+import re
+import struct
+import tempfile
 import threading
+import time
 import unittest
 import urllib.error
 import urllib.request
+from pathlib import Path
 
 import usb.core
-from test_dmctl import FakeMate, dmctl
+from test_dmctl import ROOT, FakeMate, dmctl
 
 
 class Gone(FakeMate):
@@ -161,6 +166,219 @@ class WebServer(unittest.TestCase):
         self.assertEqual(
             err.getvalue().strip(), "web: KeyError: 'boom'", "other errors: one line"
         )
+
+
+class FakeSerial:
+    """The Mate's CDC port: `feed` is what the board sends, `written` what the PC wrote."""
+
+    def __init__(self) -> None:
+        self.rx = bytearray()
+        self.written = bytearray()
+        self.closed = False
+        self.timeout: float | None = 0
+        self.lock = threading.Lock()
+
+    @property
+    def in_waiting(self) -> int:
+        return len(self.rx)
+
+    def feed(self, data: bytes) -> None:
+        with self.lock:
+            self.rx += data
+
+    def read(self, n: int) -> bytes:
+        if self.closed:
+            raise OSError("closed")
+        with self.lock:
+            out, self.rx = bytes(self.rx[:n]), self.rx[n:]
+        if not out:
+            time.sleep(0.005)
+        return out
+
+    def write(self, data: bytes) -> int:
+        if self.closed:
+            raise OSError("closed")
+        self.written += data
+        return len(data)
+
+    def reset_input_buffer(self) -> None:
+        with self.lock:
+            self.rx.clear()
+
+    def close(self) -> None:
+        self.closed = True
+
+
+class SerialMate(FakeMate):
+    serial_number = "0A1B2C3D4E5F"
+
+
+def board_frame(n: int, color: int = 7) -> bytes:
+    """What a board sends: a 4x2 mode (aspect 4:3), a palette, a pixel run, FRAME n."""
+    dd = dmctl.dmdisplay_module()
+    pal = bytes([0, 0, 0, 10, 20, 30, 255, 0, 0]) + bytes([1, 2, 3]) * 253
+    return (
+        dd.hello(4, 2, (4, 3))
+        + dd.palette(pal)
+        + dd.pixels(0, bytes([0, 1, 2, color, 0, 1, 2, 1]))
+        + dd.frame(n)
+    )
+
+
+class DisplayApi(unittest.TestCase):
+    """/api/display/*: frames from a fake CDC port, keys back as KEY packets."""
+
+    def setUp(self) -> None:
+        self.ports: list[FakeSerial] = []
+        self.opened: list[tuple[str, int]] = []
+        self.devices = []
+        self.connects = 0
+
+        def open_serial(port: str, baud: int) -> FakeSerial:
+            self.opened.append((port, baud))
+            self.ports.append(FakeSerial())
+            return self.ports[-1]
+
+        def connect() -> FakeMate:
+            self.connects += 1
+            return self.mate
+
+        self.mate = SerialMate()
+        self.srv = dmctl.make_web_server(
+            connect,
+            "127.0.0.1",
+            0,
+            lambda link: dmctl.WebDisplay(link, open_serial),
+        )
+        self.base = f"http://127.0.0.1:{self.srv.server_address[1]}"
+        threading.Thread(target=self.srv.serve_forever, daemon=True).start()
+
+    def tearDown(self) -> None:
+        self.get("/api/display/stop", b"")
+        self.srv.shutdown()
+        self.srv.server_close()
+
+    get = WebServer.get
+
+    def post(self, path: str) -> tuple[int, bytes]:
+        return self.get(path, b"")
+
+    def test_start_frames_keys_stop(self) -> None:
+        code, body = self.get("/api/display/state")
+        self.assertEqual((code, json.loads(body)["running"]), (200, False))
+        self.assertEqual(self.get("/api/display/frame")[0], 204, "nothing yet")
+        code, body = self.post("/api/display/start?target=grove")
+        self.assertEqual(code, 200, body)
+        self.assertTrue(json.loads(body)["running"])
+        self.assertEqual(
+            self.opened, [("0A1B2C3D4E5F", 115200)], "the Mate's own UART rate"
+        )
+        self.assertIn((dmctl.SET_TARGET, 1, 0), self.mate.out, "UART on Grove")
+        port = self.ports[0]
+        self.assertIn(b"hello", bytes(port.written), "a receiver listens")
+        port.feed(board_frame(1))
+        code, frame = self.get("/api/display/frame?after=-1&wait=2000")
+        self.assertEqual(code, 200)
+        seq, w, h, an, ad, lost = struct.unpack_from(dmctl.DISPLAY_HEAD, frame)
+        self.assertEqual((seq, w, h, an, ad, lost), (1, 4, 2, 4, 3, 0))
+        self.assertEqual(len(frame), 14 + 768 + 8)
+        self.assertEqual(frame[14 + 3 : 14 + 6], bytes([10, 20, 30]), "palette 1")
+        self.assertEqual(frame[14 + 768 :], bytes([0, 1, 2, 7, 0, 1, 2, 1]))
+        self.assertEqual(self.get(f"/api/display/frame?after={seq}")[0], 204)
+        port.feed(board_frame(2))
+        code, frame = self.get(f"/api/display/frame?after={seq}&wait=2000")
+        self.assertEqual((code, struct.unpack_from("<I", frame)[0]), (200, 2))
+        st = json.loads(self.get("/api/display/state")[1])
+        self.assertEqual((st["w"], st["h"], st["frames"]), (4, 2, 2))
+        dd = dmctl.dmdisplay_module()
+        port.written.clear()
+        self.assertEqual(self.post("/api/display/key?usage=82&down=1")[0], 200)
+        self.assertEqual(self.post("/api/display/key?usage=44&down=1")[0], 200)
+        self.assertEqual(self.post("/api/display/key?usage=44&down=0")[0], 200)
+        self.assertEqual(
+            bytes(port.written),
+            dd.key(0x52, True) + dd.key(0x2C, True) + dd.key(0x2C, False),
+        )
+        port.written.clear()
+        code, body = self.post("/api/display/stop")  # the up arrow is still down
+        self.assertEqual((code, json.loads(body)["running"]), (200, False))
+        self.assertEqual(bytes(port.written), dd.key(0x52, False), "released")
+        self.assertTrue(port.closed, "the port is released")
+        self.assertEqual(self.get("/api/display/frame")[0], 204)
+        self.assertEqual(self.post("/api/display/key?usage=4&down=1")[0], 400)
+        self.assertEqual(self.post("/api/display/start")[0], 200, "can start again")
+        self.assertEqual(len(self.ports), 2)
+
+    def test_key_validation(self) -> None:
+        self.post("/api/display/start")
+        self.ports[0].written.clear()
+        for q in ("usage=0&down=1", "usage=256&down=1", "usage=4&down=2", "usage=x"):
+            self.assertEqual(self.post(f"/api/display/key?{q}")[0], 400, q)
+        self.assertEqual(self.post("/api/display/start?target=lan")[0], 400)
+        self.assertEqual(self.post("/api/display/start?baud=x")[0], 400)
+        self.assertEqual(bytes(self.ports[0].written), b"")
+        self.assertEqual(self.post("/api/display/nope")[0], 404)
+
+    def test_port_error_ends_the_display(self) -> None:
+        self.post("/api/display/start")
+        self.ports[0].closed = True  # unplugged
+        deadline = time.monotonic() + 3
+        while time.monotonic() < deadline:
+            st = json.loads(self.get("/api/display/state")[1])
+            if not st["running"]:
+                break
+            time.sleep(0.02)
+        self.assertFalse(st["running"])
+        self.assertIn("serial port", st["error"])
+
+    def test_start_with_baud_and_lease(self) -> None:
+        self.assertEqual(self.post("/api/display/start?baud=2000000")[0], 200)
+        self.assertEqual(self.opened[0][1], 2000000)
+
+    def test_page_uses_only_existing_endpoints(self) -> None:
+        """Every /api/display/NAME the page calls is one the server answers (not a 404)."""
+        page = (ROOT / "tools/web/index.html").read_text()
+        names = set(re.findall(r"/api/display/(\w+)", page))
+        names |= set(re.findall(r'bdPost\("(\w+)"', page))
+        self.assertEqual(names, {"state", "frame", "start", "stop", "key"})
+        for name in names:
+            body = None if name in ("state", "frame") else b""  # GET / POST
+            code = self.get(f"/api/display/{name}", body)[0]
+            self.assertNotEqual(code, 404, name)
+
+
+class DisplayLease(unittest.TestCase):
+    def test_held_by_someone_else_refuses_and_a_free_mate_is_taken_then_released(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            lock = Path(tmp) / "mate.lock"
+            link = dmctl.MateLink(lambda: SerialMate())
+            ports: list[FakeSerial] = []
+
+            def open_serial(port: str, baud: int) -> FakeSerial:
+                ports.append(FakeSerial())
+                return ports[-1]
+
+            disp = dmctl.WebDisplay(link, open_serial, lambda: lock, None)
+            holder = dmctl.lock_take(lock, "another session")
+            with self.assertRaises(dmctl.LockHeld):
+                disp.start("xiao", None)
+            self.assertFalse(ports, "the port stays untouched")
+            dmctl.lock_release(lock, holder)
+            disp.start("xiao", None)
+            self.assertEqual(
+                (dmctl.lock_state(lock) or {}).get("who"), "dmctl web display"
+            )
+            disp.stop()
+            self.assertIsNone(dmctl.lock_state(lock), "released with the display")
+            mine = dmctl.lock_take(lock, "me")
+            disp2 = dmctl.WebDisplay(link, open_serial, lambda: lock, mine)
+            disp2.start("xiao", None)
+            disp2.stop()
+            self.assertEqual(
+                (dmctl.lock_state(lock) or {}).get("token"), mine, "the session's stays"
+            )
 
 
 class Link(unittest.TestCase):

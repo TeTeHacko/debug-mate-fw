@@ -1,7 +1,7 @@
 #!/usr/bin/env -S uv run --quiet --script
 # /// script
 # requires-python = ">=3.11"
-# dependencies = ["pyserial==3.5"]
+# dependencies = ["pyserial==3.5", "python-xlib==0.33"]
 # ///
 """dmdisplay — show frames a board sends over its UART, in the terminal; the PC's keys go back.
 
@@ -498,6 +498,61 @@ class Keys:
         return out
 
 
+# X11 keysym names → USB HID usages: what the X server's key state can report
+X11_KEYS = {
+    **{chr(ord("a") + i): 0x04 + i for i in range(26)},
+    **{str(i): 0x1E + i - 1 for i in range(1, 10)},
+    "0": 0x27, "Return": 0x28, "Escape": 0x29, "BackSpace": 0x2A, "Tab": 0x2B, "space": 0x2C,
+    "minus": 0x2D, "equal": 0x2E, "comma": 0x36, "period": 0x37, "slash": 0x38,
+    "Right": RIGHT, "Left": LEFT, "Down": DOWN, "Up": UP,
+    **{f"F{i}": F1 + i - 1 for i in range(1, 13)},
+    "Control_L": LCTRL, "Shift_L": LSHIFT, "Alt_L": LALT,
+    "Control_R": RCTRL, "Shift_R": RSHIFT, "Alt_R": RALT, "ISO_Level3_Shift": RALT,
+}  # fmt: skip
+
+
+class X11Keys:
+    """The keyboard read from the X server (XQueryKeymap), not from the terminal: every press and
+    release, Ctrl / Shift / Alt alone too — in any X terminal, inside GNU Screen / tmux as well.
+    Only while the window that had the focus at the start has it (the terminal): elsewhere every
+    key is released and nothing is sent."""
+
+    def __init__(self, display=None) -> None:  # type: ignore[no-untyped-def]
+        if display is None:
+            from Xlib import display as xdisplay
+
+            display = xdisplay.Display()
+        self.d = display
+        self.focus = self._focus()
+        self.codes: dict[int, int] = {}
+        from Xlib import XK
+
+        for name, usage in X11_KEYS.items():
+            ks = XK.string_to_keysym(name)
+            for code, _index in self.d.keysym_to_keycodes(ks) if ks else ():
+                self.codes.setdefault(code, usage)
+        self.down: set[int] = set()
+
+    def _focus(self) -> int:
+        f = self.d.get_input_focus().focus
+        return int(getattr(f, "id", f))
+
+    def poll(self) -> list[tuple[int, bool]]:
+        if self._focus() != self.focus:
+            return self.release_all()
+        keymap = self.d.query_keymap()
+        now = {u for c, u in self.codes.items() if keymap[c >> 3] >> (c & 7) & 1}
+        evs = [(u, True) for u in sorted(now - self.down)]
+        evs += [(u, False) for u in sorted(self.down - now)]
+        self.down = now
+        return evs
+
+    def release_all(self) -> list[tuple[int, bool]]:
+        out = [(u, False) for u in sorted(self.down)]
+        self.down = set()
+        return out
+
+
 # --- sources ----------------------------------------------------------------------------------
 
 
@@ -781,8 +836,18 @@ def run(args: argparse.Namespace) -> int:
         sys.exit("ERROR: needs a terminal")
     saved = termios.tcgetattr(fd_in)
     tty.setraw(fd_in)
-    kitty = False if args.keys == "legacy" else kitty_supported(fd_in, fd_out)
+    kitty = False if args.keys in ("legacy", "x11") else kitty_supported(fd_in, fd_out)
     keys = Keys(kitty, hold=args.hold)
+    x11: X11Keys | None = None
+    if args.keys == "x11" or (
+        args.keys == "auto" and not kitty and os.environ.get("DISPLAY")
+    ):
+        try:
+            x11 = X11Keys()
+        except Exception as e:  # noqa: BLE001 — no X server, no python-xlib (Xlib has its own errors)
+            if args.keys == "x11":
+                termios.tcsetattr(fd_in, termios.TCSADRAIN, saved)
+                sys.exit(f"ERROR: --keys x11: {e}")
     dec, scr = Decoder(), Screen()
     size = shutil.get_terminal_size()
     ren = Renderer(size.columns, size.lines - 1, args.colors)
@@ -823,7 +888,19 @@ def run(args: argparse.Namespace) -> int:
                     st.text = t[-200:]
             elif scr.apply(kind, p):
                 done = True
+        resync_on_loss()
         return done
+
+    loss = {"seen": 0, "at": 0.0}
+
+    def resync_on_loss() -> None:
+        """The sender sends only changed rows: after a loss (a damaged packet, a frame gap) ask for
+        the mode and a whole frame again, at most once a second."""
+        n = dec.errors + scr.bad + scr.lost
+        now = time.monotonic()
+        if n != loss["seen"] and now - loss["at"] >= 1 and ser:
+            loss["seen"], loss["at"] = n, now
+            ser.write(command("hello"))
 
     try:
         while True:
@@ -833,13 +910,14 @@ def run(args: argparse.Namespace) -> int:
                     evs = keys.feed(os.read(fd_in, 4096), now)
                     if QUIT in evs:
                         return 0
-                    send([e for e in evs if isinstance(e, tuple)])
+                    if not x11:  # with X11 the terminal's bytes only bring Ctrl+C
+                        send([e for e in evs if isinstance(e, tuple)])
                 else:
                     assert ser is not None
                     dirty |= take(ser.read(ser.in_waiting or 1))
             if src:
                 dirty |= take(src.read())
-            send(keys.tick(now))
+            send(x11.poll() if x11 else keys.tick(now))
             if resized[0]:
                 resized[0] = False
                 size = shutil.get_terminal_size()
@@ -854,7 +932,11 @@ def run(args: argparse.Namespace) -> int:
                 last_status = now
                 mode = f"{scr.w}×{scr.h}" if scr.w else "waiting for a HELLO"
                 keys_s = (
-                    "kitty keys" if kitty else f"keys: auto-repeat ({args.hold:g} s)"
+                    "keys: X11"
+                    if x11
+                    else "kitty keys"
+                    if kitty
+                    else f"keys: auto-repeat ({args.hold:g} s)"
                 )
                 held = " ".join(sorted({name(u) for u in held_now})) or "-"
                 line = (
@@ -871,7 +953,7 @@ def run(args: argparse.Namespace) -> int:
                 parts.clear()
     finally:
         try:
-            send(keys.release_all())
+            send(x11.release_all() if x11 else keys.release_all())
             send([(u, False) for u in list(held_now)])
         except OSError:
             pass
@@ -905,9 +987,10 @@ def add_arguments(ap: argparse.ArgumentParser) -> None:
     ap.add_argument("--colors", choices=("truecolor", "256"), default="truecolor")
     ap.add_argument(
         "--keys",
-        choices=("auto", "legacy"),
+        choices=("auto", "legacy", "x11"),
         default="auto",
-        help="auto: the kitty keyboard protocol when the terminal has it",
+        help="auto: the kitty keyboard protocol when the terminal has it, else the X server's key "
+        "state (X11), else the terminal's bytes (legacy: auto-repeat)",
     )
     ap.add_argument(
         "--hold",

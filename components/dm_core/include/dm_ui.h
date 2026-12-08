@@ -64,13 +64,16 @@ typedef enum {
     DM_ROW_I2C_ROLE,
     DM_ROW_I2C_EMU, /* the emulated device (dm_i2cemu) */
     DM_ROW_VIEW,    /* what the live view shows (dm_port_view_t) */
+    DM_ROW_DISP_FIT, /* display view: fill the screen / fit inside the rounded corners (replaces TIME) */
 } dm_port_row_t;
 #define DM_PORT_ROWS_MAX 5
 
 /* What the port's live view shows: the mode's own view (UART log, I2C devices with their values,
  * IO values), the raw I2C transactions (sniff / device), or the logic analyzer of the two pins. */
 /* DM_VIEW_DISPLAY (UART only): the board's own picture in the Mate display protocol (docs/DISPLAY.md);
- * the wheel holds Left / Right down while it turns (dm_disp_wheel) */
+ * the wheel holds KP Left / KP Right down while it turns (dm_disp_wheel), a click is the board's key (Enter +
+ * Ctrl: select / fire in Doom); the game is the innermost level: a long press goes out to the settings,
+ * the next one to the menu */
 typedef enum { DM_VIEW_MAIN, DM_VIEW_LOG, DM_VIEW_LOGIC, DM_VIEW_DISPLAY, DM_PORT_VIEWS } dm_port_view_t;
 #define DM_LA_ZOOMS 4 /* the logic view's time bases (ui.c) */
 extern const char *const dm_port_view_name[DM_PORT_VIEWS]; /* "main", "log", "logic", "display" — see dm_ui_view_name */
@@ -102,6 +105,7 @@ typedef enum {
     DM_ACT_EMU_KIND,       /* new i2c_emu (the emulated I2C device) */
     DM_ACT_DISP_LEFT,      /* display view: a wheel detent → Left held (dm_disp_wheel) */
     DM_ACT_DISP_RIGHT,     /* … Right held */
+    DM_ACT_DISP_CLICK,     /* display view: a click → the board's action key (Enter + Ctrl) */
 } dm_ui_act_t;
 
 typedef struct dm_ui {
@@ -114,6 +118,7 @@ typedef struct dm_ui {
     dm_i2c_role_t i2c_role;
     int i2c_emu; /* dm_emu_kind_t of the I2C device role */
     dm_port_view_t port_view;
+    bool disp_inside; /* display view: the picture fits inside the rounded corners (else fills the screen) */
     int la_zoom; /* logic view time base 0..DM_LA_ZOOMS-1 */
     bool io_out;     /* IO output mode: pin 1 released (high) or driven low */
     int uart_scroll; /* monitor: lines back from the newest (0 = follow); the renderer clamps it */

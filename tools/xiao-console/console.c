@@ -12,6 +12,9 @@
  *   off         System OFF; any character from the Mate wakes it (reset, banner says so)
  *   led r|g|b|all on|off                   on-board RGB LED (active low, P0.26 / P0.30 / P0.06)
  * UART tests: burst <n> (n numbered lines), baud <rate> (switch the target's rate, try `dmctl baud auto`).
+ * Display: disp [n] sends n (default 10) frames of a test picture in the Mate display protocol
+ * (docs/DISPLAY.md; dispenc.h: 64x48, 8 colour bars over a binary frame counter) at the current baud,
+ * about 3 frames per second at 115200 Bd; the Mate's display view shows them (dmctl view display).
  * Other: help, info, uptime, temp, echo <text>.
  * I2C bus exerciser: `i2c` turns D6 / D7 into an I2C master (TWIM0, SCL = D6, SDA = D7, 100 kHz,
  * internal pull-ups) for good — the UART is gone until a reset. Every 2 s it probes 0x08..0x77
@@ -30,6 +33,8 @@
  * The banner carries "FW-ID: xiao-console <version>", which the Mate shows as the firmware.
  */
 #include <stdint.h>
+
+#include "dispenc.h"
 
 #define REG(a) (*(volatile uint32_t *)(a))
 
@@ -507,6 +512,29 @@ static void exerciser(int crossed)
     }
 }
 
+/* ── display test picture ── */
+
+static void disp_put(void *ctx, const uint8_t *p, uint32_t len)
+{
+    (void)ctx;
+    for (uint32_t i = 0; i < len; i++) {
+        putc_((char)p[i]); /* raw: no CR insertion */
+    }
+}
+
+static void disp_run(uint32_t frames)
+{
+    static uint8_t buf[DISPENC_PACKET_MAX];
+    puts_("disp ");
+    putu(frames);
+    puts_(" frames\n");
+    for (uint32_t n = 0; n < frames; n++) {
+        dispenc_frame((uint16_t)n, buf, disp_put, 0);
+        sleep_ms(100);
+    }
+    puts_("disp done\n");
+}
+
 /* ── commands ── */
 
 static void help(void)
@@ -514,6 +542,7 @@ static void help(void)
     puts_("power:  busy <ms> | sleep <ms> | pulse <on_ms> <off_ms> <count> [led] | off\n"
           "        led r|g|b|all on|off\n"
           "uart:   burst <n> | baud <rate> | echo <text>\n"
+          "disp:   disp [n] (n frames of a test picture in the Mate display protocol, default 10)\n"
           "info:   help | info | uptime | temp\n"
           "i2c:    i2c (D6 / D7 become an I2C master scanning + reading the bus every 2 s, until reset),\n"
           "        i2cx (the same with SDA on D6, SCL on D7: a bus wired the other way round)\n"
@@ -663,6 +692,10 @@ static void cmd(char *line)
             }
         }
         puts_("rates: 9600 19200 38400 57600 115200 230400 460800 921600 1000000\n");
+    } else if (streq(line, "disp")) {
+        disp_run(10);
+    } else if ((a = word(line, "disp")) && parse_u32(&a, &x) && x > 0 && x < 100000) {
+        disp_run(x);
     } else if (streq(line, "i2c")) {
         exerciser(0);
     } else if (streq(line, "i2cx")) {

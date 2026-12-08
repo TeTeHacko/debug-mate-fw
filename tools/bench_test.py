@@ -29,6 +29,9 @@ Parts (each PASS / FAIL with what it saw; the exit code is the number of failure
   io             IO levels and the XIAO port's pull-ups
   stream         5 s of the sample stream: no frame lost
   screen         screenshot, a remote wheel turn and back
+  display        the console's `disp 10` (the Mate display protocol, tools/xiao-console/dispenc.h) with
+                 the Mate in its display view: the screenshot shows the 8 colour bars in order, then
+                 the last frame's counter (9); the view goes back to Power
   web            dmctl web: /api/status, /api/update, setting the emulated device
   ota            the build (build/debug-mate-fw.bin) over USB twice; a corrupted image and a
                  merged one refused, the Mate still runs
@@ -503,6 +506,79 @@ def t_screen(b: Bench, a: argparse.Namespace) -> str:
     return f"{w}x{h}"
 
 
+DISP_COLORS = [  # the test picture's bars (tools/xiao-console/dispenc.h)
+    (255, 0, 0),
+    (0, 255, 0),
+    (0, 0, 255),
+    (255, 255, 0),
+    (0, 255, 255),
+    (255, 0, 255),
+    (255, 255, 255),
+    (255, 128, 0),
+]
+
+
+def disp_picture(
+    w: int, h: int, raw: bytes
+) -> tuple[list[tuple[int, int, int]], int, int, int]:
+    """The display view's picture in a screenshot: (the 8 bar colours, the counter's value, the
+    picture's width, height). The picture is the non-black area (it is scaled to fit, letterboxed)."""
+    px = [raw[2 * i] | raw[2 * i + 1] << 8 for i in range(w * h)]
+
+    def rgb(c: int) -> tuple[int, int, int]:
+        return (
+            (c >> 11 & 31) * 255 // 31,
+            (c >> 5 & 63) * 255 // 63,
+            (c & 31) * 255 // 31,
+        )
+
+    rows = [sum(1 for x in range(w) if px[y * w + x]) for y in range(h)]
+    cols = [sum(1 for y in range(h) if px[y * w + x]) for x in range(w)]
+    ys = [y for y, n in enumerate(rows) if n * 2 >= max(rows)]
+    xs = [x for x, n in enumerate(cols) if n * 2 >= max(cols)]
+    check(bool(max(rows)) and len(xs) > 100, "no picture on the display (all black)")
+    x0, x1, y0, y1 = xs[0], xs[-1], ys[0], ys[-1]
+    pw, ph = x1 - x0 + 1, y1 - y0 + 1
+    bars = [
+        rgb(px[(y0 + ph * 2 // 5) * w + x0 + (k * 2 + 1) * pw // 16]) for k in range(8)
+    ]
+    y = y0 + ph * 11 // 12  # the counter row: 16 cells, the MSB first, white = 1
+    value = 0
+    for c in range(16):
+        value = value << 1 | (
+            1 if sum(rgb(px[y * w + x0 + (c * 2 + 1) * pw // 32])) > 450 else 0
+        )
+    return bars, value, pw, ph
+
+
+def t_display(b: Bench, a: argparse.Namespace) -> str:
+    b.console()
+    b.dev.ctrl_transfer(dm.REQ_OUT, dm.SET_VIEW, dm.VIEWS["display"], 0xFFFF)
+    try:
+        time.sleep(0.5)
+        b.send("disp 10")
+        time.sleep(1.2)
+        disp_picture(*dm.read_screen(b.dev))  # mid-run: a picture is up
+        # the display view keeps the bytes out of the scrollback (frames, not text): the console's
+        # "disp done" never reaches the log, so watch the picture's frame counter for the last one
+        end = time.monotonic() + 15
+        while True:
+            bars, value, pw, ph = disp_picture(*dm.read_screen(b.dev))
+            if value == 9 or time.monotonic() > end:
+                break
+            time.sleep(0.5)
+    finally:
+        b.dev.ctrl_transfer(dm.REQ_OUT, dm.SET_VIEW, dm.VIEWS["u"], 0xFFFF)
+    for k, (got, want) in enumerate(zip(bars, DISP_COLORS, strict=True)):
+        check(
+            all(abs(g - w) <= 60 for g, w in zip(got, want, strict=True)),
+            f"bar {k}: {got}, expected about {want}",
+        )
+    check(value == 9, f"the frame counter reads {value}, the last frame is 9")
+    check(abs(pw / ph - 4 / 3) < 0.1, f"the picture is {pw}x{ph}, not 4:3")
+    return f"8 bars in order, last frame {value}, picture {pw}x{ph} px"
+
+
 def t_web(b: Bench, a: argparse.Namespace) -> str:
     srv = dm.make_web_server(lambda: dm.find(b.serial), "127.0.0.1", 0)
     threading.Thread(target=srv.serve_forever, daemon=True).start()
@@ -691,6 +767,7 @@ PARTS: list[tuple[str, Callable[[Bench, argparse.Namespace], str]]] = [
     ("io", t_io),
     ("stream", t_stream),
     ("screen", t_screen),
+    ("display", t_display),
     ("web", t_web),
     ("ota", t_ota),
     ("coredump", t_coredump),
@@ -733,7 +810,7 @@ def main() -> int:
     token = os.environ.get("DMCTL_LOCK")
     mine = token is not None and (dm.lock_state(lock) or {}).get("token") == token
     try:
-        token = dm.lock_take(lock, "bench_test.py", None, token)
+        token = dm.lock_take(lock, "bench_test.py", None, token, os.getpid())
     except dm.LockHeld as e:
         print(dm.lock_held_message(e.args[0]), file=sys.stderr)
         return dm.LOCK_EXIT

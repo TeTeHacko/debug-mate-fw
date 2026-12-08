@@ -1,7 +1,7 @@
 #!/usr/bin/env -S uv run --quiet --script
 # /// script
 # requires-python = ">=3.11"
-# dependencies = ["pyusb==1.3.1", "pyelftools==0.33"]
+# dependencies = ["pyusb==1.3.1", "pyelftools==0.33", "pyserial==3.5"]
 # ///
 """dmctl — remote control of the XIAO Debug Mate via USB vendor control requests.
 
@@ -59,10 +59,14 @@ import json
 import os
 import re
 import secrets
+import select
+import socket
+import socketserver
 import struct
 import subprocess
 import sys
 import tempfile
+import termios
 import threading
 import time
 import urllib.parse
@@ -1465,6 +1469,8 @@ def _lock_file(path: Path):  # type: ignore[no-untyped-def]
                 state = None
             if state and state.get("until", 0) < time.time():
                 state = None  # expired: its holder stopped renewing it
+            if state and not lock_holder_alive(state):
+                state = None  # its process is gone (killed, the terminal closed): no lease left behind
             box: dict[str, dict | None] = {"state": state}
             yield box
             f.seek(0)
@@ -1475,6 +1481,21 @@ def _lock_file(path: Path):  # type: ignore[no-untyped-def]
             fcntl.flock(f, fcntl.LOCK_UN)
 
 
+def lock_holder_alive(st: dict) -> bool:
+    """A lease held by a process (web, display, `lock run`) lives only as long as that process on this
+    host; a session's lease (`lock take`) has no pid and lives by its time alone."""
+    pid = st.get("pid")
+    if not pid or st.get("host") != socket.gethostname():
+        return True
+    try:
+        os.kill(int(pid), 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        pass  # someone else's process: alive
+    return True
+
+
 def lock_state(path: Path) -> dict | None:
     with _lock_file(path) as box:
         return box["state"]
@@ -1483,13 +1504,19 @@ def lock_state(path: Path) -> dict | None:
 def lock_describe(st: dict) -> str:
     since = time.strftime("%H:%M", time.localtime(st["since"]))
     until = time.strftime("%H:%M", time.localtime(st["until"]))
-    return f"{st['who']} (since {since}, until {until} unless renewed)"
+    held = f"while pid {st['pid']} runs, " if st.get("pid") else ""
+    return f"{st['who']} (since {since}, {held}until {until} unless renewed)"
 
 
 def lock_take(
-    path: Path, who: str, ttl_min: float | None = None, token: str | None = None
+    path: Path,
+    who: str,
+    ttl_min: float | None = None,
+    token: str | None = None,
+    pid: int | None = None,
 ) -> str:
-    """The lease for `who`; renewed when `token` is the holder's. Raises LockHeld otherwise."""
+    """The lease for `who`; renewed when `token` is the holder's. Raises LockHeld otherwise.
+    `pid`: a new lease ends with that process too (lock_holder_alive); a renewal keeps the holder's."""
     with _lock_file(path) as box:
         st = box["state"]
         if st and st["token"] != token:
@@ -1504,6 +1531,12 @@ def lock_take(
             "until": now + ttl_min * 60,
             "ttl_min": ttl_min,
         }
+        owner = st.get("pid") if st else pid
+        if owner:
+            box["state"] |= {
+                "pid": owner,
+                "host": st["host"] if st else socket.gethostname(),
+            }
         return str(box["state"]["token"])
 
 
@@ -1607,7 +1640,7 @@ def run_locked(
     """`cmd` under the lease: this session's (token), else one taken for the command only; renewed
     while it runs. Raises LockHeld when someone else holds it."""
     mine = token is not None and (lock_state(path) or {}).get("token") == token
-    tok = lock_take(path, who, ttl_min, token)
+    tok = lock_take(path, who, ttl_min, token, os.getpid())
     ttl = float((lock_state(path) or {}).get("ttl_min", LOCK_TTL_MIN))
     try:
         with lock_heartbeat(path, tok, ttl):
@@ -1965,8 +1998,205 @@ class WebUpdate:
             job.update(state="error", message=str(e))
 
 
-class WebServer(http.server.HTTPServer):
-    """One request at a time (the USB device is not shared between threads)."""
+DISPLAY_HEAD = "<IHHBBI"  # frame header: seq, w, h, aspect n, d, frames lost; then 768 B palette + w*h
+
+
+class WebDisplay:
+    """The Web UI's display panel: the board's frames (docs/DISPLAY.md, tools/dmdisplay.py's Decoder
+    and Screen) read from the Mate's CDC port while a page has the panel on, its keys written back.
+    Only one process can usefully read that port, so it is opened on start and closed on stop (or
+    when the link dies); the Mate's UART is switched to the board at its current rate, as
+    `dmctl display` does, under the lease (taken for the duration unless the session holds it)."""
+
+    def __init__(
+        self,
+        link: MateLink,
+        open_serial: Callable[[str, int], Any] | None = None,
+        lock_path_fn: Callable[[], Path] | None = None,
+        lease: str | None = None,
+    ) -> None:
+        self.link = link
+        self.open_serial = open_serial
+        self.lock_path_fn = lock_path_fn
+        self.lease = lease  # the session's lease id (--lock / DMCTL_LOCK)
+        self.cond = threading.Condition()
+        self.wlock = threading.Lock()  # one writer to the port at a time
+        self.ser: Any = None
+        self.thread: threading.Thread | None = None
+        self.stop_flag = threading.Event()
+        self.leases = contextlib.ExitStack()
+        self.error = ""
+        self.held: set[int] = set()  # usages the board has been told are down
+        self.seq = 0
+        self.frame = b""
+        self.info: dict[str, Any] = {}
+
+    @property
+    def running(self) -> bool:
+        return self.thread is not None and self.thread.is_alive()
+
+    def state(self) -> dict:
+        with self.cond:
+            return {
+                "running": self.running,
+                "error": self.error,
+                "seq": self.seq,
+            } | self.info
+
+    def start(self, target: str, baud: int | None) -> dict:
+        if self.running:
+            return self.state()
+        self.thread = None
+        dm = dmdisplay_module()
+        path = self.lock_path_fn() if self.lock_path_fn else None
+        mine = (
+            path is not None
+            and bool(self.lease)
+            and (lock_state(path) or {}).get("token") == self.lease
+        )
+        try:
+            if path:
+                tok = lock_take(
+                    path, "dmctl web display", None, self.lease, os.getpid()
+                )
+                ttl = float((lock_state(path) or {}).get("ttl_min", LOCK_TTL_MIN))
+                if not mine:  # taken for the panel only
+                    self.leases.callback(lock_release, path, tok)
+                self.leases.enter_context(lock_heartbeat(path, tok, ttl))
+            serial = ""
+
+            def prepare(dev: Any) -> int:
+                nonlocal serial
+                serial = dev.serial_number or ""
+                if port_info(dev)["mode"] != "uart":
+                    port_info(dev, "uart")
+                dev.ctrl_transfer(REQ_OUT, SET_TARGET, int(target == "grove"), 0)
+                return status_baud(dev)
+
+            rate = self.link.call(prepare)
+            rate = baud or rate or dm.DEFAULT_BAUD
+            try:
+                port = serial if self.open_serial else dm.mate_port(serial)
+            except SystemExit as e:  # mate_port's "no / more than one port"
+                raise RuntimeError(str(e).removeprefix("ERROR: ")) from None
+            try:
+                self.ser = (self.open_serial or dm.open_port)(port, rate)
+            except OSError as e:
+                raise RuntimeError(f"cannot open {port}: {e}") from None
+            # opening sets the Mate's UART to the port's rate: drop what came before
+            time.sleep(0.1)
+            self.ser.reset_input_buffer()
+            # "a receiver listens": the sender answers with its mode and a whole frame
+            self.ser.write(dm.command("hello"))
+        except BaseException:
+            self.close()
+            raise
+        with self.cond:
+            self.error, self.seq, self.frame = "", 0, b""
+            self.info = {"port": port, "baud": rate, "target": target, "w": 0, "h": 0}
+        self.stop_flag.clear()
+        self.thread = threading.Thread(target=self.read_loop, args=(dm,), daemon=True)
+        self.thread.start()
+        return self.state()
+
+    def read_loop(self, dm: Any) -> None:
+        dec, scr = dm.Decoder(), dm.Screen()
+        ser = self.ser
+        fileno = getattr(ser, "fileno", None)
+        resync_seen, resync_at = 0, 0.0
+        try:
+            while not self.stop_flag.is_set():
+                # wait for bytes a little (not spin) without touching ser.timeout: pyserial would
+                # reconfigure the port and re-set its rate its own way, which fails above 4 Mbaud
+                # (termios2 set it) and silently ended this thread
+                if fileno is not None:
+                    select.select([fileno()], [], [], 0.05)
+                data = ser.read(max(1, getattr(ser, "in_waiting", 0)))
+                if not data and fileno is None:
+                    time.sleep(0.01)
+                done = False
+                for kind, p in dec.feed(data):
+                    if kind is not None and scr.apply(kind, p):
+                        done = True
+                loss = dec.errors + scr.bad + scr.lost
+                if loss != resync_seen and time.monotonic() - resync_at >= 1:
+                    # only changed rows come: after a loss ask for a whole frame again
+                    resync_seen, resync_at = loss, time.monotonic()
+                    with contextlib.suppress(OSError):
+                        ser.write(dm.command("hello"))
+                if not done:
+                    continue
+                pal = bytes(c for rgb in scr.shown_pal for c in rgb)
+                head = struct.pack(DISPLAY_HEAD, 0, scr.w, scr.h, *scr.aspect, scr.lost)
+                with self.cond:
+                    self.seq += 1
+                    self.frame = (
+                        struct.pack("<I", self.seq) + head[4:] + pal + scr.shown
+                    )
+                    self.info.update(
+                        w=scr.w,
+                        h=scr.h,
+                        aspect=list(scr.aspect),
+                        frames=scr.frames,
+                        lost=scr.lost,
+                        errors=dec.errors + scr.bad,
+                    )
+                    self.cond.notify_all()
+        except (OSError, ValueError, termios.error) as e:  # unplugged, reset, port gone
+            if not self.stop_flag.is_set():
+                with self.cond:
+                    self.error = f"serial port: {e}"
+        finally:
+            with self.cond:
+                self.cond.notify_all()
+
+    def wait_frame(self, after: int, wait_s: float) -> bytes | None:
+        """The newest frame when it is newer than `after`, waiting up to wait_s for one."""
+        with self.cond:
+            self.cond.wait_for(lambda: self.seq != after and bool(self.frame), wait_s)
+            return self.frame if self.seq != after and self.frame else None
+
+    def press(self, usage: int, down: bool) -> None:
+        """A KEY packet to the board (a HID usage pressed / released)."""
+        if not self.running:
+            raise RuntimeError("the display is not running")
+        with self.wlock:
+            try:
+                self.ser.write(dmdisplay_module().key(usage, down))
+                (self.held.add if down else self.held.discard)(usage)
+            except (OSError, AttributeError) as e:
+                raise RuntimeError(f"serial port: {e}") from None
+
+    def close(self) -> None:
+        """Releases the port and the lease (idempotent)."""
+        ser, self.ser = self.ser, None
+        if ser is not None:
+            with contextlib.suppress(Exception):
+                ser.close()
+        self.leases.close()
+        self.leases = contextlib.ExitStack()
+
+    def stop(self) -> dict:
+        """Releases the keys still down on the board, closes the port."""
+        self.stop_flag.set()
+        with self.wlock, contextlib.suppress(Exception):
+            for usage in sorted(self.held):
+                self.ser.write(dmdisplay_module().key(usage, False))
+        self.held.clear()
+        if self.thread is not None:
+            self.thread.join(2)
+        self.close()
+        self.thread = None
+        with self.cond:
+            self.frame, self.info = b"", {}
+        return self.state()
+
+
+class WebServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
+    """A thread per request (the display's frame polls wait for the next frame); the USB device is
+    not shared between them: everything but /api/display/* runs under MateLink.lock."""
+
+    daemon_threads = True
 
     def handle_error(self, request: Any, client_address: Any) -> None:
         exc = sys.exc_info()[1]
@@ -1976,13 +2206,17 @@ class WebServer(http.server.HTTPServer):
 
 
 def make_web_server(
-    connect: Callable[[], Any], bind: str = "127.0.0.1", port: int = 8080
+    connect: Callable[[], Any],
+    bind: str = "127.0.0.1",
+    port: int = 8080,
+    display: Callable[[MateLink], WebDisplay] | None = None,
 ) -> WebServer:
     """The Web UI server: tools/web/index.html (re-read per request) and its API
     (/api/status|chart|log|screen, POST /api/set|uart) mapped to USB vendor requests."""
     page = Path(__file__).resolve().parent / "web/index.html"
     link = MateLink(connect)
     upd = WebUpdate(link)
+    disp = display(link) if display else WebDisplay(link)
 
     class Handler(http.server.BaseHTTPRequestHandler):
         def log_message(self, fmt: str, *a: object) -> None:  # quiet
@@ -2000,8 +2234,18 @@ def make_web_server(
             url = urllib.parse.urlsplit(self.path)
             q = dict(urllib.parse.parse_qsl(url.query))
             try:
-                with link.lock:  # an update runs in a thread between these requests
+                # an update runs in a thread between these requests; the display's own state
+                # (frames, keys) needs no USB, only its start does (through link.call)
+                with (
+                    contextlib.nullcontext()
+                    if url.path.startswith("/api/display/")
+                    else link.lock
+                ):
                     fn(url.path, q)
+            except LockHeld as e:
+                self.reply(
+                    f"{lock_held_message(e.args[0])}\n".encode(), "text/plain", 423
+                )
             except MateMissing as e:
                 self.reply(f"{e}\n".encode(), "text/plain", 503)
             except usb.core.USBError as e:
@@ -2028,6 +2272,20 @@ def make_web_server(
             ):  # also while the Mate reboots into the new firmware
                 info = upd.info(check="check" in q)
                 self.reply(json.dumps(info).encode(), "application/json")
+                return
+            if path == "/api/display/state":
+                self.reply(json.dumps(disp.state()).encode(), "application/json")
+                return
+            if path == "/api/display/frame":
+                # the newest frame newer than ?after=SEQ (waits up to ?wait= ms), else 204
+                frame = disp.wait_frame(
+                    int_param(q, "after", -1, -1, 0xFFFFFFFF),
+                    int_param(q, "wait", 0, 0, 2000) / 1000,
+                )
+                if frame is None:
+                    self.reply(b"", "application/octet-stream", 204)
+                else:
+                    self.reply(frame, "application/octet-stream")
                 return
             dev = link.get()
             if path == "/api/status":
@@ -2068,6 +2326,23 @@ def make_web_server(
             else:
                 self.reply(b"not found\n", "text/plain", 404)
 
+        def display_post(self, path: str, q: dict[str, str]) -> None:
+            if path == "/api/display/start":
+                target = choice(q, "target", ("xiao", "grove")) or "xiao"
+                baud = int_param(q, "baud", 0, 0, 5_000_000) if "baud" in q else 0
+                st = disp.start(target, baud or None)
+            elif path == "/api/display/stop":
+                st = disp.stop()
+            elif path == "/api/display/key":
+                usage = int_param(q, "usage", 0, 1, 255)
+                choice(q, "down", ("0", "1"))
+                disp.press(usage, q.get("down") == "1")
+                st = disp.state()
+            else:
+                self.reply(b"not found\n", "text/plain", 404)
+                return
+            self.reply(json.dumps(st).encode(), "application/json")
+
         def post(self, path: str, q: dict[str, str]) -> None:
             n = int(self.headers.get("Content-Length", 0) or 0)
             if not 0 <= n <= WEB_BODY_MAX:
@@ -2080,6 +2355,9 @@ def make_web_server(
             if path == "/api/update":
                 upd.start()
                 self.reply(b"OK\n", "text/plain")
+                return
+            if path.startswith("/api/display/"):
+                self.display_post(path, q)
                 return
             if path not in ("/api/uart", "/api/set"):
                 self.reply(b"not found\n", "text/plain", 404)
@@ -2160,7 +2438,12 @@ def web(args: argparse.Namespace) -> int:
         devs = find_all(args.serial)
         return devs[0] if len(devs) == 1 else None
 
-    srv = make_web_server(connect, args.bind, args.port)
+    lease = args.lock or os.environ.get("DMCTL_LOCK")
+
+    def display(link: MateLink) -> WebDisplay:
+        return WebDisplay(link, None, lambda: lock_path(lock_serial(args)), lease)
+
+    srv = make_web_server(connect, args.bind, args.port, display)
     print(f"Web UI over USB: http://{args.bind}:{args.port}/  (Ctrl+C to stop)")
     with contextlib.suppress(KeyboardInterrupt):
         srv.serve_forever()

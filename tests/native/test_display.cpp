@@ -220,6 +220,25 @@ static void test_fit_and_scale()
     dm_disp_fit(100, 200, 0, 0, 296, 240, &w, &h);
     CHECK(w == 120 && h == 240, "tall: %dx%d", w, h);
 
+    // rounded: the corners must lie inside the cut-out
+    dm_disp_fit_rounded(320, 200, 4, 3, 296, 240, 0, &w, &h);
+    CHECK(w == 296 && h == 222, "radius 0 = plain fit: %dx%d", w, h);
+    dm_disp_fit_rounded(320, 200, 4, 3, 296, 240, 80, &w, &h);
+    CHECK(w < 296 && h < 222 && w * 3 / 4 >= h - 1 && w * 3 / 4 <= h + 1, "radius 80 keeps 4:3: %dx%d", w, h);
+    {
+        int x0 = (296 - w) / 2, y0 = (240 - h) / 2, dx = 80 - x0, dy = 80 - y0;
+        CHECK(dx <= 0 || dy <= 0 || dx * dx + dy * dy <= 80 * 80, "corner inside (%dx%d)", w, h);
+        int w2 = w + 1, h2 = w2 * 3 / 4, x1 = (296 - w2) / 2, y1 = (240 - h2) / 2;
+        int ex = 80 - x1, ey = 80 - y1;
+        CHECK(ex > 0 && ey > 0 && ex * ex + ey * ey > 80 * 80, "it is the largest");
+    }
+    dm_disp_fit_rounded(100, 200, 0, 0, 296, 240, 80, &w, &h); // tall: corners are clear of the arc
+    CHECK(w == 120 && h == 240, "tall picture unaffected: %dx%d", w, h);
+    dm_disp_fit_rounded(100, 200, 0, 0, 296, 240, 400, &w, &h); // radius clamped to half the screen
+    CHECK(w >= 1 && h >= 1 && h <= 240 && w <= 296, "huge radius: %dx%d", w, h);
+    dm_disp_fit_rounded(1, 1, 0, 0, 4, 4, 2, &w, &h);
+    CHECK(w >= 1 && h >= 1 && w <= 4 && h <= 4, "tiny: %dx%d", w, h);
+
     static uint8_t build[4], shown[4];
     dm_disp_screen_t s;
     dm_disp_screen_init(&s, build, shown, 4);
@@ -311,7 +330,8 @@ static void test_wheel()
     dm_disp_wheel_t w = {};
     uint8_t ev[2][2], one[1][2];
     CHECK(dm_disp_wheel_turn(&w, 0x4F, 1000, ev) == 1 && ev[0][0] == 0x4F && ev[0][1] == 1, "Right down");
-    CHECK(dm_disp_wheel_turn(&w, 0x4F, 1100, ev) == 0, "another detent: still down");
+    CHECK(dm_disp_wheel_turn(&w, 0x4F, 1100, ev) == 1 && ev[0][0] == 0x4F && ev[0][1] == 1,
+          "another detent: a repeated press (a menu moves one item per detent)");
     CHECK(dm_disp_wheel_tick(&w, 1249, false, one) == 0, "held 150 ms after the last detent");
     CHECK(dm_disp_wheel_tick(&w, 1250, false, one) == 1 && one[0][0] == 0x4F && one[0][1] == 0, "then up");
     CHECK(dm_disp_wheel_tick(&w, 2000, false, one) == 0, "once");

@@ -38,7 +38,7 @@ From the PC everything works without touching the Mate:
 
 | | |
 |---|---|
-| `dmctl web` | the Web UI on http://localhost:8080/: power, graph, UART log + console, port modes, the simulated sensors, the logic analyzer, the board and its pins, a display snapshot, settings, firmware update |
+| `dmctl web` | the Web UI on http://localhost:8080/: power, graph, UART log + console, port modes, the simulated sensors, the logic analyzer, the board and its pins, a display snapshot, the board's own picture, settings, firmware update |
 | `dmctl tui` | a full-screen terminal UI: power, a current sparkline, the UART log and a console (Mate commands start with `/`, `/help`) |
 | `dmctl status [--json]` | one line of everything; `--json` is what the Web UI gets |
 | `dmctl press cw\|ccw\|click\|long`, `view …`, `screenshot F.png` | the wheel, the pages and the screen remotely |
@@ -109,15 +109,38 @@ dmctl display --port /dev/serial/by-id/usb-…-if00   # a board on its own USB p
 
 **On the Mate's own screen:** in UART mode the port has a **display** view (Port → View → display, or
 `dmctl view display`): the board's frames fill the screen while the PC still gets the same bytes, so the
-terminal and the Mate can show them at once. The wheel holds Left / Right down while it turns (a game turns smoothly); set the
+terminal and the Mate can show them at once. The wheel holds Keypad 4 / 6 (KP Left / Right) down while it turns (Doom turns smoothly, or moves through its
+menu), a click is the board's key
+(Enter + Ctrl: select in Doom's menu, fire in the game); a long press leaves the game for the settings, the
+next one goes to the menu (Port there brings the game back); set the
 Mate's UART to the board's rate first (`dmctl baud 5000000` for tools/display-sender or a Doom port at 5 Mbaud).
+The **Fit** row (in place of Timestamps) switches between filling the screen and fitting the picture inside the enclosure's rounded corners (the calibrated corner radius), so a status bar at the picture's edge is not cut off.
+
+| | |
+|---|---|
+| ![display view](img/port-display.png) | ![display settings](img/port-display-settings.png) |
+| Doom on a XIAO nRF52840 in the display view | Its settings: Fit, View |
 
 Keys: in a terminal with the kitty keyboard protocol (kitty, foot, WezTerm, Ghostty; not inside GNU
-Screen / tmux) every press and release, Ctrl / Shift / Alt too; elsewhere a key counts as held while
-its auto-repeat comes (`--hold` for the first repeat's delay). `--colors 256` for terminals without
+Screen / tmux) every press and release, Ctrl / Shift / Alt too. Elsewhere under X11 (any terminal, GNU Screen
+included) the viewer reads the keyboard from the X server — exact presses and releases, Ctrl alone too — while
+the terminal's window has the focus (`--keys x11`, automatic when `DISPLAY` is set); without X a key counts as
+held while its auto-repeat comes (`--keys legacy`, `--hold` for the first repeat's delay). `--colors 256` for terminals without
 true colour. It takes the Mate's lease itself while it runs (none to type when the Mate is free).
 Ctrl+C quits and releases every key. The frames pass through the Mate's scrollback as
 binary lines, so `dmctl log` shows noise meanwhile.
+
+**In the Web UI** (`dmctl web`): the **Board display** card draws the frames at full resolution in a
+canvas (the aspect from the board's HELLO, fps and lost frames shown). **Start** switches the Mate to
+UART mode on the chosen port (XIAO / Grove), opens its CDC port at the Mate's current UART rate and
+takes the Mate's lease for as long as the panel runs (the session's, if `dmctl web` got `--lock` /
+`DMCTL_LOCK`; refused while someone else holds it); **Stop** (or closing the page) releases the port,
+the lease and any key still held. Click the picture to focus it: the browser's key presses *and*
+releases go to the board (arrows, letters, digits, Enter, Esc, Space, Tab, Backspace, Ctrl / Shift /
+Alt, F1–F12, `-` `=` `,` `.`), and every held key is released when the picture loses focus. Only one
+program can read the Mate's CDC port, so `dmctl display` and the panel exclude each other.
+
+![Web UI board display](img/web-board-display.png)
 
 ## Flashing and debugging: SWD
 
@@ -257,7 +280,9 @@ A ready-made test target: `xiao-console-<tag>.uf2` from each release for a XIAO 
 RESET, copy it to the `XIAO-SENSE` drive) — a UART console (`help`), known current patterns (`busy`,
 `sleep`, `pulse`, `off`), UART bursts and baud switching, `i2c` (an I2C bus exerciser on D6 / D7
 that reads the usual sensors — e.g. the Mate's simulated ones) and `i2cs` (an I2C slave at `0x42`
-for testing the Mate's XIAO-port master).
+for testing the Mate's XIAO-port master), `disp [n]` (n frames of a test picture in the
+[display protocol](DISPLAY.md): colour bars over a frame counter — put the Mate in its display view
+first, `dmctl view display`).
 
 ## Sharing the Mate between sessions
 
@@ -280,8 +305,11 @@ session, a test loop), however long.
 
 While someone else holds it, every command that changes the Mate or drives the target refuses
 (exit 75, saying who holds it); reading (`status`, `log`, `version`, `diag`, `screenshot`) always
-works. A lease expires after 30 minutes without use (`--ttl`), so a session that died does not block
-the Mate for ever; `dmctl lock release --force` breaks one that is stale. `tools/flash.sh`,
+works. A lease a process holds for itself (`dmctl web`'s display, `dmctl display`, `dmctl lock run`,
+`dmctl swd`, `bench_test.py`) ends with that process — killed, its terminal closed — and the Mate is
+free at once. A session's lease (`dmctl lock take`) expires after 30 minutes without use (`--ttl`), so
+a session that died does not block the Mate for ever; `dmctl lock release --force` breaks one that is
+stale. `tools/flash.sh`,
 `tools/xiao-console/run.sh` and `tools/bench_test.py` respect it. Nobody holding it = everything
 works as without it.
 

@@ -366,7 +366,7 @@ options:
 
 ```
 usage: dmctl display [-h] [--port PORT | --demo] [--baud BAUD] [--colors {truecolor,256}]
-                     [--keys {auto,legacy}] [--hold S] [--fps FPS] [--send TEXT] [--measure S]
+                     [--keys {auto,legacy,x11}] [--hold S] [--fps FPS] [--send TEXT] [--measure S]
                      [--sweep BAUDS] [--target {xiao,grove}]
 
 options:
@@ -376,7 +376,9 @@ options:
   --baud BAUD           the link's rate (opening the port sets the Mate's UART to it); default:
                         through the Mate its current rate, else 921600
   --colors {truecolor,256}
-  --keys {auto,legacy}  auto: the kitty keyboard protocol when the terminal has it
+  --keys {auto,legacy,x11}
+                        auto: the kitty keyboard protocol when the terminal has it, else the X
+                        server's key state (X11), else the terminal's bytes (legacy: auto-repeat)
   --hold S              legacy keys: how long a key stays down waiting for its first auto-repeat
   --fps FPS             redraw at most this often
   --send TEXT           a text command for the board at start (repeatable), e.g. "mode rows" for

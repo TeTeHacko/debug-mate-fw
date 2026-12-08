@@ -356,6 +356,41 @@ void dm_disp_fit(uint16_t w, uint16_t h, uint8_t aspect_w, uint8_t aspect_h, int
     *out_h = oh < 1 ? 1 : oh;
 }
 
+void dm_disp_fit_rounded(uint16_t w, uint16_t h, uint8_t aspect_w, uint8_t aspect_h, int dst_w, int dst_h,
+                         int radius, int *out_w, int *out_h)
+{
+    dm_disp_fit(w, h, aspect_w, aspect_h, dst_w, dst_h, out_w, out_h);
+    if (radius <= 0) {
+        return;
+    }
+    if (radius > dst_w / 2) {
+        radius = dst_w / 2;
+    }
+    if (radius > dst_h / 2) {
+        radius = dst_h / 2;
+    }
+    /* shrink (keeping the aspect: the width drives, the height follows) until the corner fits */
+    uint32_t aw = aspect_w && aspect_h ? aspect_w : w, ah = aspect_w && aspect_h ? aspect_h : h;
+    for (int ow = *out_w; ow >= 1; ow--) {
+        int oh = (int)((uint32_t)ow * ah / aw);
+        if (oh < 1) {
+            oh = 1;
+        }
+        if (oh > *out_h) {
+            continue; /* never taller than the plain fit */
+        }
+        int x0 = (dst_w - ow) / 2, y0 = (dst_h - oh) / 2;
+        int dx = radius - x0, dy = radius - y0;
+        if (dx <= 0 || dy <= 0 || dx * dx + dy * dy <= radius * radius) {
+            *out_w = ow;
+            *out_h = oh;
+            return;
+        }
+    }
+    *out_w = 1;
+    *out_h = 1;
+}
+
 void dm_disp_scale565(const dm_disp_screen_t *s, uint16_t *dst, int dst_stride, int out_w, int out_h)
 {
     if (!s->have || out_w <= 0 || out_h <= 0) {
@@ -383,12 +418,12 @@ int dm_disp_wheel_turn(dm_disp_wheel_t *w, uint8_t usage, uint32_t now_ms, uint8
         n++;
         w->held = 0;
     }
-    if (!w->held) {
-        ev[n][0] = usage;
-        ev[n][1] = 1;
-        n++;
-        w->held = usage;
-    }
+    /* every detent is a press, the first one and the ones while it is held (a key's auto-repeat):
+     * a game keeps turning, a menu moves one item per detent */
+    ev[n][0] = usage;
+    ev[n][1] = 1;
+    n++;
+    w->held = usage;
     w->release_ms = now_ms + DM_DISP_WHEEL_HOLD_MS;
     return n;
 }
