@@ -168,22 +168,25 @@ A port of this firmware to Rust (esp-hal + Embassy, no ESP-IDF) lives on the
 `dmctl update` keeps installing the C release, `dmctl update debug-mate-fw-rust-<tag>.bin` tries the
 Rust one and `dmctl update --force` goes back. It may replace the C firmware once it has proven itself.
 
-The same Mate and test XIAO, 2026-12-09: 12 rounds alternating the two builds overnight (power, the
-stream, SWD), then the parts Rust has improved since measured again on another host (the sampler
-while sniffing, the update, the display), C v0.3.6's firmware against Rust v0.3.6-rust.1's:
+The same Mate and test XIAO, measured 2026-12-09 through a USB 2.0 hub: 4 rounds alternating the
+released builds C v0.3.6 and Rust v0.3.6-rust.1 (5 min at rest and 5 min streaming each, then the
+performance parts of the bench). The rows marked "another host" were measured on another PC the same
+day. Without a hub, some USB 3 controllers make every request over EP0 about ten times slower for
+both firmwares ([USAGE](docs/USAGE.md#updates-crashes-and-troubleshooting)).
 
 | Metric | C | Rust | Unit | Note |
 |---|---:|---:|---|---|
-| Power, idle | 127.5 | 125.9 | mA | whole Mate, backlight 80 %, 6 × 10 min each |
-| Power, streaming samples | 129.0 | 127.9 | mA | `dmctl stream` running, 6 × 10 min each |
-| Sample stream | 4964 | 4996 | S/s | no frame lost in either |
-| INA228 sampler, idle | 4981 | 5000 | S/s | median |
-| INA228 sampler, I2C sniffer on | 4990 | 4992 | S/s | median; minimum 4807 vs 4945 |
-| SWD read | 112 | 194 | KiB/s | OpenOCD `dump_image` of 256 KB nRF52840 flash (overnight host) |
-| Firmware update, 740 KB image | 5.2 | 5.5 | s | erase, transfer, check |
+| Power, idle | 135.3 | 131.6 | mA | whole Mate, backlight 80 %, 2 × 5 min each |
+| Power, streaming samples | 136.8 | 132.3 | mA | `dmctl stream` running, 2 × 5 min each |
+| Sample stream | 4963 | 4998 | S/s | no frame lost in either |
+| INA228 sampler, idle | 4984 | 5001 | S/s | median |
+| INA228 sampler, I2C sniffer on | 4890 | 4994 | S/s | median; minimum 4792 vs 4977 |
+| SWD read | 169 | 224 | KiB/s | OpenOCD `dump_image` of 256 KB nRF52840 flash |
+| Firmware update, receiving | 195 | 153 | KB/s | the other build's image: 740 KB in 3.8 s, 1008 KB in 6.6 s |
+| Firmware update, 740 KB image | 5.2 | 5.5 | s | erase, transfer, check (another host) |
 | Firmware image | 1008 | 740 | KB | |
-| Display protocol frames | 5.4 | 5.8 | s | the bench's display part |
-| Screenshot in the display view | 0.26 | 0.35 | s | 142 KB over EP0 |
+| Display protocol frames | 5.3 | 5.1 | s | the bench's display part |
+| Screenshot in the display view | 0.26 | 0.35 | s | 142 KB over EP0 (another host) |
 | Unexpected restarts | 0 | 0 | | |
 
 ## Build and flash

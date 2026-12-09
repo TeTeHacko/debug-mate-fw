@@ -358,6 +358,12 @@ works as without it.
   notices within 3 s and restarts, and the PC finds it again.
 - **The Mate does not answer:** replug it; if it does not start, hold BOOT while connecting USB and
   install a release (README).
+- **Screenshots, the Web UI and other `dmctl` requests are slow on one PC** (a screenshot takes
+  seconds, the display view lags): some USB 3 host controllers (seen on an AMD 600-series chipset)
+  serve a full-speed device plugged straight into their port one control transaction per 1 ms USB
+  frame — a 4 KB request then takes ~90 ms instead of ~5-10 ms. The Mate has the data ready (measured
+  on the Mate itself), so no firmware can help: **put a USB 2.0 hub between them**, whose transaction
+  translator brings it to ~5 ms. The UART bridge, SWD and the sample stream are hardly affected.
 - **No UART text:** port XIAO vs Grove, the baud (`dmctl baud auto` while the target talks), the mode
   (I2C / IO take the pins off the UART).
 - **The I2C tester says "bus stuck":** a line held low — a device crashed mid-transfer (9 clocks were
