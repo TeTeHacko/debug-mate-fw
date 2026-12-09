@@ -34,6 +34,15 @@ The pages:
 - **Power:** U / I / P, low power, statistics, graph.
 - **Board:** chip, firmware, bootloader; the wheel switches to the **pins** view.
 
+The icons along the bottom of the menu say who uses the Mate from the PC (each shown only while true):
+
+| Icon | Colour | Meaning |
+|---|---|---|
+| USB plug | green (UART) | a program has the UART bridge's serial port open (DTR set: a terminal, `dmctl display`, the Web UI's board display) |
+| eye | white | a PC client drove the Mate in the last 3 s (`dmctl`, the Web UI, the TUI) |
+| upload arrow | blue (POWER) | the raw sample stream runs (`dmctl stream`, `dmctl plot`) |
+| gear | lime (SWD) | a debugger uses the SWD probe (OpenOCD, pyOCD, probe-rs; until 1 s after its last packet) |
+
 From the PC everything works without touching the Mate:
 
 | | |
