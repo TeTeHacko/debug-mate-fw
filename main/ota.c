@@ -154,6 +154,15 @@ size_t ota_status(uint8_t out[DM_OTA_STATUS_SIZE])
     return DM_OTA_STATUS_SIZE;
 }
 
+int ota_percent(void)
+{
+    taskENTER_CRITICAL(&s_mux);
+    dm_ota_t o = s_o;
+    taskEXIT_CRITICAL(&s_mux);
+    bool running = (o.state == DM_OTA_BUSY || o.state == DM_OTA_READY) && o.size;
+    return running ? (int)((uint64_t)o.written * 100 / o.size) : -1;
+}
+
 bool ota_begin(uint32_t size)
 {
     uint32_t cap = slot_size();

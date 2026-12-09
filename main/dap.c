@@ -43,6 +43,12 @@ static void (*s_job)(void *);
 static void *s_job_arg;
 static SemaphoreHandle_t s_job_done, s_job_lock;
 static volatile int64_t s_last_host_us;
+static volatile uint32_t s_bytes; /* DAP request + response bytes, running (the menu's throughput) */
+
+uint32_t dap_bytes(void)
+{
+    return s_bytes;
+}
 #define HOST_QUIET_US 1000000 /* no host packet for 1 s and no debug port connected = idle */
 
 /* IN transfer finished (TinyUSB task) → the next response may go out. Waiting on this instead
@@ -117,6 +123,7 @@ static void dap_task(void *arg)
         }
         s_last_host_us = esp_timer_get_time();
         uint32_t n = DAP_ExecuteCommand(req.data, resp) & 0xFFFFU;
+        s_bytes += req.len + n;
         /* Previous response still on the wire → wait for its completion (tud_vendor_tx_cb wakes us).
          * Asked from the stack's own busy flag: a flag of our own stayed set when the host
          * disconnected or reset the bus mid-transfer, and the first request after reconnecting

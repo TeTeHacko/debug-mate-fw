@@ -12,5 +12,7 @@ bool dap_run_exclusive(void (*fn)(void *), void *arg, uint32_t timeout_ms);
 bool dap_host_waiting(void);
 /* A debugger on the PC is using the SWD port (connected, or a packet within the last second). */
 bool dap_host_active(void);
+/* Bytes of DAP requests and responses so far (wraps): the SWD throughput in the menu. */
+uint32_t dap_bytes(void);
 /* One CMSIS-DAP command (request → response, DAP_PACKET_SIZE buffers), only from such a job. */
 uint32_t dap_exec(const uint8_t *request, uint8_t *response);

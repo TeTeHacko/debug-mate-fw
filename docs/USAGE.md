@@ -34,14 +34,24 @@ The pages:
 - **Power:** U / I / P, low power, statistics, graph.
 - **Board:** chip, firmware, bootloader; the wheel switches to the **pins** view.
 
-The icons along the bottom of the menu say who uses the Mate from the PC (each shown only while true):
+The pictograms along the bottom of the menu show what the PC does with the Mate right now, each
+while it lasts (a request counts for 3 s), in this order:
 
-| Icon | Colour | Meaning |
+| Pictogram | Colour | The PC … |
 |---|---|---|
-| USB plug | green (UART) | a program has the UART bridge's serial port open (DTR set: a terminal, `dmctl display`, the Web UI's board display) |
-| eye | white | a PC client drove the Mate in the last 3 s (`dmctl`, the Web UI, the TUI) |
-| upload arrow | blue (POWER) | the raw sample stream runs (`dmctl stream`, `dmctl plot`) |
-| gear | lime (SWD) | a debugger uses the SWD probe (OpenOCD, pyOCD, probe-rs; until 1 s after its last packet) |
+| USB plug | green | has the UART bridge's serial port open (a terminal, `dmctl display`, the Web UI's board display) |
+| circular arrows | grey | reads the state: status, measurements, graph, port view, diagnostics (`dmctl status`, the Web UI, the TUI) |
+| eye | white | uses the Mate's own screen: screenshot, wheel / button, page, calibration pattern |
+| list | green | reads the target's UART output (`dmctl log`, the Web UI's or TUI's log) |
+| keyboard | green | sends text to the target (`dmctl send`, a console) |
+| pencil | white | changes a setting: port, mode, baud, pull-ups, backlight, a statistics reset |
+| crossed arrows | green | works the bus: I2C transactions, the simulated sensor, an IO output |
+| film | green | runs the logic analyzer |
+| drive | lime | probes the board in the socket or reads its pins |
+| download arrow + `47 %` | white | updates the firmware: its progress |
+| warning sign | orange | reads or erases the crash core dump |
+| upload arrow | blue | receives the raw sample stream (`dmctl stream`, `dmctl plot`) |
+| gear + `140 KiB/s` | lime | debugs over the SWD probe (OpenOCD, pyOCD, probe-rs; until 1 s after its last packet), with its throughput from 1 KiB/s |
 
 From the PC everything works without touching the Mate:
 

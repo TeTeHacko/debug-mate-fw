@@ -16,6 +16,7 @@
 #include "dm_leds.h"
 #include "dm_i2cemu.h"
 #include "dm_la.h"
+#include "dm_pcbar.h"
 #include "dm_ui.h"
 #include "driver/gpio.h"
 #include "dm_bridge.h"
@@ -34,6 +35,7 @@
 #include "dap_usb.h"
 #include "stream.h"
 #include "remote.h"
+#include "ota.h"
 #include "target.h"
 
 static const char *TAG = "ui";
@@ -1225,34 +1227,57 @@ static void update_menu_uart(bool force)
     }
 }
 
-/* Menu status icons: the serial port open on the PC (USB), a PC client driving the Mate over
- * vendor requests (eye: dmctl / Web UI / TUI), the sample stream running (upload), a debugger on
- * the SWD port (gear). LVGL lock held. */
+/* Menu PC status line (dm_pcbar.h, the pictograms in docs/USAGE.md): the serial port open on the
+ * PC, what its vendor requests did in the last 3 s, an update's progress, the sample stream, a
+ * debugger on the SWD probe with its throughput. LVGL lock held. */
 static void update_menu_icons(void)
 {
+    static const dm_pcbar_style_t style = {
+        .usb = LV_SYMBOL_USB,
+        .stream = LV_SYMBOL_UPLOAD,
+        .swd = LV_SYMBOL_SETTINGS,
+        .act = {
+            [DM_PCACT_POLL] = LV_SYMBOL_REFRESH,
+            [DM_PCACT_SCREEN] = LV_SYMBOL_EYE_OPEN,
+            [DM_PCACT_LOG] = LV_SYMBOL_LIST,
+            [DM_PCACT_TYPE] = LV_SYMBOL_KEYBOARD,
+            [DM_PCACT_SET] = LV_SYMBOL_EDIT,
+            [DM_PCACT_BUS] = LV_SYMBOL_SHUFFLE,
+            [DM_PCACT_LA] = LV_SYMBOL_VIDEO,
+            [DM_PCACT_BOARD] = LV_SYMBOL_DRIVE,
+            [DM_PCACT_OTA] = LV_SYMBOL_DOWNLOAD,
+            [DM_PCACT_CRASH] = LV_SYMBOL_WARNING,
+        },
+        .c_usb = COL_UART,
+        .c_stream = COL_POWER,
+        .c_swd = COL_ACCENT,
+        .c_act = {
+            [DM_PCACT_POLL] = COL_DIM,
+            [DM_PCACT_SCREEN] = COL_FG,
+            [DM_PCACT_LOG] = COL_UART,
+            [DM_PCACT_TYPE] = COL_UART,
+            [DM_PCACT_SET] = COL_FG,
+            [DM_PCACT_BUS] = COL_UART,
+            [DM_PCACT_LA] = COL_UART,
+            [DM_PCACT_BOARD] = COL_ACCENT,
+            [DM_PCACT_OTA] = COL_FG,
+            [DM_PCACT_CRASH] = COL_WARN,
+        },
+    };
+    static dm_rate_t swd_rate;
     bridge_stats_t st;
     bridge_get_stats(&st);
-    char buf[96];
-    int n = 0;
-    struct {
-        bool on;
-        uint32_t color;
-        const char *sym;
-    } ic[] = {
-        {st.usb_connected, COL_UART, LV_SYMBOL_USB},
-        {remote_active(), COL_FG, LV_SYMBOL_EYE_OPEN},
-        {stream_enabled(), COL_POWER, LV_SYMBOL_UPLOAD},
-        {dap_host_active(), COL_ACCENT, LV_SYMBOL_SETTINGS},
+    uint32_t now_ms = (uint32_t)(esp_timer_get_time() / 1000);
+    dm_pcbar_t s = {
+        .cdc_open = st.usb_connected,
+        .acts = remote_activities(),
+        .ota_percent = ota_percent(),
+        .stream = stream_enabled(),
+        .swd = dap_host_active(),
+        .swd_bps = dm_rate_step(&swd_rate, now_ms, dap_bytes()),
     };
-    buf[0] = 0;
-    for (size_t i = 0; i < sizeof ic / sizeof ic[0]; i++) {
-        if (ic[i].on && n < (int)sizeof buf - 1) {
-            int w = snprintf(buf + n, sizeof buf - (size_t)n, "%s#%06lx %s#", n ? "  " : "", (unsigned long)ic[i].color,
-                             ic[i].sym);
-            /* a piece that did not fit is cut: n never passes the buffer */
-            n += w < 0 ? 0 : w < (int)sizeof buf - n ? w : (int)sizeof buf - n - 1;
-        }
-    }
+    char buf[256];
+    dm_pcbar_text(&s, &style, buf, sizeof buf);
     if (strcmp(buf, lv_label_get_text(s_w.menu_icons)) != 0) {
         lv_label_set_text(s_w.menu_icons, buf);
     }

@@ -5,6 +5,7 @@
 #include <string.h>
 
 #include "bridge.h"
+#include "dm_pcbar.h"
 #include "dm_remote.h"
 #include "esp_app_desc.h"
 #include "esp_heap_caps.h"
@@ -73,18 +74,21 @@ static void fill_status(dm_status_t *st)
     };
 }
 
-/* TinyUSB calls this for all vendor requests (weak symbol in usbd.c). */
-static volatile int64_t s_last_req_us;
+/* What the PC did lately, by activity (the menu's PC status line, dm_pcbar.h). Written by the
+ * TinyUSB task, read by the UI task: whole 32-bit words. */
+static dm_pcact_t s_pcact;
 
-bool remote_active(void)
+uint32_t remote_activities(void)
 {
-    return s_last_req_us && esp_timer_get_time() - s_last_req_us < 3000000;
+    return dm_pcact_recent(&s_pcact, (uint32_t)(esp_timer_get_time() / 1000));
 }
 
+/* TinyUSB calls this for all vendor requests (weak symbol in usbd.c). */
 bool tud_vendor_control_xfer_cb(uint8_t rhport, uint8_t stage, tusb_control_request_t const *req)
 {
     if (stage == CONTROL_STAGE_SETUP) {
-        s_last_req_us = esp_timer_get_time();
+        dm_pcact_note(&s_pcact, dm_pcact_classify(req->bRequest, req->wValue),
+                      (uint32_t)(esp_timer_get_time() / 1000));
     }
     if (stage == CONTROL_STAGE_DATA && req->bRequest == DM_REQ_UART_TX &&
         req->bmRequestType_bit.direction == TUSB_DIR_OUT) {

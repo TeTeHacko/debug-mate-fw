@@ -1,7 +1,8 @@
 #pragma once
 #include <stdbool.h>
+#include <stdint.h>
 
 /* Remote control via USB vendor control requests (dm_remote.h). Call from app_main. */
 void remote_init(void);
-/* A PC client (dmctl, the Web UI, the TUI) sent a vendor request within the last 3 s. */
-bool remote_active(void);
+/* The activities (bits 1 << dm_pcact_kind_t, dm_pcbar.h) of the PC's vendor requests in the last 3 s. */
+uint32_t remote_activities(void);
