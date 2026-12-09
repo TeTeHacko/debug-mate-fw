@@ -92,7 +92,7 @@ Before a release: `TARGET_DEVICEID="…" tools/bench_test.py --soak 30 --rollbac
 **Long soaks (`--soak 30` and more) only before a release** — while developing, verify with the bench and a
 short one (`--soak 5`) and leave the long ones to run overnight; do not hold a session (or the Mate) for them.
 `--flash-console release` installs the latest release's console instead of a build (and checks it identifies with that
-version). After a release the bench runs the released builds of both: `dmctl update` (the Mate, from GitHub) and
+version). After a release the bench runs the released builds of both: `dmctl update` (the Mate, from the published release) and
 `TARGET_DEVICEID="…" tools/xiao-console/run.sh --release` (the test XIAO's console, the release's `.hex`) — each then
 identifies itself with the release's version, not a local build's.
 

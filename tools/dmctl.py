@@ -183,7 +183,11 @@ OTA_ERRORS = (
     "cannot switch the boot partition",
     "data arrived when the Mate was not ready for it",
 )
-RELEASES = "https://api.github.com/repos/TeTeHacko/debug-mate-fw/releases/latest"
+# Where releases are published: the public repo (the primary), then its GitHub mirror.
+RELEASE_APIS = (
+    "https://git.rfa.cz/api/v1/repos/tth-pub/debug-mate-fw/releases/",
+    "https://api.github.com/repos/TeTeHacko/debug-mate-fw/releases/",
+)
 PROJECT = "debug-mate-fw"
 LA_TRIGGERS = ("now", "edge", "start")  # dm_la_trigger_t
 LA_FMT = "<BBIIIII"  # state, trigger, len, trigger sample, rate Hz, block, capacity
@@ -1064,9 +1068,20 @@ def http_get(url: str) -> bytes:
         return r.read()
 
 
+def release_json(which: str) -> dict:
+    """A release ("latest" or "tags/<tag>") from the first forge that answers."""
+    err: Exception = OSError("no release source")
+    for api in RELEASE_APIS:
+        try:
+            return json.loads(http_get(api + which))
+        except (OSError, ValueError) as e:
+            err = e
+    raise err
+
+
 def latest_release() -> dict:
     """The newest public release: {"tag", "url", "zip", "sums"} (download URLs)."""
-    rel = json.loads(http_get(RELEASES))
+    rel = release_json("latest")
     tag = rel["tag_name"]
     assets = {a["name"]: a["browser_download_url"] for a in rel.get("assets", [])}
     zname = f"{PROJECT}-{tag}.zip"
@@ -1290,7 +1305,7 @@ def symbolize(elf: Path, addrs: list[int]) -> list[str]:
 
 
 def coredump_elf(info: dict[str, str], given: str | None, version: str) -> Path | None:
-    """The app ELF of the crashed firmware: --elf, else this tree's build, else the GitHub release
+    """The app ELF of the crashed firmware: --elf, else this tree's build, else the published release
     of the running version — each only when its SHA-256 starts with the dump's elf_sha."""
     sha = info.get("elf_sha", "")
 
@@ -1314,9 +1329,7 @@ def coredump_elf(info: dict[str, str], given: str | None, version: str) -> Path 
         cache = Path(tempfile.gettempdir()) / f"{PROJECT}-{version}.elf"
         with contextlib.suppress(OSError, ValueError, KeyError):
             if not cache.is_file():
-                rel = json.loads(
-                    http_get(RELEASES.replace("/latest", f"/tags/{version}"))
-                )
+                rel = release_json(f"tags/{version}")
                 url = next(
                     a["browser_download_url"]
                     for a in rel["assets"]
@@ -1928,7 +1941,7 @@ class MateLink:
 
 
 class WebUpdate:
-    """The Web UI's firmware update: the latest release (asked GitHub at most once an hour) and an
+    """The Web UI's firmware update: the latest release (asked at most once an hour) and an
     update running in a thread, its chunks going through the link between the page's requests."""
 
     def __init__(self, link: MateLink) -> None:
@@ -1945,7 +1958,7 @@ class WebUpdate:
             try:
                 self.rel, self.rel_error = latest_release(), ""
             except (OSError, ValueError, KeyError, UpdateError) as e:
-                self.rel_error = f"cannot ask GitHub for the latest release: {e}"
+                self.rel_error = f"cannot get the latest release: {e}"
         return self.rel
 
     def info(self, check: bool = False) -> dict:

@@ -16,7 +16,7 @@ use dm_core::ui::{Act, Ev, Page, PortView, Ui};
 use dm_ui::fb::{Canvas, to_wire_order};
 use dm_ui::model::{Model, Pattern, Splash};
 use dm_ui::pages::splash::TRACE_POINTS;
-use embassy_futures::select::{Either, select};
+use embassy_futures::select::{Either3, select, select3};
 use embassy_sync::blocking_mutex::Mutex;
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_time::{Duration, Instant, Timer};
@@ -83,6 +83,11 @@ const VIEW_PINS: i32 = 0xFC;
 const VIEW_BOARD: i32 = 0xFD;
 const VIEW_SPLASH: i32 = 0xFE;
 
+/// A request from the PC for the UI task: it acts at once instead of at its next tick (a
+/// screenshot waited up to a tick for its copy).
+static WAKE: embassy_sync::signal::Signal<CriticalSectionRawMutex, ()> =
+    embassy_sync::signal::Signal::new();
+
 /// `SET_VIEW` (C `ui_request_view`).
 pub fn request_view(view: u16, timebase: u16) {
     REQ_TB.store(
@@ -94,17 +99,20 @@ pub fn request_view(view: u16, timebase: u16) {
         Ordering::Relaxed,
     );
     REQ_VIEW.store(i32::from(view), Ordering::Relaxed);
+    WAKE.signal(());
 }
 
 /// `PATTERN`: the corner calibration frame of `radius` (0 hides it), `inset` px from the edge.
 pub fn request_pattern(radius: u16, inset: u16) {
     REQ_INSET.store(i32::from(inset), Ordering::Relaxed);
     REQ_PATTERN.store(i32::from(radius), Ordering::Relaxed);
+    WAKE.signal(());
 }
 
 /// `SET_CORNER`.
 pub fn request_corner(radius: u16) {
     REQ_CORNER.store(i32::from(radius), Ordering::Relaxed);
+    WAKE.signal(());
 }
 
 /// `GET_CORNER`.
@@ -116,11 +124,13 @@ pub fn corner() -> i32 {
 pub fn request_screenshot() {
     SHOT_READY.store(false, Ordering::Relaxed);
     REQ_SHOT.store(true, Ordering::Relaxed);
+    WAKE.signal(());
 }
 
 /// `BACKLIGHT` with a value (clamped by the display).
 pub fn request_backlight(percent: u16) {
     REQ_BACKLIGHT.store(i32::from(percent.min(100)), Ordering::Relaxed);
+    WAKE.signal(());
 }
 
 /// The backlight in % (`BACKLIGHT` reply).
@@ -675,13 +685,26 @@ pub async fn task(
     r.model.splash = None;
 
     loop {
-        let fast = r.ui.page == Page::Port
-            && r.ui.port_live
-            && matches!(r.ui.port_view, PortView::Logic | PortView::Display);
-        let tick = if fast { FAST_TICK_MS } else { TICK_MS };
-        if let Either::First(ev) = select(
+        let live = r.ui.page == Page::Port && r.ui.port_live;
+        // the logic analyzer's live view polls its captures; the display view draws when a
+        // frame comes (`dispview::NEW_FRAME`; one that came during the last draw wakes the next
+        // at once), a PC request (`WAKE`) at once, else at the normal tick
+        let tick = if live && r.ui.port_view == PortView::Logic {
+            FAST_TICK_MS
+        } else {
+            TICK_MS
+        };
+        let frame = async {
+            if live && r.ui.port_view == PortView::Display {
+                select(crate::dispview::NEW_FRAME.wait(), WAKE.wait()).await;
+            } else {
+                WAKE.wait().await;
+            }
+        };
+        if let Either3::First(ev) = select3(
             input::EVENTS.receive(),
             Timer::after(Duration::from_millis(tick)),
+            frame,
         )
         .await
         {

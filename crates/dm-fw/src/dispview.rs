@@ -40,6 +40,10 @@ struct State {
 
 static STATE: Mutex<CriticalSectionRawMutex, Option<State>> = Mutex::new(None);
 static ACTIVE: AtomicBool = AtomicBool::new(false);
+/// A new picture to show: the UI draws on it instead of polling (C's LVGL redraws on an
+/// invalidation; a 10 ms redraw loop kept core 0 busy and USB waiting behind it).
+pub static NEW_FRAME: embassy_sync::signal::Signal<CriticalSectionRawMutex, ()> =
+    embassy_sync::signal::Signal::new();
 /// The next `feed` starts the decoder afresh (nothing was fed while inactive).
 static RESET: AtomicBool = AtomicBool::new(false);
 
@@ -113,12 +117,16 @@ pub async fn feed(data: &[u8]) {
     if RESET.swap(false, Ordering::Relaxed) {
         s.rx = Rx::new();
     }
+    let mut fresh = false;
     for &b in data {
         if let RxEvent::Packet { ty, payload } = s.rx.byte(b) {
-            s.screen.apply(ty, payload, true);
+            fresh |= s.screen.apply(ty, payload, true);
         }
     }
-    s.screen.publish();
+    fresh |= s.screen.publish();
+    if fresh {
+        NEW_FRAME.signal(());
+    }
     let loss = s.rx.errors + s.screen.bad + s.screen.lost;
     let now = now_ms();
     if loss != s.loss_seen && now.wrapping_sub(s.last_hello_ms) >= 1000 {

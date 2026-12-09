@@ -66,9 +66,18 @@ fetch_release() { # → $WORK/xiao-console-<tag>.hex
   python3 -I - "${1:-}" "$WORK" <<'PY'
 import hashlib, json, sys, urllib.request
 tag, work = sys.argv[1], sys.argv[2]
-api = "https://api.github.com/repos/TeTeHacko/debug-mate-fw/releases/"
+# the public repo (the primary), then its GitHub mirror
+apis = ("https://git.rfa.cz/api/v1/repos/tth-pub/debug-mate-fw/releases/",
+        "https://api.github.com/repos/TeTeHacko/debug-mate-fw/releases/")
 get = lambda u: urllib.request.urlopen(urllib.request.Request(u, headers={"User-Agent": "run.sh"}), timeout=60).read()
-rel = json.loads(get(api + (f"tags/{tag}" if tag else "latest")))
+for api in apis:
+    try:
+        rel = json.loads(get(api + (f"tags/{tag}" if tag else "latest")))
+        break
+    except (OSError, ValueError) as e:
+        err = e
+else:
+    sys.exit(f"ERROR: no release {tag or 'latest'}: {err}")
 tag = rel["tag_name"]
 assets = {a["name"]: a["browser_download_url"] for a in rel["assets"]}
 name = f"xiao-console-{tag}.hex"

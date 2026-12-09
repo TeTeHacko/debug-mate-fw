@@ -137,7 +137,7 @@ reboots into it; the settings stay; a new firmware that resets before the PC see
 
 The first install, a new partition table (v0.3.0 adds the `coredump` partition) or a Mate that does
 not start goes through the ROM bootloader. Every
-[release](https://github.com/TeTeHacko/debug-mate-fw/releases) carries (with `SHA256SUMS`):
+[release](https://git.rfa.cz/tth-pub/debug-mate-fw/releases) (also on the [GitHub mirror](https://github.com/TeTeHacko/debug-mate-fw/releases)) carries (with `SHA256SUMS`):
 
 | Asset | What it is |
 |---|---|
@@ -159,6 +159,30 @@ uvx esptool --chip esp32s3 -p "$port" --after watchdog-reset write-flash 0x0 deb
 
 `--after watchdog-reset` matters: a hard reset leaves the S3 in download mode when it got there by
 BOOT. The Mate then comes up as `/dev/serial/by-id/usb-*_XIAO_Debug_Mate_*-if00`.
+
+## Rust firmware (experimental)
+
+A port of this firmware to Rust (esp-hal + Embassy, no ESP-IDF) lives on the
+[`rust` branch](https://git.rfa.cz/tth-pub/debug-mate-fw/src/branch/rust). Its builds are published as
+**pre-releases** (`vX.Y.Z-rust.N`, an app image `debug-mate-fw-rust-<tag>.bin`): plain
+`dmctl update` keeps installing the C release, `dmctl update debug-mate-fw-rust-<tag>.bin` tries the
+Rust one and `dmctl update --force` goes back. It may replace the C firmware once it has proven itself.
+
+The same Mate and test XIAO, 12 rounds alternating the two builds overnight (2026-12-09, the same
+features in both):
+
+| Metric | C | Rust | Unit | Note |
+|---|---:|---:|---|---|
+| Power, idle | 127.5 | 125.9 | mA | whole Mate, backlight 80 %, 6 × 10 min each |
+| Power, streaming samples | 129.0 | 127.9 | mA | `dmctl stream` running, 6 × 10 min each |
+| Sample stream | 4964 | 4996 | S/s | no frame lost in either |
+| INA228 sampler, idle | 4981 | 5000 | S/s | median |
+| INA228 sampler, I2C sniffer on | 4891 | 4780 | S/s | median; Rust's minimum is lower (4164 vs 4791) |
+| SWD read | 112 | 194 | KiB/s | OpenOCD `dump_image` of 256 KB nRF52840 flash |
+| Firmware update, receive | 100 | 81 | KiB/s | per byte: the images differ in size |
+| Firmware image | 1008 | 740 | KB | |
+| Display protocol frames | 10.0 | 19.2 | s | the bench's display part; Rust is slower here |
+| Unexpected restarts | 0 | 0 | | |
 
 ## Build and flash
 
@@ -187,9 +211,10 @@ a Mate with a test XIAO.
 
 ## Issues and contributions
 
-Please use the GitHub repository (TeTeHacko/debug-mate-fw) for issues and pull requests. The public
-repository is generated from the development repository: accepted changes are applied there and
-come back here with the next update.
+The public repository is [git.rfa.cz/tth-pub/debug-mate-fw](https://git.rfa.cz/tth-pub/debug-mate-fw), mirrored to GitHub
+([TeTeHacko/debug-mate-fw](https://github.com/TeTeHacko/debug-mate-fw)): please use the GitHub mirror
+for issues and pull requests. Both are generated from the development repository: accepted changes
+are applied there and come back with the next update.
 
 ## License
 

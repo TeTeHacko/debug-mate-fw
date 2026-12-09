@@ -111,20 +111,32 @@ async fn main(spawner: Spawner) -> ! {
         });
     let app_stack = APP_STACK.take();
     let app_stack_lo = app_stack.mem.as_ptr() as usize;
+    let sampler_swi = p.FROM_CPU_INTR2;
     esp_rtos::start_second_core(p.CPU_CTRL, p.FROM_CPU_INTR1, app_stack, move || {
         static EXECUTOR: StaticCell<esp_rtos::embassy::Executor> = StaticCell::new();
+        static SAMPLER: StaticCell<esp_rtos::embassy::InterruptExecutor<2>> = StaticCell::new();
         mem::paint_core1(app_stack_lo);
+        // The power sampler (and the update's receiver, below) preempt this core's other tasks
+        // (C: high-priority tasks): it has to take each INA228 conversion within ~200 µs, and
+        // between the sniffer's or DAP's yields it missed some (4.1k instead of 5k S/s at worst
+        // while sniffing, found on HW). Started here, so its software interrupt is core 1's.
+        let prio_spawner = SAMPLER
+            .init(esp_rtos::embassy::InterruptExecutor::new(sampler_swi))
+            .start(esp_hal::interrupt::Priority::Priority1);
         EXECUTOR
             .init(esp_rtos::embassy::Executor::new())
             .run(|core1| {
                 core1.spawn(flash::core1_task().expect("spawned once"));
                 dap::start(core1, swd, dap_ep, usb::serial(), env!("DM_FW_VERSION"));
                 core1.spawn(sniff::task(sampler).expect("spawned once"));
-                core1.spawn(ota::rx_task(ota_ep).expect("spawned once"));
+                // The update's receiver at the same priority: the USB driver holds one packet
+                // per OUT endpoint and takes the next only once this task has read it, so every
+                // 64 bytes waited for it to be polled (~270 KB/s between the other tasks).
+                prio_spawner.spawn(ota::rx_task(ota_ep).expect("spawned once"));
                 // The power sampler on this core (as C's sampler task on core 1): USB and the UI
                 // on core 0 never wait for it; its I2C reads are async (the CPU free meanwhile).
                 if let Some(hw) = power_hw {
-                    power::start(core1, hw, calib);
+                    power::start(prio_spawner, hw, calib);
                 }
             });
     });

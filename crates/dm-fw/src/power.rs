@@ -313,7 +313,7 @@ pub struct Hw {
 /// OTAs timed out; two transactions as C's instead of one were slower — found on HW). (An
 /// interrupt-mode executor above core 1's tasks froze a flash write now and then — the watchdog
 /// reset the Mate during OTAs, found on HW — so it is not.)
-pub fn start(spawner: embassy_executor::Spawner, hw: Hw, calib: Option<Calib>) {
+pub fn start(spawner: embassy_executor::SendSpawner, hw: Hw, calib: Option<Calib>) {
     SNAP.lock(|s| s.borrow_mut().calib_ok = calib.is_some());
     let Hw {
         ina,

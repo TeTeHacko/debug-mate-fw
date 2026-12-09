@@ -142,11 +142,27 @@ impl appimage::Sha256 for Sha {
     }
 }
 
+/// The slot an update goes to (the other app partition), found once per update: each chunk's
+/// write used to read the partition table and `otadata` again (`OtaUpdater::new`).
+fn next_slot(
+    flash: &mut FlashStorage<'static>,
+    pt_buf: &mut [u8; partitions::PARTITION_TABLE_MAX_LEN],
+) -> Result<partitions::PartitionEntry, partitions::Error> {
+    let sub = OtaUpdater::new(flash, pt_buf)?.next_partition()?.1;
+    partitions::read_partition_table(flash, pt_buf)?
+        .find_partition(partitions::PartitionType::App(sub))?
+        .ok_or(partitions::Error::Invalid)
+}
+
 /// Reads the written slot back and checks it as `esp_ota_end()` + the project name check do.
-fn verify(region: &mut FlashRegion<'_, '_>, size: u32) -> Result<appimage::Image, ota::Error> {
+/// `buf`: the chunk buffer, free by then (4 KB reads: each read is a flash operation of its own).
+fn verify(
+    region: &mut FlashRegion<'_, '_>,
+    size: u32,
+    buf: &mut [u8],
+) -> Result<appimage::Image, ota::Error> {
     let mut v = Verifier::new();
     let mut sha = Sha(sha2::Sha256::new());
-    let mut buf = [0u8; 1024];
     let mut at = 0;
     while at < size && !v.is_done() {
         let n = (size - at).min(buf.len() as u32) as usize;
@@ -163,8 +179,9 @@ fn verify(region: &mut FlashRegion<'_, '_>, size: u32) -> Result<appimage::Image
     Ok(img)
 }
 
-/// Bytes erased per flash lock: one sector (~45 ms with interrupts off).
-const ERASE_STEP: usize = 4096;
+/// Bytes erased per flash lock: one 64 KB block (the slots are block aligned; the image's last
+/// part goes by 4 KB sectors inside `erase`).
+const ERASE_STEP: usize = 65536;
 
 /// The other app slot's size, read at boot before the flash is shared (C reads it in its begin,
 /// synchronously): `begin` compares an update's size with it. It used to be set by [`task`] after
@@ -214,21 +231,21 @@ pub async fn task() -> ! {
             continue;
         }
         let size = STATE.lock(|o| o.borrow().size);
-        // Erase what the image needs, rounded to sectors (as esp_ota_begin with a size), one 4 KB
-        // sector per lock: interrupts are off during an erase, and a 64 KB block erase (~0.5 s
-        // faster in all) kept them off long enough for the host to time out a control transfer —
-        // which the USB driver can stall on (vendor/embassy-usb-synopsys-otg/PATCHED.md).
+        // Erase what the image needs, rounded to sectors (as esp_ota_begin with a size): 64 KB
+        // blocks where aligned, as IDF's esp_partition_erase_range (a block erase takes about
+        // what 4 sector erases do, so 1 MB took 11 s sector by sector, C ~4 s), one block per
+        // lock with a yield between. Interrupts are off for a block (~0.3 s): that used to lose
+        // EP0 packets in the USB driver, fixed since (vendor/embassy-usb-synopsys-otg/PATCHED.md);
+        // control transfers wait it out (the host's time-outs are seconds).
+        let Ok(slot) = flash::with(|flash| next_slot(flash, &mut pt_buf)).await else {
+            fail(ota::Error::Begin);
+            continue;
+        };
         let mut erased = Ok(());
         let end = size.div_ceil(4096) * 4096;
         for at in (0..end).step_by(ERASE_STEP) {
             let to = (at + ERASE_STEP as u32).min(end);
-            erased = flash::with(|flash| {
-                OtaUpdater::new(flash, &mut pt_buf).and_then(|mut u| {
-                    let (mut region, _) = u.next_partition()?;
-                    region.erase(at, to)
-                })
-            })
-            .await;
+            erased = flash::with(|flash| slot.as_flash_region(flash).erase(at, to)).await;
             if erased.is_err() {
                 break;
             }
@@ -242,7 +259,7 @@ pub async fn task() -> ! {
         }
         STATE.lock(|o| o.borrow_mut().ready());
 
-        match receive(&mut pt_buf, &mut chunk).await {
+        match receive(slot, &mut chunk).await {
             Outcome::Finish => {}
             Outcome::Restart => {
                 next = Some(Cmd::Begin);
@@ -256,7 +273,7 @@ pub async fn task() -> ! {
                 .and_then(|mut u| {
                     {
                         let (mut region, _) = u.next_partition().map_err(|_| ota::Error::Image)?;
-                        verify(&mut region, size)?;
+                        verify(&mut region, size, &mut chunk[..])?;
                     }
                     u.activate_next_partition().map_err(|_| ota::Error::Boot)?;
                     u.set_current_ota_state(OtaImageState::New)
@@ -285,15 +302,11 @@ enum Outcome {
 }
 
 /// Writes the chunks [`rx_task`] received, until `finish` (or a new `begin`, an abort, an error).
-async fn receive(
-    pt_buf: &mut [u8; partitions::PARTITION_TABLE_MAX_LEN],
-    chunk: &mut [u8; CHUNK as usize],
-) -> Outcome {
+async fn receive(slot: partitions::PartitionEntry, chunk: &mut [u8; CHUNK as usize]) -> Outcome {
     loop {
-        // the next received chunk: its length, where it goes, its buffer
-        let (state, len, at) = STATE.lock(|o| {
+        let (state, len) = STATE.lock(|o| {
             let o = o.borrow();
-            (o.state, o.to_write(), o.written)
+            (o.state, o.to_write())
         });
         if state != State::Ready {
             return Outcome::Stop; // abort (IDLE) or an error
@@ -310,22 +323,32 @@ async fn receive(
                 _ => continue,
             }
         }
-        let n = len as usize;
-        BUFS.lock(|b| {
-            chunk[..n].copy_from_slice(&b.borrow()[((at / CHUNK) % ota::BUFFERS) as usize][..n]);
-        });
-        let wrote = flash::with(|flash| {
-            OtaUpdater::new(flash, pt_buf).and_then(|mut u| {
-                let (mut region, _) = u.next_partition()?;
-                region.write(at, &chunk[..n])
-            })
+        // Every chunk received so far in one flash operation: core 1 (the receiver, the samplers)
+        // is paused once for them, not once per chunk.
+        let wrote: Result<(), partitions::Error> = flash::with(|flash| {
+            let mut region = slot.as_flash_region(flash);
+            loop {
+                let (len, at) = STATE.lock(|o| {
+                    let o = o.borrow();
+                    (o.to_write(), o.written)
+                });
+                if len == 0 {
+                    return Ok(());
+                }
+                let n = len as usize;
+                BUFS.lock(|b| {
+                    chunk[..n]
+                        .copy_from_slice(&b.borrow()[((at / CHUNK) % ota::BUFFERS) as usize][..n]);
+                });
+                region.write(at, &chunk[..n])?;
+                STATE.lock(|o| o.borrow_mut().wrote(len));
+            }
         })
         .await;
         if wrote.is_err() {
             fail(ota::Error::Write);
             return Outcome::Stop;
         }
-        STATE.lock(|o| o.borrow_mut().wrote(len));
         yield_now().await;
     }
 }
