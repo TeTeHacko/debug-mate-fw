@@ -3,7 +3,7 @@
 License: MIT OR Apache-2.0, as upstream (`LICENSE-MIT`, `LICENSE-APACHE`: the embassy repository's
 files, which the crates.io package does not carry); the patches are under the same terms.
 
-The crates.io 0.4.0 release (the version esp-hal 1.2.3, the latest, depends on) with two changes in
+The crates.io 0.4.0 release (the version esp-hal 1.2.3, the latest, depends on) with these changes in
 `src/lib.rs`, marked `debug-mate-fw patch`:
 
 - `unless_new_setup`: every wait of a control stage (`data_out`, `data_in`, the status stage,
@@ -20,16 +20,21 @@ The crates.io 0.4.0 release (the version esp-hal 1.2.3, the latest, depends on) 
 - `SETUP_LOG`: the last four SETUP packets as the interrupt received them, for the stall record;
 - `CONTROL_DEBUG`: SETUPs received / taken and the pipe's current wait, for the firmware's USB stall
   watch (`crates/dm-fw/src/usbwatch.rs`), which records the state and restarts the Mate when the
-  control pipe stops taking SETUPs.
+  control pipe stops taking SETUPs;
+- a ring of 8 received packets per OUT endpoint other than EP0 (`OutRing`): the endpoint is armed
+  for as many packets as the ring has free slots, the interrupt moves each packet from the RX FIFO
+  into it and arms it again when the transfer completes (XFRC, now unmasked in DOEPMSK), `read`
+  takes from the ring. 0.4.0 held one packet and armed the endpoint for the next only in `read`, so
+  every 64 bytes waited for the task (an update's data ~320 KB/s; now as C's TinyUSB, ~450).
 
 Background (found on HW, 2026-12-08): when the host gives up on a control transfer — it timed out
 while the Mate had its interrupts off — 0.4.0's control pipe can wait for that transfer forever and
 EP0 never answers again (a USB reset from the host or a replug cures it). The stall record showed
 the pipe in the status stage with SETUPs received but no STUP (EP0 OUT not enabled), so the abort
 above does not cover every case; 0.5.0 reworked the whole EP0 handling for it, and a partial
-backport of that (taking a SETUP before STUP) corrupted the RX FIFO. The firmware therefore keeps
-its interrupt-off windows short (4 KB flash erases) so the host does not time out, and the stall
-watch restarts the Mate if it happens anyway.
+backport of that (taking a SETUP before STUP) corrupted the RX FIFO. The stall watch restarts the
+Mate if it happens; the firmware's interrupt-off windows (64 KB flash erases, ~0.3 s) stay well
+under the host's time-outs.
 
 0.5.0 needs embassy-usb-driver 0.3, which esp-hal 1.2.3 does not use: drop this copy and the
 `[patch.crates-io]` entry once esp-hal moves to 0.5.

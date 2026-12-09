@@ -84,6 +84,28 @@ pub unsafe fn on_interrupt(r: Otg, state: &State<'_>) {
                 SETUP_LOG[2 * k].store(data[0].load(Ordering::Relaxed), Ordering::Relaxed);
                 SETUP_LOG[2 * k + 1].store(data[1].load(Ordering::Relaxed), Ordering::Relaxed);
             }
+            vals::Pktstsd::OUT_DATA_RX if out_ring(ep_num).is_some() => {
+                // debug-mate-fw patch: into the endpoint's ring
+                let ring = out_ring(ep_num).unwrap();
+                let words = (len + 3) / 4;
+                if ring.free() > 0 && len <= RING_SLOT {
+                    let slot = ring.tail.load(Ordering::Relaxed) as usize % RING;
+                    // SAFETY: a free slot, the reader does not touch it until `tail` moves past it
+                    let slots = unsafe { &mut *ring.buf.get() };
+                    for chunk in slots[slot].chunks_exact_mut(4).take(words) {
+                        chunk.copy_from_slice(&r.fifo(0).read().0.to_ne_bytes());
+                    }
+                    ring.len[slot].store(len as u16, Ordering::Relaxed);
+                    ring.tail.fetch_add(1, Ordering::Release);
+                    state.ep_states[ep_num].out_waker.wake();
+                } else {
+                    // armed for no more than the free slots: does not happen
+                    error!("ep_out ring overflow index={}", ep_num);
+                    for _ in 0..words {
+                        r.fifo(0).read().data();
+                    }
+                }
+            }
             vals::Pktstsd::OUT_DATA_RX => {
                 trace!("OUT_DATA_RX ep={} len={}", ep_num, len);
 
@@ -173,6 +195,12 @@ pub unsafe fn on_interrupt(r: Otg, state: &State<'_>) {
 
                 if ep_ints.stup() {
                     state.cp_state.setup_ready.store(true, Ordering::Release);
+                }
+                // debug-mate-fw patch: the next packets go straight into the ring's free slots
+                if ep_ints.xfrc()
+                    && let Some(ring) = out_ring(ep_num)
+                {
+                    critical_section::with(|_| ring_arm(r, ep_num, ring));
                 }
                 state.ep_states[ep_num].out_waker.wake();
                 trace!("out ep={} irq val={:08x}", ep_num, ep_ints.0);
@@ -275,6 +303,86 @@ impl PhyType {
             PhyType::ExternalHighSpeed => vals::Dspd::HIGH_SPEED,
         }
     }
+}
+
+// debug-mate-fw patch: a ring of received packets per OUT endpoint other than EP0. 0.4.0 kept one
+// packet and armed the endpoint for the next only when the task had read it (`read`), so the host
+// got NAKs meanwhile and every 64 bytes waited for the task to be polled (an update's data came at
+// ~320 KB/s, C's TinyUSB ~450). Now the endpoint is armed for as many packets as the ring has free
+// slots; the interrupt moves each packet from the RX FIFO into the ring and arms it again when the
+// transfer completes, `read` takes packets from the ring (and arms it if it stopped on a full ring).
+// Arming happens in a critical section: `read` may run on the other core than the interrupt.
+
+/// Packets an OUT endpoint's ring holds.
+const RING: usize = 8;
+/// Largest packet the ring takes (full-speed bulk / interrupt); larger endpoints keep 0.4.0's path.
+const RING_SLOT: usize = 64;
+/// Endpoint indices with a ring (1..RING_EPS).
+const RING_EPS: usize = 8;
+
+struct OutRing {
+    buf: UnsafeCell<[[u8; RING_SLOT]; RING]>,
+    len: [AtomicU16; RING],
+    /// Packets taken by `read` / put in by the interrupt (wrapping counters).
+    head: AtomicU32,
+    tail: AtomicU32,
+    /// The endpoint's max packet size; 0 = no ring for it.
+    mps: AtomicU16,
+}
+
+// SAFETY: a slot is written by the interrupt only while it is free (tail - head < RING) and read
+// by the endpoint's one reader only once published (tail advanced, Release / Acquire).
+unsafe impl Sync for OutRing {}
+
+impl OutRing {
+    const fn new() -> Self {
+        Self {
+            buf: UnsafeCell::new([[0; RING_SLOT]; RING]),
+            len: [const { AtomicU16::new(0) }; RING],
+            head: AtomicU32::new(0),
+            tail: AtomicU32::new(0),
+            mps: AtomicU16::new(0),
+        }
+    }
+
+    fn free(&self) -> u32 {
+        RING as u32 - self.tail.load(Ordering::Acquire).wrapping_sub(self.head.load(Ordering::Acquire))
+    }
+
+    /// Empty, for an endpoint (re)configured with `mps` (no ring when it does not fit).
+    fn reset(&self, mps: u16) {
+        self.head.store(0, Ordering::Release);
+        self.tail.store(0, Ordering::Release);
+        self.mps
+            .store(if usize::from(mps) <= RING_SLOT { mps } else { 0 }, Ordering::Release);
+    }
+}
+
+static OUT_RINGS: [OutRing; RING_EPS] = [const { OutRing::new() }; RING_EPS];
+
+fn out_ring(ep: usize) -> Option<&'static OutRing> {
+    (ep > 0 && ep < RING_EPS && OUT_RINGS[ep].mps.load(Ordering::Acquire) != 0).then(|| &OUT_RINGS[ep])
+}
+
+/// Arms OUT endpoint `ep` for as many packets as its ring has room for, unless it is armed or the
+/// ring is full. Call in a critical section.
+fn ring_arm(r: Otg, ep: usize, ring: &OutRing) {
+    if r.doepctl(ep).read().epena() {
+        return;
+    }
+    let free = ring.free();
+    if free == 0 {
+        return;
+    }
+    let mps = u32::from(ring.mps.load(Ordering::Relaxed));
+    r.doeptsiz(ep).modify(|w| {
+        w.set_xfrsiz(free * mps);
+        w.set_pktcnt(free as u16);
+    });
+    r.doepctl(ep).modify(|w| {
+        w.set_epena(true);
+        w.set_cnak(true);
+    });
 }
 
 /// Indicates that [State::ep_out_buffers] is empty.
@@ -852,6 +960,10 @@ impl<'d> Bus<'d> {
         // Unmask SETUP received EP interrupt
         r.doepmsk().write(|w| {
             w.set_stupm(true);
+            // debug-mate-fw patch: transfer complete, the OUT rings are armed again from it (with
+            // only STUP unmasked, a packet `read` took while the endpoint was still enabled left
+            // it disabled with an empty ring: NAKs for good — CMSIS-DAP stopped mid-dump on HW)
+            w.set_xfrcm(true);
         });
 
         // Unmask and clear core interrupts
@@ -967,6 +1079,9 @@ impl<'d> Bus<'d> {
                             w.set_pktcnt(1);
                         }
                     });
+                    if index != 0 && index < RING_EPS {
+                        OUT_RINGS[index].reset(ep.max_packet_size); // debug-mate-fw patch
+                    }
 
                     if index == 0 {
                         regs.doepctl(index).modify(|w| {
@@ -1178,14 +1293,22 @@ impl<'d> embassy_usb_driver::Bus for Bus<'d> {
                     // Without this, the endpoint stays idle after reconnect and silently drops data.
                     if enabled && ep_addr.index() != 0 {
                         if let Some(ep) = st.ep_alloc_get(Direction::Out, ep_addr.index()) {
-                            regs.doeptsiz(ep_addr.index()).modify(|w| {
-                                w.set_xfrsiz(ep.max_packet_size as _);
-                                w.set_pktcnt(1);
-                            });
-                            regs.doepctl(ep_addr.index()).modify(|w| {
-                                w.set_cnak(true);
-                                w.set_epena(true);
-                            });
+                            let i = ep_addr.index();
+                            if i < RING_EPS {
+                                OUT_RINGS[i].reset(ep.max_packet_size); // debug-mate-fw patch
+                            }
+                            if let Some(ring) = out_ring(i) {
+                                ring_arm(regs, i, ring);
+                            } else {
+                                regs.doeptsiz(i).modify(|w| {
+                                    w.set_xfrsiz(ep.max_packet_size as _);
+                                    w.set_pktcnt(1);
+                                });
+                                regs.doepctl(i).modify(|w| {
+                                    w.set_cnak(true);
+                                    w.set_epena(true);
+                                });
+                            }
                         }
                     }
                 });
@@ -1352,6 +1475,28 @@ impl<'d> embassy_usb_driver::EndpointOut for Endpoint<'d, Out> {
             if !doepctl.usbaep() {
                 trace!("read ep={:?} error disabled", self.info.addr);
                 return Poll::Ready(Err(EndpointError::Disabled));
+            }
+
+            // debug-mate-fw patch: from the ring
+            if let Some(ring) = out_ring(index) {
+                let head = ring.head.load(Ordering::Relaxed);
+                if head == ring.tail.load(Ordering::Acquire) {
+                    // nothing yet: make sure the endpoint takes packets (an arm can only be
+                    // missed while it was still enabled; then the transfer's end arms it)
+                    critical_section::with(|_| ring_arm(self.regs, index, ring));
+                    return Poll::Pending;
+                }
+                let slot = head as usize % RING;
+                let len = usize::from(ring.len[slot].load(Ordering::Relaxed));
+                if len > buf.len() {
+                    return Poll::Ready(Err(EndpointError::BufferOverflow));
+                }
+                // SAFETY: published by the interrupt (tail past it), not reused before `head` moves
+                let slots = unsafe { &*ring.buf.get() };
+                buf[..len].copy_from_slice(&slots[slot][..len]);
+                ring.head.store(head.wrapping_add(1), Ordering::Release);
+                critical_section::with(|_| ring_arm(self.regs, index, ring));
+                return Poll::Ready(Ok(len));
             }
 
             let len = self.state.out_size.load(Ordering::Acquire);

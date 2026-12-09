@@ -7,7 +7,7 @@ dependencies:
     version: "6.1.1"
   espressif/esp_lvgl_port:
     # ST7789 display + LVGL.
-    version: "2.9.2"
+    version: "2.9.3"
   lvgl/lvgl:
     version: "9.6.0"
   espressif/esp_tinyusb:

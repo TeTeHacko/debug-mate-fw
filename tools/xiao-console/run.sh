@@ -3,6 +3,7 @@
 #
 #   TARGET_DEVICEID="<word0> <word1>" tools/xiao-console/run.sh             # build + install over SWD
 #   TARGET_DEVICEID="<word0> <word1>" tools/xiao-console/run.sh --release [TAG]  # a release's console
+#   TARGET_DEVICEID="<word0> <word1>" tools/xiao-console/run.sh --hex F     # a console built elsewhere (.hex)
 #   TARGET_DEVICEID="<word0> <word1>" tools/xiao-console/run.sh --backup P   # P-{flash,uicr,ficr,qspi}.bin
 #   TARGET_DEVICEID="<word0> <word1>" tools/xiao-console/run.sh --restore F  # put a backup image back
 #   tools/xiao-console/run.sh --build DIR                                     # only build: .elf .hex .uf2
@@ -212,6 +213,9 @@ if [ "$words" != "20000400 000f4000" ]; then
 fi
 if [ "${1:-}" = "--release" ]; then
   image=$(fetch_release "${2:-}")
+  size=$(hex_size "$image")
+elif [ "${1:-}" = "--hex" ]; then
+  image="${2:?usage: run.sh --hex <xiao-console-*.hex>}"
   size=$(hex_size "$image")
 else
   image="$(build "$WORK/out").elf"
