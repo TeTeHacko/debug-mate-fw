@@ -1,0 +1,26 @@
+[package]
+name = "dm-dap"
+version = "0.0.0"
+description = "CMSIS-DAP v2 command processor with a bit-banged SWD port (port of ARM's DAP.c / SW_DP.c, SWD only)"
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+
+[lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+# The CMSIS-DAP reference arithmetic is ported verbatim (u8 ↔ u32 ↔ usize casts are the point).
+cast_possible_truncation = "allow"
+cast_precision_loss = "allow"
+cast_sign_loss = "allow"
+cast_possible_wrap = "allow"
+excessive_precision = "allow"
+unreadable_literal = "allow"
+float_cmp = "allow"
+# The bit-bang primitives must be inlined into the SWCLK loops (the firmware's speed depends on it).
+inline_always = "allow"
+# DAP.c's transfer commands are long functions; keeping their shape makes them comparable with the C.
+too_many_lines = "allow"

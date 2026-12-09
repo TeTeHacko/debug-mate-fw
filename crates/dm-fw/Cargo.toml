@@ -1,0 +1,54 @@
+[package]
+name = "dm-fw"
+version = "0.0.0"
+description = "XIAO Debug Mate firmware in Rust (esp-hal + embassy, no_std)"
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[[bin]]
+name = "dm-fw"
+test = false
+bench = false
+
+[dependencies]
+dm-core = { path = "../dm-core" }
+embassy-usb-synopsys-otg = "=0.4.0"
+esp-hal = { version = "=1.2.3", features = ["esp32s3", "unstable"] }
+esp-rtos = { version = "=0.4.0", features = ["esp32s3", "embassy"] }
+esp-bootloader-esp-idf = { version = "=0.6.0", features = ["esp32s3", "embedded-storage"] }
+embassy-executor = { version = "=0.10.0" }
+embassy-time = { version = "=0.5.2" }
+embassy-usb = { version = "=0.6.0", default-features = false }
+embassy-sync = "=0.8.0"
+# The display view's DEFLATE-encoded pixels (C: the ROM's tinfl).
+miniz_oxide = { version = "=0.9.1", default-features = false }
+static_cell = "=2.1.1"
+embassy-futures = "=0.1.2"
+esp-storage = { version = "=0.10.0", features = ["esp32s3"] }
+# The OTA image check (dm_core::appimage): software SHA-256, ~1 MB once per update.
+sha2 = { version = "=0.11.3", default-features = false }
+critical-section = "=1.2.0"
+dm-dap = { path = "../dm-dap" }
+dm-ui = { path = "../dm-ui" }
+xtensa-lx = "=0.13.0"
+sequential-storage = { version = "=8.0.2", default-features = false }
+# BlockingAsync: sequential-storage wants the async NorFlash traits, esp-storage is blocking.
+embassy-embedded-hal = { version = "=0.6.0", default-features = false }
+
+[lints.rust]
+missing_docs = "warn"
+
+[lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+# Register values, sizes ≤ 4 MB and f64 → f32 for the wire are deliberate casts everywhere here.
+cast_possible_truncation = "allow"
+cast_precision_loss = "allow"
+cast_sign_loss = "allow"
+cast_possible_wrap = "allow"
+# The task owns its 456-byte calibration; it is copied once at start.
+large_types_passed_by_value = "allow"
+# The SWD bit-bang must inline into its loops (dap.rs), as the C port's __STATIC_FORCEINLINE.
+inline_always = "allow"
+# Short names ported from the C code (b, d, s, t, p, …) in its measurement and sampler loops.
+many_single_char_names = "allow"

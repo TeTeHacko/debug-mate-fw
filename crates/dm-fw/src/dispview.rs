@@ -1,0 +1,207 @@
+//! The port's display view — the Rust counterpart of `main/dispview.c`: a board draws into the
+//! Mate's screen over the UART bridge (Mate display protocol, `docs/DISPLAY.md`, decoded by
+//! `dm_core::display`), and the wheel / button go back to it as HID key events.
+//!
+//! While the view is shown the bridge's RX task hands the received bytes here instead of to the
+//! scrollback (frames are not text). Decoding runs right in that task: the UART's DMA ring (32 KB)
+//! absorbs the time a DEFLATE packet takes, where C needed a separate task and a stream buffer.
+//! On a loss (damaged packet, a gap in the frame numbers) the view asks the board for its mode and
+//! a whole frame ("hello"), at most once a second, as C does.
+
+use core::cell::UnsafeCell;
+use core::sync::atomic::{AtomicBool, Ordering};
+
+use dm_core::display::{Rx, RxEvent, Screen, Wheel};
+use dm_ui::fb::Canvas;
+use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
+use embassy_sync::mutex::Mutex;
+use embassy_time::Instant;
+use miniz_oxide::inflate::TINFLStatus;
+use miniz_oxide::inflate::core::{DecompressorOxide, decompress, inflate_flags};
+
+use crate::bridge;
+
+/// The largest mode taken (pixels, one byte each: a palette index), as C's `CAP`.
+const CAP: usize = 320 * 240;
+/// "hello": the board answers with its mode and a whole frame (with the literal's trailing 0).
+const HELLO: &[u8] = b"\0hello\r\n\0";
+/// Enter + Ctrl stay down this long (a game reads keys once a tic).
+const CLICK_MS: u32 = 120;
+
+struct State {
+    rx: Rx,
+    screen: Screen<'static>,
+    /// Loss counters already answered with a "hello".
+    loss_seen: u32,
+    last_hello_ms: u32,
+    wheel: Wheel,
+    click_up_ms: Option<u32>,
+}
+
+static STATE: Mutex<CriticalSectionRawMutex, Option<State>> = Mutex::new(None);
+static ACTIVE: AtomicBool = AtomicBool::new(false);
+/// The next `feed` starts the decoder afresh (nothing was fed while inactive).
+static RESET: AtomicBool = AtomicBool::new(false);
+
+/// The decompressor's state (~11 KB) for `inflate`.
+struct Inflater(UnsafeCell<Option<DecompressorOxide>>);
+// SAFETY: only `inflate` touches it, and `inflate` runs only inside `feed`, under `STATE`'s lock.
+unsafe impl Sync for Inflater {}
+static INFLATER: Inflater = Inflater(UnsafeCell::new(None));
+
+/// DEFLATE-encoded pixels straight into the frame being built (raw deflate, as C's tinfl call).
+fn inflate(input: &[u8], out: &mut [u8]) -> Option<usize> {
+    // SAFETY: see `Inflater` — one caller at a time.
+    let d = unsafe { &mut *INFLATER.0.get() }.as_mut()?;
+    d.init();
+    let (st, _, n) = decompress(
+        d,
+        input,
+        out,
+        0,
+        inflate_flags::TINFL_FLAG_USING_NON_WRAPPING_OUTPUT_BUF,
+    );
+    (st == TINFLStatus::Done).then_some(n)
+}
+
+fn now_ms() -> u32 {
+    Instant::now().as_millis() as u32
+}
+
+/// Takes the frame buffers from PSRAM (once, at boot); without them the view stays "no frames".
+pub fn init() {
+    let (Some(build), Some(shown)) = (crate::psram::take(CAP, 0u8), crate::psram::take(CAP, 0u8))
+    else {
+        return;
+    };
+    // SAFETY: before any `feed` (boot), so nobody else touches it.
+    unsafe { *INFLATER.0.get() = Some(DecompressorOxide::new()) };
+    let mut screen = Screen::new(build, shown);
+    screen.inflate = Some(inflate);
+    if let Ok(mut s) = STATE.try_lock() {
+        *s = Some(State {
+            rx: Rx::new(),
+            screen,
+            loss_seen: 0,
+            last_hello_ms: 0,
+            wheel: Wheel::default(),
+            click_up_ms: None,
+        });
+    }
+}
+
+/// Shown or not (each UI tick); becoming active greets the board.
+pub fn set_active(on: bool) {
+    if on == ACTIVE.swap(on, Ordering::Relaxed) {
+        return;
+    }
+    if on {
+        RESET.store(true, Ordering::Relaxed);
+        let _ = bridge::write(HELLO);
+    }
+}
+
+/// The view is shown: received bytes belong here.
+pub fn active() -> bool {
+    ACTIVE.load(Ordering::Relaxed)
+}
+
+/// Received bytes (from the bridge's RX task).
+pub async fn feed(data: &[u8]) {
+    let mut g = STATE.lock().await;
+    let Some(s) = g.as_mut() else { return };
+    if RESET.swap(false, Ordering::Relaxed) {
+        s.rx = Rx::new();
+    }
+    for &b in data {
+        if let RxEvent::Packet { ty, payload } = s.rx.byte(b) {
+            s.screen.apply(ty, payload, true);
+        }
+    }
+    s.screen.publish();
+    let loss = s.rx.errors + s.screen.bad + s.screen.lost;
+    let now = now_ms();
+    if loss != s.loss_seen && now.wrapping_sub(s.last_hello_ms) >= 1000 {
+        s.loss_seen = loss;
+        s.last_hello_ms = now;
+        let _ = bridge::write(HELLO);
+    }
+}
+
+/// Draws the board's picture if there is one (else false: the page shows its "no frames" text).
+/// `corner_r` > 0 keeps the picture inside the rounded cut-out ("inside" fit).
+pub async fn draw(canvas: &mut Canvas<'_>, corner_r: i32) -> bool {
+    let g = STATE.lock().await;
+    let Some(s) = g.as_ref() else { return false };
+    if !s.screen.have {
+        return false;
+    }
+    dm_ui::pages::dispview::draw_frame(canvas, &s.screen, corner_r);
+    true
+}
+
+fn send(events: &[dm_core::display::KeyEvent]) {
+    let mut out = [0u8; 64];
+    let mut n = 0;
+    for e in events {
+        if let Some(k) = dm_core::display::key(e.usage, e.down, &mut out[n..]) {
+            n += k;
+        }
+    }
+    if n > 0 {
+        let _ = bridge::write(&out[..n]);
+    }
+}
+
+/// A wheel detent: HID Keypad 4 / 6 held while the wheel turns (`dispview_wheel`).
+pub async fn wheel(usage: u8) {
+    let mut g = STATE.lock().await;
+    let Some(s) = g.as_mut() else { return };
+    let (ev, n) = s.wheel.turn(usage, now_ms());
+    send(&ev[..n]);
+}
+
+/// The button: Enter + Ctrl down, up after `CLICK_MS` (`dispview_click`).
+pub async fn click() {
+    let mut g = STATE.lock().await;
+    let Some(s) = g.as_mut() else { return };
+    if s.click_up_ms.is_some() {
+        return;
+    }
+    let ctrl = dm_core::display::KeyEvent {
+        usage: 0xE0,
+        down: true,
+    };
+    let enter = dm_core::display::KeyEvent {
+        usage: 0x28,
+        down: true,
+    };
+    send(&[ctrl, enter]);
+    s.click_up_ms = Some(now_ms().wrapping_add(CLICK_MS));
+}
+
+/// Every UI tick: the wheel's held key goes up when it stops (or the view closes), the button's
+/// keys after `CLICK_MS` (`dispview_tick`).
+pub async fn tick() {
+    let mut g = STATE.lock().await;
+    let Some(s) = g.as_mut() else { return };
+    let now = now_ms();
+    let closed = !active();
+    if let Some(e) = s.wheel.tick(now, closed) {
+        send(&[e]);
+    }
+    if let Some(up) = s.click_up_ms
+        && (closed || now.wrapping_sub(up) as i32 >= 0)
+    {
+        let enter = dm_core::display::KeyEvent {
+            usage: 0x28,
+            down: false,
+        };
+        let ctrl = dm_core::display::KeyEvent {
+            usage: 0xE0,
+            down: false,
+        };
+        send(&[enter, ctrl]);
+        s.click_up_ms = None;
+    }
+}

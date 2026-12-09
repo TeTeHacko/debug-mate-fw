@@ -1,0 +1,107 @@
+# The Rust firmware (branch `rust`)
+
+A rewrite of the firmware in `no_std` Rust on esp-hal + embassy (no ESP-IDF, FreeRTOS, TinyUSB or
+LVGL), wire-compatible with the C firmware: the same USB device, the same EP0 requests and bulk
+endpoints, so `dmctl`, the Web UI, `dmtui` and OpenOCD work unchanged. The C firmware (`main/`,
+`components/`) stays the reference until the Rust one passes `tools/bench_test.py`.
+
+## Layout
+
+| Crate | What | Tested |
+|---|---|---|
+| `crates/dm-core` | `components/dm_core` in Rust (all 27 modules) + `appimage` (OTA image check) | host: the C suites' cases, the stock golden hashes read from `tests/native/` |
+| `crates/dm-dap` | CMSIS-DAP v2 + SWD bit-bang, pure Rust (port of ARM's `DAP.c` / `SW_DP.c`) | host: a simulated SWD target |
+| `crates/dm-ui` | the display pages, fonts, drawing (LVGL's look, no LVGL) | host: pages rendered and hashed |
+| `crates/dm-fw` | the firmware (Xtensa only): the thin hardware layer under the crates above | build only — on the bench below |
+| `vendor/embassy-usb-synopsys-otg` | esp-hal's USB driver with control-pipe fixes from 0.5.0 (`PATCHED.md`) | the bench |
+
+The logic lives in the host-tested crates; `dm-fw` only drives the hardware (DMA, LCD_CAM, the USB
+OTG, flash, the core split), so a port to another board replaces that layer, not the logic.
+
+## Where things run
+
+| Core 0 | Core 1 |
+|---|---|
+| USB (embassy-usb), UI + display, UART bridge, port (I²C master, IO), OTA writer, settings, the emulated device's start / stop | the power sampler (INA228, async I²C), CMSIS-DAP, the port sampler (LCD_CAM: sniffer, logic analyzer), OTA receiver |
+
+Flash operations stop the port and power samplers between two steps and park core 1 in RAM
+(`flash::with`); the panic handler does the same before writing its crash record.
+
+## Build
+
+```bash
+tools/rust.sh          # fmt, clippy, host tests, ESP32-S3 builds → target/dm-fw.bin (app image)
+tools/rust.sh cargo test -p dm-core
+```
+
+Everything runs in the pinned `espressif/idf-rust` image (podman or docker), the same as CI.
+
+## Putting it on the Mate
+
+The Rust image carries the C firmware's project name, so the running C firmware's OTA accepts it:
+
+```bash
+tools/dmctl.py update target/dm-fw.bin
+```
+
+Safety net: the bootloader (built with rollback by the C build) boots a new image once as
+*pending verify*. The Rust firmware confirms itself when a USB host configures it; a crash, a
+panic (it resets) or a hang (5 s watchdog) before that makes the bootloader go back to the C
+firmware. Back to C on purpose: `tools/dmctl.py update <C release .zip>` through the Rust OTA, or
+`tools/flash.sh` (1200 bps touch → ROM; BOOT button + USB if nothing answers).
+
+Settings: the Rust firmware keeps its own in the `storage` partition and starts with defaults
+once; the C firmware's NVS is left alone.
+
+## Bring-up checklist
+
+Each step names the command that shows it works; what failed becomes an issue.
+
+1. **USB** — `lsusb` shows `303a:8440`, `/dev/serial/by-id/usb-tth_XIAO_Debug_Mate_CMSIS-DAP_<MAC>-if00`
+   exists; `dmctl status` answers; the version is the `git describe` of the build.
+2. **Self-confirm** — a second `dmctl update target/dm-fw.bin` works (the first image confirmed
+   itself, otherwise the bootloader would have rolled back after the reboot).
+3. **Measurement** — `dmctl status` (INA OK, calibration OK, current with the test XIAO),
+   its sampler line ~4.8 kS/s with 0 I²C errors, `dmctl stream --duration 5`, `dmctl plot`.
+4. **UART** — `dmctl target grove|xiao`, `dmctl baud 115200`, the console of the test XIAO through the
+   CDC port, `dmctl log`, `dmctl send`, the loopback self-test of `bench_test.py`.
+   During an OTA (`dmctl update` while the target prints at 921600 Bd) no bytes may be lost:
+   RX runs on UHCI DMA precisely for that.
+5. **1200 bps touch / `dmctl bootloader`** — the ROM comes up as `USB JTAG/serial debug unit`.
+6. **Settings** — `dmctl target` / `baud` survive a replug (saved 2 s after the change).
+   **Crash record** — `dmctl coredump --crash-test`, then `dmctl coredump` shows `reason=panicked at …`
+   (no backtrace: the Rust record keeps the panic location instead), `--erase` clears it.
+7. **SWD** (phase 3) — `dmctl swd "mdw 0x10000060 2"` (FICR), `dump_image` throughput (≥ 120 KiB/s at
+   4 MHz is the C firmware's level; the Rust firmware does ~150 KiB/s with the DAP on core 1), `tools/swd-selftest/run.sh`;
+   `dmctl board --json` / `pins` (the target identification, `crates/dm-fw/src/target.rs`: read-only SWD between host sessions; check it with the test XIAO in the socket, then with OpenOCD attached — the probe must wait for the host).
+8. **Display / UI** (phase 4), **port modes** (phase 5), then the full
+   `tools/bench_test.py --soak 30 --rollback <C release>.zip`.
+
+## Status
+
+`tools/bench_test.py --image target/dm-fw.bin --soak 5` passes all 18 parts against the Rust build
+(2026-12-08). Measured against C v0.3.3 on the same Mate (UC96 for power):
+
+| | C | Rust |
+|---|---|---|
+| power sampler idle / sniffing / emulated device (min) | ~4.8–5.0 / ~4.8 kS/s | 5.0 / 4.78 / 4.65 kS/s |
+| power at rest, 80 % backlight (4-minute cells, ±2.2 mA) | 131.9 mA | 130.8 mA |
+| OTA, the image written and verified | ~8.7 s | ~9.7 s |
+| SWD read | ~110 KiB/s | ~185 KiB/s |
+| app image | 1006 KB | ~740 KB |
+
+How it got there: the power sampler's INA228 reads run as a chain in I2C1's interrupt (`ina_irq.rs`);
+the PSRAM at 80 MHz as in C (esp-hal's default is 40) with 64-byte data cache lines; the port sampler
+packs from word loads in short steps; the UI draws rounded boxes without per-pixel coverage and sends
+only the rows that changed. The OTA's ~15 s of before went with the core 1 load: a ring of OUT packets
+in the USB driver (tried) made no difference any more.
+
+Differences by design:
+
+- the crash record keeps the panic's reason and location, the core and its stack pointer, and the
+  return addresses found on the stack (a scan, not an unwind; `dmctl coredump --elf` names them),
+  no ELF core dump (decided for the port);
+- `HEAP`: there is no heap — the internal figures are the main stack's free room and its minimum,
+  plus a fifth word: core 1's stack never used;
+- settings live in the `storage` partition; on the first boot after C the C firmware's NVS settings
+  are taken over (`dm_core::nvs`, read-only), from then on each side keeps its own.

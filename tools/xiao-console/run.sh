@@ -6,6 +6,7 @@
 #   TARGET_DEVICEID="<word0> <word1>" tools/xiao-console/run.sh --backup P   # P-{flash,uicr,ficr,qspi}.bin
 #   TARGET_DEVICEID="<word0> <word1>" tools/xiao-console/run.sh --restore F  # put a backup image back
 #   tools/xiao-console/run.sh --build DIR                                     # only build: .elf .hex .uf2
+#   CONSOLE_IMPL=rust …                        # the Rust port instead (tools/xiao-console-rs, FW-ID xiao-console-rs)
 #
 # The console is an ordinary application at 0x27000 (after the MBR + S140 SoftDevice): the UF2
 # bootloader stays and starts it, so it can also be installed without the Mate — double-tap RESET
@@ -31,11 +32,20 @@ VERSION="${CONSOLE_VERSION:-$(git -C "$FW_DIR" describe --tags --always --dirty 
 WORK=$(mktemp -d)
 trap 'rm -rf "$WORK"' EXIT
 
-build() { # → $1/xiao-console-$VERSION.{elf,hex,uf2}
+build() { # → $1/xiao-console[-rs]-$VERSION.{elf,hex,uf2}
   local out="$1" name="xiao-console-$VERSION"
   mkdir -p "$out"
-  "$TC/arm-none-eabi-gcc" -mcpu=cortex-m4 -mthumb -Os -nostdlib -nostartfiles -Wall -Wextra \
-    -DCONSOLE_VERSION="\"$VERSION\"" -T "$HERE/link.ld" -o "$out/$name.elf" "$HERE/console.c"
+  if [ "${CONSOLE_IMPL:-c}" = rust ]; then
+    # the Rust port (tools/xiao-console-rs), built under tools/rust.sh's pinned toolchain
+    name="xiao-console-rs-$VERSION"
+    "$FW_DIR/tools/rust.sh" bash -c "cd tools/xiao-console-rs && CONSOLE_VERSION='$VERSION' \
+      cargo build --offline --locked --release --target thumbv7em-none-eabi \
+      -Zbuild-std=core,panic_abort" >&2
+    cp "$FW_DIR/tools/xiao-console-rs/target/thumbv7em-none-eabi/release/xiao-console-rs" "$out/$name.elf"
+  else
+    "$TC/arm-none-eabi-gcc" -mcpu=cortex-m4 -mthumb -Os -nostdlib -nostartfiles -Wall -Wextra \
+      -DCONSOLE_VERSION="\"$VERSION\"" -T "$HERE/link.ld" -o "$out/$name.elf" "$HERE/console.c"
+  fi
   "$TC/arm-none-eabi-objcopy" -O ihex "$out/$name.elf" "$out/$name.hex"
   "$TC/arm-none-eabi-objcopy" -O binary "$out/$name.elf" "$WORK/app.bin"
   # UF2 for the Adafruit bootloader: 256-byte blocks from 0x27000, family nRF52840 (0xADA52840).

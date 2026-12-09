@@ -1,0 +1,39 @@
+//! Hardware-independent logic of the XIAO Debug Mate firmware — the Rust port of
+//! `components/dm_core`.
+//!
+//! `no_std`, no allocation, no hardware access: everything here runs on the ESP32-S3 and in
+//! `cargo test` on the host. Modules keep the names and the semantics of their C counterparts
+//! (`dm_current.c` → [`current`], …) so the two can be compared side by side while both exist.
+#![no_std]
+
+pub mod appimage;
+pub mod bridge;
+pub mod chart;
+pub mod coredump;
+pub mod current;
+pub mod display;
+pub mod i2ccensus;
+pub mod i2cdev;
+pub mod i2cemu;
+pub mod i2csniff;
+pub mod i2cwatch;
+pub mod ina228;
+pub mod input;
+pub mod io;
+pub mod la;
+pub mod leds;
+pub mod nrfpins;
+pub mod nvs;
+pub mod ota;
+pub mod pcbar;
+pub mod power;
+pub mod remote;
+pub mod sampler;
+pub mod settings;
+pub mod stream;
+pub mod swi2c;
+pub mod target;
+pub mod targetprobe;
+pub mod uartlog;
+pub mod uartrx;
+pub mod ui;

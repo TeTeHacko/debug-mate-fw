@@ -62,6 +62,11 @@ its "What it does" table (a new feature gets a row there and a section in USAGE)
 is the skill for coding agents (keep its recipes working); `tools/install-agent.sh` links it and `dmctl` into
 the user's PATH / agent skill directories.
 
+**Rust port (branch `rust`):** a Cargo workspace (`crates/`, `dm-core` = `components/dm_core` in `no_std` Rust,
+its tests share the golden hashes of `tests/native`). `tools/rust.sh` runs everything in the pinned
+`espressif/idf-rust` image (podman, else docker) — the same container and Xtensa toolchain as CI; bare
+`tools/rust.sh` = fmt, clippy, host tests and the ESP32-S3 build. Bring-up on the Mate: `docs/RUST.md`.
+
 Host tools are [uv](https://docs.astral.sh/uv/) scripts with exact PEP 723 pins; CI runs their tests with exactly
 those pins (`uv run --with-requirements tools/dmctl.py …`). The Web UI page is checked against `dmctl web`'s
 API by `tests/tools/test_dmctl.py`; headless check: `chromium --headless=new --screenshot=… http://127.0.0.1:8080/`.

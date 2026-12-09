@@ -1,0 +1,665 @@
+//! USB composite — the Rust counterpart of `main/usb.c` + the EP0 part of `main/remote.c`.
+//!
+//! Same device as the C firmware, so the host tools need no change: VID:PID `303A:8440`, the same
+//! strings, the serial number = the MAC, CDC-ACM (bridge to the target) + vendor bulk CMSIS-DAP v2
+//! (`0x03` / `0x83`) + vendor bulk sample stream / OTA (`0x04` / `0x84`). The S3 has exactly 4 data
+//! IN FIFOs, all used: CDC notification `0x81`, CDC data `0x82`, DAP `0x83`, stream `0x84`.
+//! FIFO RAM (256 words): RX 30 + 4 × 16 (EP0 + 3 OUT), TX 5 × 16 — 174 words.
+//!
+//! The CDC endpoints are allocated by `embassy-usb`'s class (OUT `0x01` instead of C's `0x02`) and its
+//! interface has no string (C: "Debug Mate UART"): the host finds the CDC by class, nothing depends
+//! on either.
+//!
+//! Vendor control requests on EP0 (`dm_core::remote`) are served by [`Remote`]: so far the
+//! measurement (status, sampler, stats, chart, INA228 register, compensation mode), the stream, OTA,
+//! the UART bridge, the version and the bootloader; the others STALL as an unknown request does in C.
+
+use dm_core::current::CompMode;
+use dm_core::remote::req;
+use dm_core::remote::{
+    STATUS_FLAG_CALIB_OK, STATUS_FLAG_INA_OK, STATUS_FLAG_RAW, STATUS_FLAG_USB_OPEN, SamplerStatus,
+    Status,
+};
+use embassy_executor::Spawner;
+use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
+use embassy_sync::signal::Signal;
+use embassy_time::{Duration, Timer};
+use embassy_usb::class::cdc_acm::{self, CdcAcmClass};
+use embassy_usb::control::{InResponse, OutResponse, Recipient, Request, RequestType};
+use embassy_usb::driver::EndpointAddress;
+use embassy_usb::types::StringIndex;
+use embassy_usb::{Builder, Handler, UsbDevice};
+use esp_hal::usb::otg::Usb;
+use esp_hal::usb::otg::embassy_usb_device::{Config as OtgConfig, Driver};
+use static_cell::StaticCell;
+
+use crate::{bridge, crash, input, ota, port, power, stream, target, ui};
+use dm_core::ui::Ev;
+use dm_core::ui::{I2cRole, IoType, PortMode};
+
+const VID: u16 = 0x303A;
+/// Allocated by Espressif (`espressif/usb-pids`) to this open firmware.
+const PID: u16 = 0x8440;
+const MANUFACTURER: &str = "tth";
+/// The DAP interface and the product carry "CMSIS-DAP": that is how `OpenOCD` and its udev rule find it.
+const PRODUCT: &str = "XIAO Debug Mate CMSIS-DAP";
+const STR_DAP: &str = "XIAO Debug Mate CMSIS-DAP";
+const STR_STREAM: &str = "Debug Mate Sample Stream";
+
+const EP_DAP_OUT: u8 = 0x03;
+const EP_DAP_IN: u8 = 0x83;
+const EP_STREAM_OUT: u8 = 0x04;
+const EP_STREAM_IN: u8 = 0x84;
+/// Full-speed bulk.
+const MPS: u16 = 64;
+/// The longest EP0 data stage: `SCREEN_READ` / `COREDUMP_READ` chunks of 4 KB (`CHART` 2.9 KB).
+const CONTROL_BUF: usize = 4096;
+
+/// The OTG driver type of the composite.
+pub type UsbDriver = Driver<'static>;
+
+/// A bulk IN endpoint of the composite.
+pub type EpIn = <UsbDriver as embassy_usb::driver::Driver<'static>>::EndpointIn;
+/// A bulk OUT endpoint of the composite.
+pub type EpOut = <UsbDriver as embassy_usb::driver::Driver<'static>>::EndpointOut;
+
+/// The vendor bulk endpoints of one interface, handed to the task that serves it.
+pub struct BulkPair {
+    /// Host → device.
+    pub out: EpOut,
+    /// Device → host.
+    pub inp: EpIn,
+}
+
+/// Brings the USB composite up: spawns the device task, returns the CDC port (the UART bridge's),
+/// the DAP and the stream endpoints for their owners.
+pub fn start(
+    spawner: Spawner,
+    usb: Usb<'static>,
+    version: &'static str,
+) -> (CdcAcmClass<'static, UsbDriver>, BulkPair, BulkPair) {
+    static EP_OUT_BUF: StaticCell<[u8; 4 * MPS as usize]> = StaticCell::new();
+    static CONFIG_DESC: StaticCell<[u8; 256]> = StaticCell::new();
+    static BOS_DESC: StaticCell<[u8; 64]> = StaticCell::new();
+    static CONTROL: StaticCell<[u8; CONTROL_BUF]> = StaticCell::new();
+    static CDC_STATE: StaticCell<cdc_acm::State<'static>> = StaticCell::new();
+    static REMOTE: StaticCell<Remote> = StaticCell::new();
+    static SERIAL: StaticCell<heapless_str::Str12> = StaticCell::new();
+
+    let driver = Driver::new(
+        usb,
+        EP_OUT_BUF.init([0; 4 * MPS as usize]),
+        OtgConfig::default(),
+    );
+
+    let serial: &'static heapless_str::Str12 = SERIAL.init(heapless_str::Str12::mac(
+        esp_hal::efuse::base_mac_address().as_bytes(),
+    ));
+    let mut config = embassy_usb::Config::new(VID, PID);
+    config.manufacturer = Some(MANUFACTURER);
+    config.product = Some(PRODUCT);
+    config.serial_number = Some(serial.as_str());
+    SERIAL_STR.store(
+        core::ptr::from_ref(serial).cast_mut(),
+        core::sync::atomic::Ordering::Release,
+    );
+    config.device_release = 0x0100;
+    config.max_power = 100;
+    config.max_packet_size_0 = 64;
+    // IAD composite, as the C descriptor.
+    config.composite_with_iads = true;
+    config.device_class = 0xEF;
+    config.device_sub_class = 0x02;
+    config.device_protocol = 0x01;
+
+    let mut builder = Builder::new(
+        driver,
+        config,
+        CONFIG_DESC.init([0; 256]),
+        BOS_DESC.init([0; 64]),
+        &mut [], // no MS OS descriptors: Linux only
+        CONTROL.init([0; CONTROL_BUF]),
+    );
+    let cdc = CdcAcmClass::new(&mut builder, CDC_STATE.init(cdc_acm::State::new()), MPS);
+    let (dap, dap_name) = vendor_interface(&mut builder, EP_DAP_OUT, EP_DAP_IN);
+    let (stream, stream_name) = vendor_interface(&mut builder, EP_STREAM_OUT, EP_STREAM_IN);
+    builder.handler(REMOTE.init(Remote {
+        version,
+        strings: [(dap_name, STR_DAP), (stream_name, STR_STREAM)],
+    }));
+
+    let device = builder.build();
+    spawner.spawn(usb_task(device).expect("spawned once"));
+    spawner.spawn(reboot_task().expect("spawned once"));
+    (cdc, dap, stream)
+}
+
+/// One vendor-class interface with a bulk OUT / IN pair at fixed addresses; returns the endpoints
+/// and the index of the interface's name string.
+fn vendor_interface(
+    builder: &mut Builder<'static, UsbDriver>,
+    out: u8,
+    inp: u8,
+) -> (BulkPair, StringIndex) {
+    let mut func = builder.function(0xFF, 0, 0);
+    let mut iface = func.interface();
+    let name = iface.string();
+    let mut alt = iface.alt_setting(0xFF, 0, 0, Some(name));
+    let pair = BulkPair {
+        out: alt.endpoint_bulk_out(Some(EndpointAddress::from(out)), MPS),
+        inp: alt.endpoint_bulk_in(Some(EndpointAddress::from(inp)), MPS),
+    };
+    (pair, name)
+}
+
+#[embassy_executor::task]
+async fn usb_task(mut device: UsbDevice<'static, UsbDriver>) -> ! {
+    device.run().await
+}
+
+/// EP0 vendor requests (`dm_core::remote`), device recipient.
+struct Remote {
+    version: &'static str,
+    /// Interface names: embassy-usb asks the handler for strings it did not get in the config.
+    strings: [(StringIndex, &'static str); 2],
+}
+
+/// `GET_STATUS`.
+fn status() -> Status {
+    let p = power::get();
+    let (uart_rx, uart_tx, usb_open) = bridge::stats();
+    let flags = if p.ina_ok { STATUS_FLAG_INA_OK } else { 0 }
+        | if p.calib_ok { STATUS_FLAG_CALIB_OK } else { 0 }
+        | if usb_open { STATUS_FLAG_USB_OPEN } else { 0 }
+        | if power::comp_mode() == CompMode::Raw {
+            STATUS_FLAG_RAW
+        } else {
+            0
+        };
+    Status {
+        target: u8::from(bridge::grove()),
+        range: p.range as u8,
+        flags,
+        baud: bridge::baud(),
+        voltage_v: p.voltage_v as f32,
+        current_a: p.current_a as f32,
+        power_w: p.power_w as f32,
+        charge_ah: p.stats.charge_ah as f32,
+        energy_wh: p.stats.energy_wh as f32,
+        elapsed_s: p.stats.elapsed_s(p.now_us),
+        uart_rx,
+        uart_tx,
+        uptime_ms: (p.now_us / 1000) as u32,
+    }
+}
+
+/// An IN data stage: `data` cut to what the host asked for and the control buffer holds.
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "every arm of control_in returns Option"
+)]
+fn reply<'a>(buf: &'a mut [u8], want: usize, data: &[u8]) -> Option<InResponse<'a>> {
+    let n = data.len().min(want).min(buf.len());
+    buf[..n].copy_from_slice(&data[..n]);
+    Some(InResponse::Accepted(&buf[..n]))
+}
+
+/// The reply already written to `buf[..n]`.
+fn reply_in_place(buf: &mut [u8], want: usize, n: usize) -> InResponse<'_> {
+    let n = n.min(want).min(buf.len());
+    InResponse::Accepted(&buf[..n])
+}
+
+/// What the PC did lately, by activity (the menu's PC status line, `dm_core::pcbar`). Written by
+/// the USB task, read by the UI task.
+static PC_ACT: embassy_sync::blocking_mutex::Mutex<
+    embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex,
+    core::cell::Cell<dm_core::pcbar::Activity>,
+> = embassy_sync::blocking_mutex::Mutex::new(
+    core::cell::Cell::new(dm_core::pcbar::Activity::new()),
+);
+
+/// The activities (bits `1 << PcAct`) of the PC's vendor requests in the last 3 s (C
+/// `remote_activities`).
+pub fn remote_activities() -> u32 {
+    let now = embassy_time::Instant::now().as_millis() as u32;
+    PC_ACT.lock(|a| a.get().recent(now))
+}
+
+fn note_request(r: &Request) {
+    crate::usbwatch::REQUESTS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    if let Some(act) = dm_core::pcbar::classify(r.request, r.value) {
+        let now = embassy_time::Instant::now().as_millis() as u32;
+        PC_ACT.lock(|a| {
+            let mut v = a.get();
+            v.note(act, now);
+            a.set(v);
+        });
+    }
+}
+
+impl Handler for Remote {
+    fn configured(&mut self, configured: bool) {
+        if configured {
+            ota::confirm();
+        }
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one dispatch over the vendor requests, as remote.c"
+    )]
+    fn control_in<'a>(&'a mut self, r: Request, buf: &'a mut [u8]) -> Option<InResponse<'a>> {
+        if r.request_type != RequestType::Vendor || r.recipient != Recipient::Device {
+            return None;
+        }
+        note_request(&r);
+        let want = usize::from(r.length);
+        match r.request {
+            req::GET_VERSION => reply(buf, want, self.version.as_bytes()),
+            req::HEAP => {
+                let mut b = [0u8; 20];
+                for (o, x) in b.chunks_exact_mut(4).zip(crate::mem::heap()) {
+                    o.copy_from_slice(&x.to_le_bytes());
+                }
+                reply(buf, want, &b)
+            }
+            req::GET_STATUS => reply(buf, want, &status().pack()),
+            req::GET_SAMPLER => {
+                let p = power::get();
+                let (stream_frames, stream_dropped) = stream::counters();
+                reply(
+                    buf,
+                    want,
+                    &SamplerStatus {
+                        sample_rate: p.sample_rate,
+                        alert_rate: p.alert_rate,
+                        i2c_errors: p.i2c_errors,
+                        range_switches: p.range_switches,
+                        blanked: p.blanked,
+                        win_min_a: p.win_min_a as f32,
+                        win_max_a: p.win_max_a as f32,
+                        stream_frames,
+                        stream_dropped,
+                    }
+                    .pack(),
+                )
+            }
+            req::STATS => {
+                let s = power::get().stats;
+                let on = s.started;
+                let v = [
+                    s.mean_a() as f32,
+                    if on { s.min_a as f32 } else { 0.0 },
+                    if on { s.max_a as f32 } else { 0.0 },
+                    if on { s.max_w as f32 } else { 0.0 },
+                ];
+                let mut b = [0u8; 16];
+                for (o, x) in b.chunks_exact_mut(4).zip(v) {
+                    o.copy_from_slice(&x.to_le_bytes());
+                }
+                reply(buf, want, &b)
+            }
+            req::CHART => {
+                let mut b = [0u8; 8 + dm_core::chart::COLS * 12];
+                let n = power::chart_pack(usize::from(r.value), &mut b);
+                reply(buf, want, &b[..n])
+            }
+            req::INA_READ => {
+                let mut v = [0u8; 3];
+                let n = usize::from(r.length).min(3);
+                match power::ina_read_raw(r.value as u8, &mut v[..n]) {
+                    Some(()) => reply(buf, want, &v[..n]),
+                    None => Some(InResponse::Rejected),
+                }
+            }
+            req::STREAM => reply(buf, want, &[stream::enable(r.value != 0)]),
+            req::COREDUMP => {
+                if r.value == 1 {
+                    crash::request_erase();
+                } else if r.value == 2 && r.index == 0xC0DE {
+                    panic!("crash test (dmctl coredump --crash-test)"); // the text as C's
+                }
+                let mut b = [0u8; 512];
+                let n = crash::summary(&mut b);
+                reply(buf, want, &b[..n])
+            }
+            req::COREDUMP_READ => {
+                let offset = usize::from(r.value) | usize::from(r.index) << 16;
+                let mut b = [0u8; crash::RECORD_LEN];
+                match crash::read(offset, &mut b) {
+                    0 => Some(InResponse::Rejected),
+                    n => reply(buf, want, &b[..n]),
+                }
+            }
+            req::DIAG => {
+                // As C, the reset reason first (C's second word is the port breadcrumb); then the
+                // UART RX state: DMA ring overruns, RX task turns, `is_done`, bytes available.
+                let reason = esp_hal::rtc_cntl::reset_reason(esp_hal::system::Cpu::ProCpu)
+                    .map_or(0, |r| r as u32);
+                let mut b = [0u8; 44 + 4 * crate::usbwatch::RECORD_WORDS];
+                b[..4].copy_from_slice(&reason.to_le_bytes());
+                // then the last USB stall's record (crate::usbwatch)
+                for (o, x) in b[44..].chunks_exact_mut(4).zip(crate::usbwatch::record()) {
+                    o.copy_from_slice(&x.to_le_bytes());
+                }
+                for (o, x) in b[4..20].chunks_exact_mut(4).zip(bridge::rx_diag()) {
+                    o.copy_from_slice(&x.to_le_bytes());
+                }
+                // Bring-up: UART1 clock and frame registers.
+                let uart = esp_hal::peripherals::UART1::regs();
+                let regs = [
+                    uart.clk_conf().read().bits(),
+                    uart.clkdiv().read().bits(),
+                    uart.conf0().read().bits(),
+                    uart.conf1().read().bits(),
+                    uart.status().read().bits(),
+                ];
+                b[40..44].copy_from_slice(
+                    &crate::ui::STATE
+                        .load(core::sync::atomic::Ordering::Relaxed)
+                        .to_le_bytes(),
+                );
+                for (o, x) in b[20..40].chunks_exact_mut(4).zip(regs) {
+                    o.copy_from_slice(&x.to_le_bytes());
+                }
+                reply(buf, want, &b)
+            }
+            req::PORT => {
+                if r.value != 0xFFFF {
+                    let (grove, ..) = port::get();
+                    let mode =
+                        PortMode::from_index(usize::from(r.value) % 3).unwrap_or(PortMode::Uart);
+                    let io = [
+                        IoType::Levels,
+                        IoType::Dht,
+                        IoType::Ultrasonic,
+                        IoType::Output,
+                    ][usize::from(r.index & 0xFF) % 4];
+                    let role = I2cRole::from_index(usize::from(r.index >> 8) % 3)
+                        .unwrap_or(I2cRole::Master);
+                    port::set(grove, mode, io, role);
+                }
+                let (grove, mode, io, role) = port::get();
+                reply(
+                    buf,
+                    want,
+                    &[
+                        mode as u8,
+                        io as u8,
+                        u8::from(grove),
+                        role as u8,
+                        u8::from(port::pullup()),
+                    ],
+                )
+            }
+            req::PULLUP => {
+                if r.value != 0xFFFF {
+                    port::set_pullup(r.value != 0);
+                }
+                reply(buf, want, &[u8::from(port::pullup())])
+            }
+            req::PORT_LIVE => {
+                let n = port::live_text(buf);
+                Some(reply_in_place(buf, want, n))
+            }
+            req::LA => {
+                crate::sniff::la_host();
+                if r.value == 1
+                    && !crate::sniff::la_arm(
+                        (r.index & 0xFF) as u8,
+                        usize::from(r.index >> 8) * crate::sniff::BLOCK,
+                    )
+                {
+                    return Some(InResponse::Rejected);
+                }
+                reply(buf, want, &crate::sniff::la_status())
+            }
+            req::LA_READ => {
+                crate::sniff::la_host();
+                let off = usize::from(r.value) | usize::from(r.index) << 16;
+                let k = want.min(buf.len());
+                let n = crate::sniff::la_read(off, &mut buf[..k]);
+                Some(reply_in_place(buf, want, n))
+            }
+            req::I2C_RESULT => {
+                let mut b = [0u8; 3 + port::I2C_MAX];
+                let n = port::i2c_result(&mut b);
+                reply(buf, want, &b[..n])
+            }
+            req::GET_CORNER => reply(buf, want, &(ui::corner() as u16).to_le_bytes()),
+            req::SCREENSHOT => {
+                if r.value == 1 {
+                    ui::request_screenshot();
+                }
+                let (w, h) = (crate::display::WIDTH as u16, crate::display::HEIGHT as u16);
+                let [w0, w1] = w.to_le_bytes();
+                let [h0, h1] = h.to_le_bytes();
+                reply(
+                    buf,
+                    want,
+                    &[u8::from(ui::screenshot_ready()), w0, w1, h0, h1],
+                )
+            }
+            req::SCREEN_READ => {
+                let offset = usize::from(r.value) | usize::from(r.index) << 16;
+                let n = want.min(buf.len());
+                match ui::screenshot_read(offset, &mut buf[..n]) {
+                    0 => Some(InResponse::Rejected),
+                    k => Some(InResponse::Accepted(&buf[..k])),
+                }
+            }
+            req::BACKLIGHT => {
+                if r.value != 0 {
+                    ui::request_backlight(r.value);
+                }
+                reply(buf, want, &[ui::backlight()])
+            }
+            req::AUTOBAUD => {
+                if r.value == 1 {
+                    bridge::autobaud_start();
+                }
+                reply(buf, want, &bridge::autobaud_status())
+            }
+            req::GET_MONITOR => {
+                let mut b = [0u8; 512];
+                let n = bridge::monitor_tail(&mut b);
+                reply(buf, want, &b[..n])
+            }
+            req::LOG => {
+                let mut b = [0u8; 10 + dm_core::uartlog::LINE_MAX];
+                let back = u32::from(r.value) | u32::from(r.index) << 16;
+                match bridge::log_line(back, &mut b) {
+                    Some(n) => reply(buf, want, &b[..n]),
+                    None => Some(InResponse::Rejected), // past the oldest line
+                }
+            }
+            req::TARGET => {
+                if r.value == 1 {
+                    target::request_probe();
+                }
+                let mut b = [0u8; 512];
+                let n = dm_core::targetprobe::text(&target::get(), &mut b);
+                reply(buf, want, &b[..n])
+            }
+            req::PINS => {
+                if r.value == 1 {
+                    target::request_pins();
+                }
+                let mut b = [0u8; 512];
+                let n = target::pins_text(&mut b);
+                reply(buf, want, &b[..n])
+            }
+            req::OTA => {
+                if (r.value == 2 && !ota::finish()) || r.value > 3 {
+                    return Some(InResponse::Rejected);
+                }
+                if r.value == 3 {
+                    ota::abort();
+                }
+                reply(buf, want, &ota::status())
+            }
+            _ => Some(InResponse::Rejected), // STALL, as an unknown request in C
+        }
+    }
+
+    fn control_out(&mut self, r: Request, data: &[u8]) -> Option<OutResponse> {
+        if r.request_type != RequestType::Vendor || r.recipient != Recipient::Device {
+            return None;
+        }
+        note_request(&r);
+        let ok = match r.request {
+            req::BOOTLOADER => {
+                REBOOT.signal(()); // the task waits, so the status stage still gets out
+                true
+            }
+            req::RESET_STATS => {
+                power::reset_stats();
+                true
+            }
+            req::SET_TARGET => {
+                bridge::set_grove(r.value != 0);
+                true
+            }
+            req::SET_BAUD => match dm_core::remote::baud(r.value, r.index) {
+                Some(b) => {
+                    bridge::set_baud(b);
+                    true
+                }
+                None => false,
+            },
+            req::EMU => match dm_core::remote::emu(data) {
+                Some(e) => {
+                    crate::emu::set(e.kind, e.addr, e.unix_s, Some(e.values));
+                    true
+                }
+                None => false,
+            },
+            req::INPUT => {
+                const EVS: [Ev; 4] = [Ev::Cw, Ev::Ccw, Ev::Click, Ev::Long];
+                EVS.get(usize::from(r.value))
+                    .is_some_and(|&ev| input::inject(ev))
+            }
+            req::IO_OUT => {
+                port::io_out(r.value != 0);
+                true
+            }
+            req::I2C => {
+                data.len() >= 2
+                    && data.len() <= 2 + port::I2C_MAX
+                    && port::i2c_request(data[0], &data[2..], usize::from(data[1]))
+            }
+            req::SET_VIEW => {
+                ui::request_view(r.value, r.index);
+                true
+            }
+            req::PATTERN => {
+                ui::request_pattern(r.value, r.index);
+                true
+            }
+            req::SET_CORNER => {
+                ui::request_corner(r.value);
+                true
+            }
+            req::LOOPBACK => {
+                bridge::set_loopback(r.value != 0);
+                true
+            }
+            req::UART_TX => {
+                !data.is_empty()
+                    && data.len() <= dm_core::remote::UART_TX_MAX
+                    && bridge::write(data)
+            }
+            req::COMP => {
+                power::set_comp_mode(if r.value != 0 {
+                    CompMode::Raw
+                } else {
+                    CompMode::Stock
+                });
+                true
+            }
+            req::OTA => {
+                r.value == 1
+                    && data.len() == 4
+                    && ota::begin(u32::from_le_bytes([data[0], data[1], data[2], data[3]]))
+            }
+            _ => false,
+        };
+        Some(if ok {
+            OutResponse::Accepted
+        } else {
+            OutResponse::Rejected
+        })
+    }
+
+    fn get_string(&mut self, index: StringIndex, _lang_id: u16) -> Option<&str> {
+        self.strings
+            .iter()
+            .find(|(i, _)| *i == index)
+            .map(|(_, s)| *s)
+    }
+}
+
+/// A request for the ROM bootloader (1200 bps touch or `BOOTLOADER` on EP0).
+pub static REBOOT: Signal<CriticalSectionRawMutex, ()> = Signal::new();
+
+/// Its own task, existing from boot: the way back to the bootloader never depends on anything else.
+#[embassy_executor::task]
+async fn reboot_task() -> ! {
+    REBOOT.wait().await;
+    reboot_to_rom().await
+}
+
+/// Reboot into the ROM's download mode on USB-Serial-JTAG (as C `bridge.c` / Arduino's
+/// `usb_switch_to_cdc_jtag` + `RTC_CNTL_FORCE_DOWNLOAD_BOOT`): the internal PHY is switched back to
+/// USB-Serial-JTAG in an RTC register that survives the reset.
+async fn reboot_to_rom() -> ! {
+    // Let the host finish the control transfer and close the port.
+    Timer::after(Duration::from_millis(100)).await;
+    // Soft disconnect (D+ pull-up off): without it the host does not notice the detach and the ROM
+    // on USB-Serial-JTAG stays invisible under the old enumeration (C firmware, verified on HW).
+    esp_hal::peripherals::USB_FS::regs()
+        .dctl()
+        .modify(|_, w| w.sftdiscon().set_bit());
+    Timer::after(Duration::from_millis(200)).await;
+    let rtc = esp_hal::peripherals::LPWR::regs();
+    rtc.usb_conf().modify(|_, w| {
+        w.sw_hw_usb_phy_sel().clear_bit();
+        w.sw_usb_phy_sel().clear_bit();
+        w.usb_pad_enable().clear_bit()
+    });
+    rtc.option1().write(|w| w.force_download_boot().set_bit());
+    esp_hal::system::software_reset()
+}
+
+static SERIAL_STR: core::sync::atomic::AtomicPtr<heapless_str::Str12> =
+    core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
+
+/// The USB serial number (the MAC), once `start` ran; "" before.
+pub fn serial() -> &'static str {
+    let p = SERIAL_STR.load(core::sync::atomic::Ordering::Acquire);
+    // SAFETY: set once from a `'static` StaticCell value, never changed.
+    unsafe { p.as_ref() }.map_or("", heapless_str::Str12::as_str)
+}
+
+/// A 12-character ASCII string without allocation: the USB serial number.
+mod heapless_str {
+    pub struct Str12([u8; 12]);
+
+    impl Str12 {
+        /// The MAC as 12 upper-case hex digits (`A1B2C3D4E5F6`), the C firmware's serial number.
+        pub fn mac(mac: &[u8]) -> Self {
+            const HEX: &[u8; 16] = b"0123456789ABCDEF";
+            let mut s = [b'0'; 12];
+            for (i, b) in mac.iter().take(6).enumerate() {
+                s[2 * i] = HEX[usize::from(b >> 4)];
+                s[2 * i + 1] = HEX[usize::from(b & 15)];
+            }
+            Self(s)
+        }
+
+        pub fn as_str(&self) -> &str {
+            core::str::from_utf8(&self.0).unwrap_or("")
+        }
+    }
+}

@@ -1,0 +1,13 @@
+key,type,encoding,value
+other,namespace,,
+bl,data,i32,10
+dm,namespace,,
+grove,data,i32,0
+baud,data,i32,230400
+pview,data,i32,2
+bl,data,i32,80
+pmode,data,i32,1
+i2crole,data,i32,1
+pullup,data,i32,1
+corner_r,data,i32,74
+name,data,string,not-an-i32

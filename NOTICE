@@ -15,6 +15,8 @@ CMSIS-DAP (components/cmsis_dap/vendor/)
   Licensed under the Apache License, Version 2.0 (components/cmsis_dap/vendor/LICENSE).
   Source: https://github.com/ARM-software/CMSIS-DAP; one change in DAP.h is listed in
   components/cmsis_dap/README.md.
+  crates/dm-dap/ is a Rust port of its DAP.c / SW_DP.c / DAP_vendor.c (derived work, same license,
+  attribution in the crate's lib.rs docs).
 
 Adafruit_INA228 register scaling expressions (reproduced in tests/native/test_current.cpp as a
 reference for components/dm_core/src/dm_ina228.c)

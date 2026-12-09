@@ -1,0 +1,391 @@
+//! Firmware update over USB — the Rust counterpart of `main/ota.c`, same protocol (`dmctl update`).
+//!
+//! The host controls it with `OTA` on EP0 (begin(size), status, finish, abort) and sends the app
+//! image in 4 KB chunks to the stream interface's bulk OUT `0x04`; this task receives each chunk and
+//! writes it into the other app slot. The state machine and the status the host reads are
+//! `dm_core::ota`.
+//!
+//! esp-bootloader-esp-idf only writes and switches `otadata`; the checks of `esp_ota_end()` are
+//! done here: the written slot is read back through `dm_core::appimage` (header, chip, checksum,
+//! SHA-256) and the project name must be ours. Then the slot becomes the boot partition in state
+//! NEW — the bootloader (built with rollback) boots it once as `PENDING_VERIFY`, and [`confirm`]
+//! marks it VALID once a USB host enumerated it; a crash or reset before that rolls back.
+//!
+//! Flash writes stall the CPU's cache: the sampler and USB pause for an erase (a 4 KB sector at a
+//! time). Receiving runs on core 1 ([`rx_task`]), writing on core 0 ([`task`]). The USB driver takes
+//! one 64-byte packet per read (NAK until the next): ~13 s for a 680 KB image (C: 8 s).
+//! Code that must keep running (the UART RX interrupt, phase 2) has to live in RAM.
+
+use core::cell::RefCell;
+use core::sync::atomic::{AtomicU32, Ordering};
+
+use dm_core::appimage::{self, Verifier};
+use dm_core::ota::{self, CHUNK, Ota, State};
+use embassy_futures::select::{Either, select};
+use embassy_futures::yield_now;
+use embassy_sync::blocking_mutex::Mutex;
+use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
+use embassy_sync::signal::Signal;
+use embassy_time::{Duration, Timer};
+use embassy_usb::driver::EndpointOut;
+use esp_bootloader_esp_idf::ota::OtaImageState;
+use esp_bootloader_esp_idf::ota_updater::OtaUpdater;
+use esp_bootloader_esp_idf::partitions::{self, FlashRegion};
+use esp_storage::FlashStorage;
+use sha2::Digest as _;
+
+use static_cell::ConstStaticCell;
+
+use crate::flash;
+use crate::usb::EpOut;
+
+/// Project name an image must carry (`esp_app_desc_t.project_name`, as the C firmware's).
+pub const PROJECT: &[u8] = b"debug-mate-fw";
+
+static STATE: Mutex<CriticalSectionRawMutex, RefCell<Ota>> = Mutex::new(RefCell::new(Ota {
+    state: State::Idle,
+    err: ota::Error::Ok,
+    size: 0,
+    received: 0,
+    written: 0,
+    esp_err: 0,
+}));
+/// Size of the app slot, set at start (`begin` refuses larger images).
+static SLOT: Mutex<CriticalSectionRawMutex, RefCell<u32>> = Mutex::new(RefCell::new(0));
+static CMD: Signal<CriticalSectionRawMutex, Cmd> = Signal::new();
+/// Updates begun: the receiver drops a partial chunk of an earlier one.
+static GEN: AtomicU32 = AtomicU32::new(0);
+/// The received chunks waiting to be written: chunk `n` in `BUFS[n % BUFFERS]` (`dm_core::ota`
+/// keeps at most `BUFFERS` unwritten).
+static BUFS: Mutex<
+    CriticalSectionRawMutex,
+    RefCell<[[u8; CHUNK as usize]; ota::BUFFERS as usize]>,
+> = Mutex::new(RefCell::new([[0; CHUNK as usize]; ota::BUFFERS as usize]));
+/// A chunk was received (to the writer).
+static GOT: Signal<CriticalSectionRawMutex, ()> = Signal::new();
+/// The USB host configured the device (from the USB handler).
+static CONFIGURED: Signal<CriticalSectionRawMutex, ()> = Signal::new();
+
+#[derive(Clone, Copy)]
+enum Cmd {
+    Begin,
+    Finish,
+}
+
+/// `OTA` OUT, wValue 1: a new update of `size` bytes. False = refused (busy).
+pub fn begin(size: u32) -> bool {
+    let cap = SLOT.lock(|s| *s.borrow());
+    let (ok, go) = STATE.lock(|o| {
+        let mut o = o.borrow_mut();
+        let ok = o.begin(size, cap);
+        (ok, ok && o.state == State::Busy)
+    });
+    if go {
+        GEN.fetch_add(1, Ordering::SeqCst);
+        CMD.signal(Cmd::Begin);
+    }
+    ok
+}
+
+/// 0..=100 while an update runs (written of its size), else `None`: the menu shows it (C
+/// `ota_percent`).
+pub fn percent() -> Option<u32> {
+    let o = STATE.lock(|o| *o.borrow());
+    let running = matches!(o.state, State::Busy | State::Ready) && o.size != 0;
+    running.then(|| (u64::from(o.written) * 100 / u64::from(o.size)) as u32)
+}
+
+/// `OTA` IN, wValue 2: all written — verify and activate. False = not ready for it.
+pub fn finish() -> bool {
+    let ok = STATE.lock(|o| {
+        let mut o = o.borrow_mut();
+        let ok = o.finish_ok();
+        if ok {
+            o.finishing();
+        }
+        ok
+    });
+    if ok {
+        CMD.signal(Cmd::Finish);
+    }
+    ok
+}
+
+/// `OTA` IN, wValue 3.
+pub fn abort() {
+    STATE.lock(|o| o.borrow_mut().abort());
+}
+
+/// The status the host polls (`OTA` IN).
+pub fn status() -> [u8; ota::STATUS_SIZE] {
+    STATE.lock(|o| o.borrow().status_pack())
+}
+
+/// The USB host enumerated the device: a pending new firmware is good.
+pub fn confirm() {
+    CONFIGURED.signal(());
+}
+
+fn fail(err: ota::Error) {
+    STATE.lock(|o| o.borrow_mut().fail(err, 0));
+}
+
+/// SHA-256 for the image check (software: ~1 MB once per update).
+struct Sha(sha2::Sha256);
+
+impl appimage::Sha256 for Sha {
+    fn update(&mut self, data: &[u8]) {
+        self.0.update(data);
+    }
+    fn finalize(&mut self) -> [u8; 32] {
+        self.0.finalize_reset().into()
+    }
+}
+
+/// Reads the written slot back and checks it as `esp_ota_end()` + the project name check do.
+fn verify(region: &mut FlashRegion<'_, '_>, size: u32) -> Result<appimage::Image, ota::Error> {
+    let mut v = Verifier::new();
+    let mut sha = Sha(sha2::Sha256::new());
+    let mut buf = [0u8; 1024];
+    let mut at = 0;
+    while at < size && !v.is_done() {
+        let n = (size - at).min(buf.len() as u32) as usize;
+        region
+            .read(at, &mut buf[..n])
+            .map_err(|_| ota::Error::Image)?;
+        v.feed(&buf[..n], &mut sha);
+        at += n as u32;
+    }
+    let img = v.finish().map_err(|_| ota::Error::Image)?;
+    if img.project() != PROJECT {
+        return Err(ota::Error::Project);
+    }
+    Ok(img)
+}
+
+/// Bytes erased per flash lock: one sector (~45 ms with interrupts off).
+const ERASE_STEP: usize = 4096;
+
+/// The other app slot's size, read at boot before the flash is shared (C reads it in its begin,
+/// synchronously): `begin` compares an update's size with it. It used to be set by [`task`] after
+/// its first flash operation — an update begun before that (right after a boot, the host busy
+/// with other control requests) saw 0 and was refused as too large (found on HW, 3 in 40 OTAs).
+pub fn load(flash: &mut FlashStorage<'static>) {
+    let mut pt_buf = [0u8; partitions::PARTITION_TABLE_MAX_LEN];
+    let slot = OtaUpdater::new(flash, &mut pt_buf)
+        .and_then(|mut u| u.next_partition().map(|(r, _)| r.partition_size() as u32))
+        .unwrap_or(0);
+    SLOT.lock(|s| *s.borrow_mut() = slot);
+}
+
+/// Receives chunks from bulk OUT `0x04` and writes them; verifies and activates on finish.
+#[embassy_executor::task]
+pub async fn task() -> ! {
+    let mut pt_buf = [0u8; partitions::PARTITION_TABLE_MAX_LEN];
+    // A new image boots as PENDING_VERIFY: confirm it when a host enumerates it.
+    {
+        let pending = flash::with(|flash| {
+            OtaUpdater::new(flash, &mut pt_buf)
+                .and_then(|mut u| u.current_ota_state())
+                .is_ok_and(|s| s == OtaImageState::PendingVerify)
+        })
+        .await;
+        if pending {
+            CONFIGURED.wait().await;
+            flash::with(|flash| {
+                if let Ok(mut u) = OtaUpdater::new(flash, &mut pt_buf) {
+                    let _ = u.set_current_ota_state(OtaImageState::Valid);
+                }
+            })
+            .await;
+        }
+    }
+
+    let mut chunk = [0u8; CHUNK as usize];
+    // A command that arrived while receiving and still has to be acted on.
+    let mut next: Option<Cmd> = None;
+    loop {
+        // Idle: wait for begin.
+        let cmd = match next.take() {
+            Some(c) => c,
+            None => CMD.wait().await,
+        };
+        if !matches!(cmd, Cmd::Begin) {
+            continue;
+        }
+        let size = STATE.lock(|o| o.borrow().size);
+        // Erase what the image needs, rounded to sectors (as esp_ota_begin with a size), one 4 KB
+        // sector per lock: interrupts are off during an erase, and a 64 KB block erase (~0.5 s
+        // faster in all) kept them off long enough for the host to time out a control transfer —
+        // which the USB driver can stall on (vendor/embassy-usb-synopsys-otg/PATCHED.md).
+        let mut erased = Ok(());
+        let end = size.div_ceil(4096) * 4096;
+        for at in (0..end).step_by(ERASE_STEP) {
+            let to = (at + ERASE_STEP as u32).min(end);
+            erased = flash::with(|flash| {
+                OtaUpdater::new(flash, &mut pt_buf).and_then(|mut u| {
+                    let (mut region, _) = u.next_partition()?;
+                    region.erase(at, to)
+                })
+            })
+            .await;
+            if erased.is_err() {
+                break;
+            }
+            // An uncontended lock never suspends: without this the executor runs the whole erase
+            // (11 s for 1 MB) without USB, the UART drain or the watchdog feed (found on HW).
+            yield_now().await;
+        }
+        if erased.is_err() {
+            fail(ota::Error::Begin);
+            continue;
+        }
+        STATE.lock(|o| o.borrow_mut().ready());
+
+        match receive(&mut pt_buf, &mut chunk).await {
+            Outcome::Finish => {}
+            Outcome::Restart => {
+                next = Some(Cmd::Begin);
+                continue;
+            }
+            Outcome::Stop => continue, // aborted or failed: the status says which
+        }
+        let activated = flash::with(|flash| {
+            OtaUpdater::new(flash, &mut pt_buf)
+                .map_err(|_| ota::Error::Boot)
+                .and_then(|mut u| {
+                    {
+                        let (mut region, _) = u.next_partition().map_err(|_| ota::Error::Image)?;
+                        verify(&mut region, size)?;
+                    }
+                    u.activate_next_partition().map_err(|_| ota::Error::Boot)?;
+                    u.set_current_ota_state(OtaImageState::New)
+                        .map_err(|_| ota::Error::Boot)
+                })
+        })
+        .await;
+        if let Err(e) = activated {
+            fail(e);
+            continue;
+        }
+        STATE.lock(|o| o.borrow_mut().done());
+        Timer::after(Duration::from_secs(1)).await; // the host reads DONE first
+        esp_hal::system::software_reset();
+    }
+}
+
+/// How the chunk phase of an update ended.
+enum Outcome {
+    /// `finish`: verify and activate.
+    Finish,
+    /// A new `begin` while receiving: start over.
+    Restart,
+    /// Aborted, or failed (the state says why).
+    Stop,
+}
+
+/// Writes the chunks [`rx_task`] received, until `finish` (or a new `begin`, an abort, an error).
+async fn receive(
+    pt_buf: &mut [u8; partitions::PARTITION_TABLE_MAX_LEN],
+    chunk: &mut [u8; CHUNK as usize],
+) -> Outcome {
+    loop {
+        // the next received chunk: its length, where it goes, its buffer
+        let (state, len, at) = STATE.lock(|o| {
+            let o = o.borrow();
+            (o.state, o.to_write(), o.written)
+        });
+        if state != State::Ready {
+            return Outcome::Stop; // abort (IDLE) or an error
+        }
+        if len == 0 {
+            // nothing to write yet: a chunk, a command, or a look at the state (an abort)
+            let woke = select(
+                GOT.wait(),
+                select(CMD.wait(), Timer::after(Duration::from_millis(100))),
+            );
+            match woke.await {
+                Either::Second(Either::First(Cmd::Finish)) => return Outcome::Finish,
+                Either::Second(Either::First(Cmd::Begin)) => return Outcome::Restart,
+                _ => continue,
+            }
+        }
+        let n = len as usize;
+        BUFS.lock(|b| {
+            chunk[..n].copy_from_slice(&b.borrow()[((at / CHUNK) % ota::BUFFERS) as usize][..n]);
+        });
+        let wrote = flash::with(|flash| {
+            OtaUpdater::new(flash, pt_buf).and_then(|mut u| {
+                let (mut region, _) = u.next_partition()?;
+                region.write(at, &chunk[..n])
+            })
+        })
+        .await;
+        if wrote.is_err() {
+            fail(ota::Error::Write);
+            return Outcome::Stop;
+        }
+        STATE.lock(|o| o.borrow_mut().wrote(len));
+        yield_now().await;
+    }
+}
+
+/// Receives the image from bulk OUT `0x04` into [`BUFS`], chunk by chunk — on core 1: every 64-byte
+/// packet needs this task polled, and on core 0 it waited behind UI frames (680 KB took ~15 s to
+/// receive; C's whole update 8 s). The writer on core 0 ([`task`]) takes the chunks; flash
+/// operations pause core 1 meanwhile (the host's packets wait, not acknowledged).
+#[embassy_executor::task]
+pub async fn rx_task(mut ep: EpOut) -> ! {
+    // static, not on core 1's stack (an async fn builds a local array there first)
+    static CHUNK_BUF: ConstStaticCell<[u8; CHUNK as usize]> =
+        ConstStaticCell::new([0; CHUNK as usize]);
+    let chunk = CHUNK_BUF.take();
+    let mut fill = 0usize;
+    let mut seen = GEN.load(Ordering::SeqCst);
+    loop {
+        let (state, want) = STATE.lock(|o| {
+            let o = o.borrow();
+            (o.state, o.expect() as usize)
+        });
+        if state != State::Ready || want == 0 {
+            // not receiving, or both buffers full: the host's next packet waits
+            Timer::after(Duration::from_millis(1)).await;
+            continue;
+        }
+        let mut pkt = [0u8; 64];
+        let Ok(n) = ep.read(&mut pkt).await else {
+            continue; // bus reset: the host starts over
+        };
+        let g = GEN.load(Ordering::SeqCst);
+        if g != seen {
+            seen = g; // a new update: what was collected belongs to the old one
+            fill = 0;
+        }
+        // re-read: a begin / abort may have come while waiting for the packet
+        let (state, want, received) = STATE.lock(|o| {
+            let o = o.borrow();
+            (o.state, o.expect() as usize, o.received)
+        });
+        if state != State::Ready {
+            continue;
+        }
+        if fill + n > want {
+            fail(ota::Error::Data); // more than announced
+            fill = 0;
+            continue;
+        }
+        chunk[fill..fill + n].copy_from_slice(&pkt[..n]);
+        fill += n;
+        if fill < want {
+            continue;
+        }
+        let len = want as u32;
+        BUFS.lock(|b| {
+            b.borrow_mut()[((received / CHUNK) % ota::BUFFERS) as usize][..fill]
+                .copy_from_slice(&chunk[..fill]);
+        });
+        STATE.lock(|o| o.borrow_mut().received(len));
+        fill = 0;
+        GOT.signal(());
+    }
+}

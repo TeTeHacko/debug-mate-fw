@@ -5,6 +5,9 @@ sdkconfig.old
 dependencies.lock
 version.txt
 *.bin
+# test fixtures (the C firmware's NVS partition for dm_core::nvs)
+!crates/*/tests/data/*.bin
 backup/
 __pycache__/
 .claude/settings.local.json
+/target/

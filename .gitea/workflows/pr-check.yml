@@ -6,7 +6,7 @@ name: pr-check
 on:
   pull_request:
   push:
-    branches: [main]
+    branches: [main, rust]
 
 concurrency:
   group: pr-check-${{ github.head_ref || github.ref }}
@@ -26,6 +26,10 @@ jobs:
           if grep -nE 'i2c_master_(transmit|multi_buffer_transmit)[[:space:]]*\(' \
               main/calib.c tools/eeprom_dump/main/eeprom_dump.c; then
             echo "::error::I²C write call in the calibration EEPROM code"; exit 1
+          fi
+          # Rust firmware: only random reads (write_read) — no plain write, no transaction.
+          if grep -nE '\.(write|transaction)[[:space:]]*\(' crates/dm-fw/src/calib.rs; then
+            echo "::error::I²C write call in the Rust calibration EEPROM code"; exit 1
           fi
       # Two headers whose names differ only in case (main/dap.h vs. the vendored DAP.h) break
       # the build on case-insensitive filesystems: the first one on the include path wins.
@@ -85,6 +89,15 @@ jobs:
         run: uv run --no-project --with-requirements tools/dmplot.py python -m unittest discover -v -s tests/tools -p test_dmplot.py
       - name: dmdisplay tests (display protocol, picture, keys, the demo in a pty)
         run: uv run --no-project --with-requirements tools/dmdisplay.py python -m unittest discover -v -s tests/tools -p test_dmdisplay.py
+
+  # Rust port (branch `rust`): the same container and toolchain as locally (tools/rust.sh):
+  # fmt, clippy, host tests of crates/ (golden hashes shared with tests/native), ESP32-S3 build.
+  rust:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: tools/rust.sh check (espressif/idf-rust, Xtensa toolchain)
+        run: tools/rust.sh --archive check
 
   firmware:
     runs-on: ubuntu-latest

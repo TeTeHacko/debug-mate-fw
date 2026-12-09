@@ -1,0 +1,30 @@
+# The XIAO nRF52840 test console in Rust — a 1:1 port of tools/xiao-console/console.c, for
+# comparing the two on the bench (their current patterns above all). Its own workspace: an ARM
+# target (thumbv7em-none-eabi), built by tools/xiao-console-rs/build.sh.
+[package]
+name = "xiao-console-rs"
+version = "0.0.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+
+[[bin]]
+name = "xiao-console-rs"
+test = false
+bench = false
+
+[dependencies]
+# Only the display test picture's encoder (`dispenc`, tested against the C header there).
+dm-core = { path = "../../crates/dm-core" }
+
+[profile.release]
+opt-level = "s"
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+debug = 2
+
+[profile.dev]
+panic = "abort"
+
+[workspace]

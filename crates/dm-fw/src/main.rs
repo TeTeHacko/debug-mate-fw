@@ -1,0 +1,201 @@
+//! XIAO Debug Mate firmware in Rust: USB composite, INA228 sampler, sample stream, OTA, UART
+//! bridge, settings, CMSIS-DAP. Core 0 runs everything but the DAP, which has core 1 to itself.
+//!
+//! The C firmware (`main/`) stays the reference until this one passes `tools/bench_test.py`.
+#![no_std]
+#![no_main]
+
+mod bridge;
+mod calib;
+mod crash;
+mod dap;
+mod display;
+mod dispview;
+mod emu;
+mod flash;
+mod ina228;
+mod ina_irq;
+mod input;
+mod leds;
+mod mem;
+mod ota;
+mod port;
+mod power;
+mod psram;
+mod settings;
+mod sniff;
+mod stream;
+mod target;
+mod ui;
+mod usb;
+mod usbwatch;
+
+use embassy_executor::Spawner;
+use embassy_time::{Duration, Timer};
+use esp_hal::clock::CpuClock;
+use esp_hal::gpio::{Input, InputConfig, Pull};
+use esp_hal::peripherals::TIMG1;
+use esp_hal::system::Stack;
+use esp_hal::timer::timg::{MwdtStage, MwdtStageAction, TimerGroup, Wdt};
+use esp_storage::FlashStorage;
+use static_cell::{ConstStaticCell, StaticCell};
+
+// The app descriptor the ESP-IDF 2nd-stage bootloader reads and OTA checks: the project name must be
+// the C firmware's (`main/ota.c` accepts only an image with the running one's name).
+esp_bootloader_esp_idf::esp_app_desc!(
+    env!("DM_FW_VERSION"),
+    "debug-mate-fw",
+    esp_bootloader_esp_idf::BUILD_TIME,
+    esp_bootloader_esp_idf::BUILD_DATE,
+    esp_bootloader_esp_idf::ESP_IDF_COMPATIBLE_VERSION,
+    esp_bootloader_esp_idf::MMU_PAGE_SIZE,
+    0,
+    u16::MAX,
+    esp_bootloader_esp_idf::SECURE_VERSION
+);
+
+#[esp_rtos::main]
+async fn main(spawner: Spawner) -> ! {
+    let mut p = esp_hal::init(esp_hal::Config::default().with_cpu_clock(CpuClock::max()));
+    mem::paint();
+    let timg0 = TimerGroup::new(p.TIMG0);
+    esp_rtos::start(timg0.timer0, p.FROM_CPU_INTR0);
+
+    // Watchdog first: a hang (not only a crash) must reset the chip, so that the bootloader rolls
+    // a freshly updated, still unconfirmed image back (OTA rollback works on resets).
+    let mut wdt = TimerGroup::new(p.TIMG1).wdt;
+    wdt.set_timeout(
+        MwdtStage::Stage0,
+        esp_hal::time::Duration::from_secs(WDT_SECS),
+    );
+    wdt.set_stage_action(MwdtStage::Stage0, MwdtStageAction::ResetSystem);
+    wdt.enable();
+    spawner.spawn(watchdog_task(wdt).expect("spawned once"));
+
+    // The factory calibration first: calib::load reads the EEPROM through I2C0 (read-only); I2C0
+    // then becomes the emulated device's slave (emu, on the bridge pins).
+    let calib = calib::load(p.I2C0.reborrow(), p.GPIO1, p.GPIO2).ok();
+
+    psram::init(p.PSRAM);
+    let mut fs = FlashStorage::new(p.FLASH);
+    crash::load(&mut fs);
+    ota::load(&mut fs);
+    flash::init(fs);
+    spawner.spawn(crash::task().expect("spawned once"));
+    let stored = flash::with(|f| settings::load(f)).await;
+
+    let usb = esp_hal::usb::otg::Usb::new_fs(p.USB_FS, p.GPIO20, p.GPIO19);
+    let (cdc, dap_ep, stream_ep) = usb::start(spawner, usb, env!("DM_FW_VERSION"));
+    spawner.spawn(stream::task(stream_ep.inp).expect("spawned once"));
+    // CMSIS-DAP on core 1: SWD bit-banging overlaps the USB transfers on core 0 (C measured
+    // ~140 KiB/s split vs ~55 on one core; one executor here gave 85). The port sampler there too:
+    // decoding 4 MS/s takes ~40 % of a core, and on core 0 next to the UI, the power sampler and USB
+    // it fell a whole ring behind every second or so (found on HW).
+    let swd = dap::Pins::new(p.GPIO39, p.GPIO40, p.GPIO47);
+    let ota_ep = stream_ep.out;
+    let sampler = sniff::Hw {
+        lcd_cam: p.LCD_CAM,
+        dma: p.DMA_CH2,
+        pclk: p.GPIO46,
+        vsync: p.GPIO45,
+    };
+    // The power sampler's hardware (only a bad I2C configuration fails here, a constant: then there
+    // is nothing to measure with); it runs on core 1 (below).
+    let power_hw = ina228::Ina228::new(p.I2C1, p.GPIO4, p.GPIO3)
+        .ok()
+        .map(|ina| power::Hw {
+            ina,
+            alert: Input::new(p.GPIO6, InputConfig::default().with_pull(Pull::Up)),
+            mos1: Input::new(p.GPIO16, InputConfig::default()),
+            mos2: Input::new(p.GPIO15, InputConfig::default()),
+        });
+    let app_stack = APP_STACK.take();
+    let app_stack_lo = app_stack.mem.as_ptr() as usize;
+    esp_rtos::start_second_core(p.CPU_CTRL, p.FROM_CPU_INTR1, app_stack, move || {
+        static EXECUTOR: StaticCell<esp_rtos::embassy::Executor> = StaticCell::new();
+        mem::paint_core1(app_stack_lo);
+        EXECUTOR
+            .init(esp_rtos::embassy::Executor::new())
+            .run(|core1| {
+                core1.spawn(flash::core1_task().expect("spawned once"));
+                dap::start(core1, swd, dap_ep, usb::serial(), env!("DM_FW_VERSION"));
+                core1.spawn(sniff::task(sampler).expect("spawned once"));
+                core1.spawn(ota::rx_task(ota_ep).expect("spawned once"));
+                // The power sampler on this core (as C's sampler task on core 1): USB and the UI
+                // on core 0 never wait for it; its I2C reads are async (the CPU free meanwhile).
+                if let Some(hw) = power_hw {
+                    power::start(core1, hw, calib);
+                }
+            });
+    });
+    spawner.spawn(ota::task().expect("spawned once"));
+    spawner.spawn(usbwatch::task().expect("spawned once"));
+    let uart = bridge::Hw {
+        uart: p.UART1,
+        uhci: p.UHCI0,
+        dma: p.DMA_CH0,
+        tx: p.GPIO43,
+        rx: p.GPIO44,
+        mux: p.GPIO48,
+        rmt: p.RMT,
+    };
+    dispview::init();
+    // and RMT channel 6 on its RX pin for the port's DHT / ultrasonic captures
+    let io_rmt = bridge::start(spawner, uart, cdc, stored.baud, stored.grove);
+    spawner.spawn(settings::task(stored).expect("spawned once"));
+    let lcd = display::Hw {
+        spi: p.SPI2,
+        dma: p.DMA_CH1,
+        sclk: p.GPIO12,
+        mosi: p.GPIO11,
+        cs: p.GPIO10,
+        dc: p.GPIO14,
+        rst: p.GPIO21,
+        bl: p.GPIO38,
+        ledc: p.LEDC,
+    };
+    match display::Display::new(lcd) {
+        Ok(d) => {
+            let leds = leds::Leds::new(p.GPIO9, p.GPIO7, p.GPIO8);
+            spawner.spawn(ui::task(d, leds, stored, env!("DM_FW_VERSION")).expect("spawned once"));
+        }
+        Err(e) => ui::failed(1, e),
+    }
+    // PCNT: unit 0 the encoder, units 1 / 2 the port's edge counters.
+    let pcnt = esp_hal::pcnt::Pcnt::new(p.PCNT);
+    let inputs = input::Hw::new(pcnt.unit0, p.GPIO18, p.GPIO17, p.GPIO0);
+    spawner.spawn(
+        port::task(port::Counters::new(pcnt.unit1, pcnt.unit2), io_rmt).expect("spawned once"),
+    );
+    spawner.spawn(input::task(inputs).expect("spawned once"));
+    target::start(spawner);
+    spawner.spawn(emu::task(p.I2C0).expect("spawned once"));
+
+    loop {
+        Timer::after(Duration::from_secs(1)).await;
+    }
+}
+
+/// Core 1's stack (the DAP and the port sampler's executor; the sampler's decoders call deep).
+static APP_STACK: ConstStaticCell<Stack<32768>> = ConstStaticCell::new(Stack::new());
+
+/// Longest time the executor may be stuck (the slowest legitimate step: an OTA image check,
+/// ~1 MB read and hashed in one flash lock, well under a second).
+const WDT_SECS: u64 = 5;
+
+/// Feeds the watchdog while the executor runs.
+#[embassy_executor::task]
+async fn watchdog_task(mut wdt: Wdt<TIMG1<'static>>) -> ! {
+    loop {
+        wdt.feed();
+        Timer::after(Duration::from_secs(1)).await;
+    }
+}
+
+/// There is no console (the USB PHY belongs to the OTG composite): a panic leaves a crash record
+/// in the `coredump` partition (`dmctl coredump`) and resets the chip.
+#[panic_handler]
+fn panic(info: &core::panic::PanicInfo) -> ! {
+    crash::record_panic(info, env!("DM_FW_VERSION"));
+    esp_hal::system::software_reset()
+}

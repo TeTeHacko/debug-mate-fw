@@ -1,0 +1,28 @@
+[package]
+name = "dm-ui"
+version = "0.0.0"
+description = "Display UI building blocks of the XIAO Debug Mate firmware: fonts and text rendering into an RGB565 framebuffer"
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+dm-core = { path = "../dm-core" }
+# sqrt for the antialiased shapes (no_std has no libm of its own); the version dm-core uses.
+libm = "=0.2.16"
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+
+[lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+cast_possible_truncation = "allow"
+cast_precision_loss = "allow"
+cast_sign_loss = "allow"
+cast_possible_wrap = "allow"
+unreadable_literal = "allow"
+
+[dev-dependencies]
+# Dev-only: the sample-rendering test writes PNGs.
+png = "=0.18.1"

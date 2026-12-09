@@ -1,0 +1,30 @@
+# Rust port of the firmware (branch `rust`): pure `no_std` on esp-hal + embassy.
+# Host-testable crates live in crates/; the C firmware (main/, components/) stays the reference
+# until the Rust one passes tools/bench_test.py.
+[workspace]
+resolver = "3"
+members = ["crates/dm-core", "crates/dm-dap", "crates/dm-fw", "crates/dm-ui"]
+# Host tools (cargo test / clippy without -p) cover the host-testable crates; dm-fw builds only for
+# xtensa-esp32s3-none-elf (tools/rust.sh).
+exclude = ["vendor", "tools/xiao-console-rs"]
+default-members = ["crates/dm-core", "crates/dm-dap", "crates/dm-ui"]
+
+[workspace.package]
+edition = "2024"
+license = "Apache-2.0"
+
+# The parity tests run every VSHUNT code through the conversion (millions of calls).
+[profile.test]
+opt-level = 3
+
+# The firmware: speed matters (the port sampler decodes 4 MS/s on one core), the image is ~0.5 MB of a
+# 4 MB slot; debug info stays (backtraces, never flashed).
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+debug = 2
+
+# The USB OTG driver with a control-pipe fix backported from 0.5.0 (vendor/embassy-usb-synopsys-otg/PATCHED.md).
+[patch.crates-io]
+embassy-usb-synopsys-otg = { path = "vendor/embassy-usb-synopsys-otg" }

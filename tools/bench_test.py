@@ -659,12 +659,15 @@ def t_coredump(b: Bench, a: argparse.Namespace) -> str:
     out = r.stdout + r.stderr
     b.refind()
     check("crash test (dmctl coredump --crash-test)" in out, out[-300:])
-    check("coredump_task" in out, "the backtrace did not reach coredump_task")
+    # the Rust firmware keeps a compact crash record (the reason, no backtrace)
+    rust = "crash in task 'rust'" in out
+    check(rust or "coredump_task" in out, "the backtrace did not reach coredump_task")
     check(
         "erased" in out and dm.coredump_info(b.dev).get("state") == "none", "not erased"
     )
     size = re.search(r"core dump: ok, (\d+) B", out)
-    return f"crash test: {size[1] if size else '?'} B dump, backtrace decoded, erased"
+    what = "crash record" if rust else "dump, backtrace decoded"
+    return f"crash test: {size[1] if size else '?'} B {what}, erased"
 
 
 def rom_reset(b: Bench) -> None:

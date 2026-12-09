@@ -1,0 +1,4 @@
+# esp-hal build-time configuration (esp-config reads these as environment variables).
+[env]
+# 64-byte data cache lines: half the misses when the port sampler reads its PSRAM ring.
+ESP_HAL_CONFIG_DATA_CACHE_LINE_SIZE = "64B"

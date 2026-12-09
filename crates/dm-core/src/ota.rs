@@ -1,0 +1,176 @@
+//! Firmware update over USB: the order the host's requests are accepted in and the status it
+//! polls — port of `dm_ota.c`. Pure logic; the firmware writes the image into the other app slot
+//! in its own task, the USB task only checks requests against this state machine.
+//!
+//! Host side: `begin(size)` → wait for READY → bulk OUT chunks of [`CHUNK`] bytes, each only when
+//! at most one earlier chunk is not written yet (two receive buffers: USB and the flash write
+//! overlap) → wait until all is written → finish → DONE.
+
+/// Size of one bulk chunk (and of a receive buffer).
+pub const CHUNK: u32 = 4096;
+/// Size of the packed status (`"<BBHIII"`: state, error, 0, size, written, `esp_err_t`).
+pub const STATUS_SIZE: usize = 16;
+/// Chunks received but not written yet, at most.
+pub const BUFFERS: u32 = 2;
+
+/// Update state (`dm_ota_state_t`); the discriminants are the wire values.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[repr(u8)]
+pub enum State {
+    /// Nothing in progress.
+    #[default]
+    Idle = 0,
+    /// The OTA task is working (begin / a chunk / finish).
+    Busy = 1,
+    /// Waits for the chunk at offset `written` (or finish when `written == size`).
+    Ready = 2,
+    /// The new image is the boot partition; the Mate reboots.
+    Done = 3,
+    /// See [`Error`]; a new begin starts over.
+    Error = 4,
+}
+
+/// Error code (`dm_ota_err_t`); the discriminants are the wire values.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[repr(u8)]
+pub enum Error {
+    /// No error.
+    #[default]
+    Ok = 0,
+    /// Larger than the app slot (or 0).
+    Size = 1,
+    /// `esp_ota_begin` failed.
+    Begin = 2,
+    /// `esp_ota_write` failed.
+    Write = 3,
+    /// `esp_ota_end`: not a valid image for this chip (checksum, SHA-256, header).
+    Image = 4,
+    /// A valid image of another firmware (project name).
+    Project = 5,
+    /// `esp_ota_set_boot_partition` failed.
+    Boot = 6,
+    /// Data arrived when the Mate was not ready for it.
+    Data = 7,
+}
+
+/// The update state (`dm_ota_t`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct Ota {
+    /// Current state.
+    pub state: State,
+    /// Error code, meaningful in [`State::Error`].
+    pub err: Error,
+    /// Image size announced by `begin`.
+    pub size: u32,
+    /// Bytes in complete chunks received over USB.
+    pub received: u32,
+    /// Bytes written to flash.
+    pub written: u32,
+    /// The ESP-IDF `esp_err_t` of the failure.
+    pub esp_err: u32,
+}
+
+impl Ota {
+    /// Port of `dm_ota_init()`: a fresh, idle state.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Port of `dm_ota_begin()`: a new update of `size` bytes into a slot of `cap` bytes; refused
+    /// (`false`) while BUSY. Otherwise accepted: BUSY, or ERROR/[`Error::Size`] for a bad size
+    /// (the status tells why).
+    pub fn begin(&mut self, size: u32, cap: u32) -> bool {
+        if self.state == State::Busy {
+            return false;
+        }
+        *self = Self::new();
+        self.size = size;
+        if size == 0 || size > cap {
+            self.fail(Error::Size, 0);
+            return true;
+        }
+        self.state = State::Busy;
+        true
+    }
+
+    /// Port of `dm_ota_expect()`: how many bytes the next chunk to receive has; 0 = not ready for
+    /// data (not READY, all received, or both buffers full). Its buffer is
+    /// `(received / CHUNK) % BUFFERS`.
+    #[must_use]
+    pub fn expect(&self) -> u32 {
+        if self.state != State::Ready
+            || self.received >= self.size
+            || self.received.wrapping_sub(self.written) >= BUFFERS * CHUNK
+        {
+            return 0;
+        }
+        (self.size - self.received).min(CHUNK)
+    }
+
+    /// Port of `dm_ota_received()`: a complete chunk of `len` bytes is in its buffer.
+    pub fn received(&mut self, len: u32) {
+        self.received = self.received.wrapping_add(len);
+    }
+
+    /// Port of `dm_ota_ready()` (the OTA task): begin done → READY.
+    pub fn ready(&mut self) {
+        self.state = State::Ready;
+    }
+
+    /// Port of `dm_ota_to_write()`: bytes of the next received chunk to write (0 = none).
+    #[must_use]
+    pub fn to_write(&self) -> u32 {
+        if self.state != State::Ready || self.written >= self.received {
+            return 0;
+        }
+        (self.received - self.written).min(CHUNK)
+    }
+
+    /// Port of `dm_ota_wrote()`: that chunk of `len` bytes is in flash.
+    pub fn wrote(&mut self, len: u32) {
+        self.written = self.written.wrapping_add(len);
+    }
+
+    /// Port of `dm_ota_finish_ok()`: READY and the whole image written.
+    #[must_use]
+    pub fn finish_ok(&self) -> bool {
+        self.state == State::Ready && self.written == self.size
+    }
+
+    /// Port of `dm_ota_finishing()`: → BUSY while the image is verified.
+    pub fn finishing(&mut self) {
+        self.state = State::Busy;
+    }
+
+    /// Port of `dm_ota_fail()`: → ERROR with the given codes.
+    pub fn fail(&mut self, err: Error, esp_err: u32) {
+        self.state = State::Error;
+        self.err = err;
+        self.esp_err = esp_err;
+    }
+
+    /// Port of `dm_ota_done()`: → DONE.
+    pub fn done(&mut self) {
+        self.state = State::Done;
+    }
+
+    /// Port of `dm_ota_abort()`: → IDLE, unless BUSY (the task finishes first).
+    pub fn abort(&mut self) {
+        if self.state != State::Busy {
+            *self = Self::new();
+        }
+    }
+
+    /// Port of `dm_ota_status_pack()`: `"<BBHIII"` = state, error, 0, size, written, `esp_err`.
+    #[must_use]
+    pub fn status_pack(&self) -> [u8; STATUS_SIZE] {
+        let mut out = [0u8; STATUS_SIZE];
+        out[0] = self.state as u8;
+        out[1] = self.err as u8;
+        out[4..8].copy_from_slice(&self.size.to_le_bytes());
+        out[8..12].copy_from_slice(&self.written.to_le_bytes());
+        out[12..16].copy_from_slice(&self.esp_err.to_le_bytes());
+        out
+    }
+}
