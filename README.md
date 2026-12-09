@@ -168,8 +168,9 @@ A port of this firmware to Rust (esp-hal + Embassy, no ESP-IDF) lives on the
 `dmctl update` keeps installing the C release, `dmctl update debug-mate-fw-rust-<tag>.bin` tries the
 Rust one and `dmctl update --force` goes back. It may replace the C firmware once it has proven itself.
 
-The same Mate and test XIAO, 12 rounds alternating the two builds overnight (2026-12-09, the same
-features in both):
+The same Mate and test XIAO, 2026-12-09: 12 rounds alternating the two builds overnight (power, the
+stream, SWD), then the parts Rust has improved since measured again on another host (the sampler
+while sniffing, the update, the display), C v0.3.6's firmware against Rust v0.3.6-rust.1's:
 
 | Metric | C | Rust | Unit | Note |
 |---|---:|---:|---|---|
@@ -177,11 +178,12 @@ features in both):
 | Power, streaming samples | 129.0 | 127.9 | mA | `dmctl stream` running, 6 × 10 min each |
 | Sample stream | 4964 | 4996 | S/s | no frame lost in either |
 | INA228 sampler, idle | 4981 | 5000 | S/s | median |
-| INA228 sampler, I2C sniffer on | 4891 | 4780 | S/s | median; Rust's minimum is lower (4164 vs 4791) |
-| SWD read | 112 | 194 | KiB/s | OpenOCD `dump_image` of 256 KB nRF52840 flash |
-| Firmware update, receive | 100 | 81 | KiB/s | per byte: the images differ in size |
+| INA228 sampler, I2C sniffer on | 4990 | 4992 | S/s | median; minimum 4807 vs 4945 |
+| SWD read | 112 | 194 | KiB/s | OpenOCD `dump_image` of 256 KB nRF52840 flash (overnight host) |
+| Firmware update, 740 KB image | 5.2 | 5.5 | s | erase, transfer, check |
 | Firmware image | 1008 | 740 | KB | |
-| Display protocol frames | 10.0 | 19.2 | s | the bench's display part; Rust is slower here |
+| Display protocol frames | 5.4 | 5.8 | s | the bench's display part |
+| Screenshot in the display view | 0.26 | 0.35 | s | 142 KB over EP0 |
 | Unexpected restarts | 0 | 0 | | |
 
 ## Build and flash
