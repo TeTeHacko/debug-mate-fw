@@ -137,7 +137,7 @@ reboots into it; the settings stay; a new firmware that resets before the PC see
 
 The first install, a new partition table (v0.3.0 adds the `coredump` partition) or a Mate that does
 not start goes through the ROM bootloader. Every
-[release](https://github.com/TeTeHacko/debug-mate-fw/releases) carries (with `SHA256SUMS`):
+[release](https://git.rfa.cz/tth-pub/debug-mate-fw/releases) (also on the [GitHub mirror](https://github.com/TeTeHacko/debug-mate-fw/releases)) carries (with `SHA256SUMS`):
 
 | Asset | What it is |
 |---|---|
@@ -163,7 +163,7 @@ BOOT. The Mate then comes up as `/dev/serial/by-id/usb-*_XIAO_Debug_Mate_*-if00`
 ## Rust firmware (experimental)
 
 A port of this firmware to Rust (esp-hal + Embassy, no ESP-IDF) lives on the
-[`rust` branch](https://github.com/TeTeHacko/debug-mate-fw/tree/rust). Its builds are published as
+[`rust` branch](https://git.rfa.cz/tth-pub/debug-mate-fw/src/branch/rust). Its builds are published as
 **pre-releases** (`vX.Y.Z-rust.N`, an app image `debug-mate-fw-rust-<tag>.bin`): plain
 `dmctl update` keeps installing the C release, `dmctl update debug-mate-fw-rust-<tag>.bin` tries the
 Rust one and `dmctl update --force` goes back. It may replace the C firmware once it has proven itself.
@@ -211,9 +211,10 @@ a Mate with a test XIAO.
 
 ## Issues and contributions
 
-Please use the GitHub repository (TeTeHacko/debug-mate-fw) for issues and pull requests. The public
-repository is generated from the development repository: accepted changes are applied there and
-come back here with the next update.
+The public repository is [git.rfa.cz/tth-pub/debug-mate-fw](https://git.rfa.cz/tth-pub/debug-mate-fw), mirrored to GitHub
+([TeTeHacko/debug-mate-fw](https://github.com/TeTeHacko/debug-mate-fw)): please use the GitHub mirror
+for issues and pull requests. Both are generated from the development repository: accepted changes
+are applied there and come back with the next update.
 
 ## License
 
