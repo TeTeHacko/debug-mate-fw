@@ -831,6 +831,27 @@ class Helpers(unittest.TestCase):
         rows = zlib.decompress(data[idat + 4 : idat + 4 + n])
         self.assertEqual(rows[:13], b"\0" + bytes([255, 0, 0] * 2 + [0, 255, 0] * 2))
 
+    def test_read_screen_timeouts(self) -> None:
+        """Every screenshot transfer waits SCREEN_TIMEOUT_MS: a slow host must not give one up
+        halfway (the Mate's stall watch would restart it)."""
+        w, h = 4, 3
+        pixels = bytes(range(w * h * 2))
+        calls: list[tuple[int, int | None]] = []
+
+        class Dev:
+            def ctrl_transfer(self, rt, req, wv=0, wi=0, data=None, timeout=None):
+                calls.append((req, timeout))
+                if req == dmctl.SCREENSHOT:
+                    return struct.pack("<BHH", wv == 0, w, h)
+                off = wv | wi << 16
+                return pixels[off : off + min(data, 10)]  # short chunks: several reads
+
+        got = dmctl.read_screen(Dev())
+        self.assertEqual(got, (w, h, pixels))
+        self.assertGreater(len(calls), 3)
+        self.assertTrue(all(t == dmctl.SCREEN_TIMEOUT_MS for _, t in calls), calls)
+        self.assertGreaterEqual(dmctl.SCREEN_TIMEOUT_MS, 5000)
+
     def test_cli_reference_current(self) -> None:
         """docs/CLI.md is what `dmctl docs` generates (regenerate it after changing a command)."""
         want = dmctl.cli_markdown(dmctl.build_parser()) + "\n"

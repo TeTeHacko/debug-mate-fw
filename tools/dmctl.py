@@ -189,6 +189,7 @@ RELEASE_APIS = (
     "https://api.github.com/repos/TeTeHacko/debug-mate-fw/releases/",
 )
 PROJECT = "debug-mate-fw"
+SCREEN_TIMEOUT_MS = 5000  # read_screen's control transfers
 LA_TRIGGERS = ("now", "edge", "start")  # dm_la_trigger_t
 LA_FMT = "<BBIIIII"  # state, trigger, len, trigger sample, rate Hz, block, capacity
 I2C_STATUS = ("ok", "no ACK", "data NACK", "bus stuck", "clock stretch timeout")
@@ -680,11 +681,19 @@ def uart_send(dev: usb.core.Device, data: bytes) -> None:
 
 def read_screen(dev: usb.core.Device) -> tuple[int, int, bytes]:
     """Capture the display: (width, height, RGB565 LE bytes) without the corner mask."""
-    dev.ctrl_transfer(REQ_IN, SCREENSHOT, 1, 0, 5)
+    # Generous timeouts: a slow host (a VM's passed-through USB) can take over pyusb's default
+    # second for a 4 KB read, and a transfer given up halfway makes the Mate's stall watch
+    # restart it (main/usb.c).
+    dev.ctrl_transfer(REQ_IN, SCREENSHOT, 1, 0, 5, timeout=SCREEN_TIMEOUT_MS)
     for _ in range(40):
         time.sleep(0.05)
         ready, w, h = struct.unpack(
-            "<BHH", bytes(dev.ctrl_transfer(REQ_IN, SCREENSHOT, 0, 0, 5))
+            "<BHH",
+            bytes(
+                dev.ctrl_transfer(
+                    REQ_IN, SCREENSHOT, 0, 0, 5, timeout=SCREEN_TIMEOUT_MS
+                )
+            ),
         )
         if ready:
             break
@@ -694,7 +703,14 @@ def read_screen(dev: usb.core.Device) -> tuple[int, int, bytes]:
     while len(raw) < w * h * 2:
         off = len(raw)
         raw += bytes(
-            dev.ctrl_transfer(REQ_IN, SCREEN_READ, off & 0xFFFF, off >> 16, 4096)
+            dev.ctrl_transfer(
+                REQ_IN,
+                SCREEN_READ,
+                off & 0xFFFF,
+                off >> 16,
+                4096,
+                timeout=SCREEN_TIMEOUT_MS,
+            )
         )
     return w, h, bytes(raw)
 
