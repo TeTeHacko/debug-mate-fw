@@ -3,7 +3,8 @@
 A guide by task: what the Mate can do for you, where to find it on the device, in the Web UI and in
 `dmctl`. Every command with all its options: [`CLI.md`](CLI.md). The hardware: [`HARDWARE.md`](HARDWARE.md).
 
-- [Getting around](#getting-around) — the wheel, the pages, driving it from the PC
+- [Getting around](#getting-around) — the wheel, the pages, [the pictograms at the bottom of the
+  menu](#what-the-pictograms-at-the-bottom-of-the-menu-mean), driving it from the PC
 - [Measuring power](#measuring-power) — current, voltage, statistics, graphs, the sample stream
 - [Talking to the target: the UART bridge](#talking-to-the-target-the-uart-bridge)
 - [Flashing and debugging: SWD](#flashing-and-debugging-swd)
@@ -34,24 +35,33 @@ The pages:
 - **Power:** U / I / P, low power, statistics, graph.
 - **Board:** chip, firmware, bootloader; the wheel switches to the **pins** view.
 
-The pictograms along the bottom of the menu show what the PC does with the Mate right now, each
-while it lasts (a request counts for 3 s), in this order:
+### What the pictograms at the bottom of the menu mean
 
-| Pictogram | Colour | The PC … |
-|---|---|---|
-| USB plug | green | has the UART bridge's serial port open (a terminal, `dmctl display`, the Web UI's board display) |
-| circular arrows | grey | reads the state: status, measurements, graph, port view, diagnostics (`dmctl status`, the Web UI, the TUI) |
-| eye | white | uses the Mate's own screen: screenshot, wheel / button, page, calibration pattern |
-| list | green | reads the target's UART output (`dmctl log`, the Web UI's or TUI's log) |
-| keyboard | green | sends text to the target (`dmctl send`, a console) |
-| pencil | white | changes a setting: port, mode, baud, pull-ups, backlight, a statistics reset |
-| crossed arrows | green | works the bus: I2C transactions, the simulated sensor, an IO output |
-| film | green | runs the logic analyzer |
-| drive | lime | probes the board in the socket or reads its pins |
-| download arrow + `47 %` | white | updates the firmware: its progress |
-| warning sign | orange | reads or erases the crash core dump |
-| upload arrow | blue | receives the raw sample stream (`dmctl stream`, `dmctl plot`) |
-| gear + `140 KiB/s` | lime | debugs over the SWD probe (OpenOCD, pyOCD, probe-rs; until 1 s after its last packet), with its throughput from 1 KiB/s |
+They show what the PC does with the Mate right now: each one while it lasts (a request counts for
+3 s), always in this order. With everything at once the line reads:
+
+<img src="img/pcbar/line.png" alt="the menu's status line with every pictogram on">
+
+| | The PC … |
+|---|---|
+| <img src="img/pcbar/usb.png" width="28" alt="usb"> | has the UART bridge's serial port open (a terminal, `dmctl display`, the Web UI's board display) |
+| <img src="img/pcbar/poll.png" width="28" alt="poll"> | reads the state: status, measurements, graph, port view, diagnostics (`dmctl status`, the Web UI, the TUI) |
+| <img src="img/pcbar/screen.png" width="28" alt="screen"> | uses the Mate's own screen: screenshot, wheel / button, page, calibration pattern |
+| <img src="img/pcbar/log.png" width="28" alt="log"> | reads the target's UART output (`dmctl log`, the Web UI's or TUI's log) |
+| <img src="img/pcbar/type.png" width="28" alt="type"> | sends text to the target (`dmctl send`, a console) |
+| <img src="img/pcbar/set.png" width="28" alt="set"> | changes a setting: port, mode, baud, pull-ups, backlight, a statistics reset |
+| <img src="img/pcbar/bus.png" width="28" alt="bus"> | works the bus: I2C transactions, the simulated sensor, an IO output |
+| <img src="img/pcbar/la.png" width="28" alt="la"> | runs the logic analyzer |
+| <img src="img/pcbar/board.png" width="28" alt="board"> | probes the board in the socket or reads its pins |
+| <img src="img/pcbar/ota.png" width="28" alt="ota"> | updates the firmware, with its progress (`47 %`) |
+| <img src="img/pcbar/crash.png" width="28" alt="crash"> | reads or erases the crash core dump |
+| <img src="img/pcbar/stream.png" width="28" alt="stream"> | receives the raw sample stream (`dmctl stream`, `dmctl plot`) |
+| <img src="img/pcbar/swd.png" width="28" alt="swd"> | debugs over the SWD probe (OpenOCD, pyOCD, probe-rs; until 1 s after its last packet), with its throughput from 1 KiB/s (`140 KiB/s`) |
+
+Nothing at the bottom: no program on the PC talks to the Mate. (The pictures are drawn from the
+firmware's own font by `tools/gen_pcbar_icons.py`.)
+
+### Driving it from the PC
 
 From the PC everything works without touching the Mate:
 

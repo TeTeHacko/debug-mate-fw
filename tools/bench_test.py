@@ -18,6 +18,7 @@ Parts (each PASS / FAIL with what it saw; the exit code is the number of failure
   identify       Mate version, INA228 + calibration, the target over SWD (FICR, probe)
   uart           console banner after a reset, 40 numbered lines without a loss
   autobaud       the target switches to 230400 Bd: `baud auto` measures it, 20 lines at it
+  fastbaud       20 lines at 921600 and 1000000 Bd, 5 after the Mate restarted at 921600
   pins           the nRF52840 pin state over SWD
   sniff          the target as an I2C bus exerciser: a minute of sniffing, no overruns
   simulator      every emulated device (and other addresses) read by the exerciser; the
@@ -282,6 +283,53 @@ def t_autobaud(b: Bench, a: argparse.Namespace) -> str:
     )
     check(n == 20, f"{n}/20 lines at 230400 Bd")
     return f"measured {measured} Bd, 20/20 lines"
+
+
+def burst_ok(b: Bench, n: int) -> int:
+    """Asks the console for n numbered lines; how many came back intact."""
+    s = b.seq()
+    b.send(f"burst {n}")
+    lines = b.wait_log(s, lambda ls: sum(f"/{n} " in x for x in ls) >= n, 8)
+    pat = rf"burst \d+/{n} 0123456789abcdefghijklmnopqrstuvwxyz$"
+    return len({x for x in lines if re.search(pat, x)})
+
+
+def t_fastbaud(b: Bench, a: argparse.Namespace) -> str:
+    """The console's fast rates both ways (its crystal from 460800 Bd), and a Mate that restarts
+    while the console runs at 921600 (its ROM log at 115200 on the line): the console answers."""
+    b.console()
+    try:
+        for rate in (921600, 1000000):
+            b.send(f"baud {rate}")
+            time.sleep(0.3)
+            b.dev.ctrl_transfer(dm.REQ_OUT, dm.SET_BAUD, rate & 0xFFFF, rate >> 16)
+            b.send("")  # ends the target's beacon
+            time.sleep(0.3)
+            n = burst_ok(b, 20)
+            check(n == 20, f"{n}/20 lines at {rate} Bd")
+        b.send("baud 921600")
+        time.sleep(0.3)
+        b.dev.ctrl_transfer(dm.REQ_OUT, dm.SET_BAUD, 921600 & 0xFFFF, 921600 >> 16)
+        b.send("")
+        time.sleep(0.3)
+        with contextlib.suppress(*dm.LINK_ERRORS):  # the crash test: the Mate restarts
+            b.dev.ctrl_transfer(dm.REQ_IN, dm.COREDUMP, 2, 0xC0DE, 512)
+        dm.usb.util.dispose_resources(b.dev)
+        b.refind(reboot=True)
+        b.dev.ctrl_transfer(dm.REQ_IN, dm.COREDUMP, 1, 0, 512)  # erase its dump
+        b.uart(921600)
+        time.sleep(0.3)
+        b.send("")  # whatever the restart left in the console's line
+        time.sleep(0.3)
+        n = burst_ok(b, 5)
+        check(n == 5, f"after the Mate's restart at 921600 Bd: {n}/5 lines")
+    finally:
+        with contextlib.suppress(*dm.LINK_ERRORS):
+            b.send("baud 115200")
+            time.sleep(0.3)
+            b.uart(115200)
+            b.send("")
+    return "20/20 lines at 921600 and 1000000 Bd, 5/5 after a Mate restart at 921600"
 
 
 def t_pins(b: Bench, a: argparse.Namespace) -> str:
@@ -763,6 +811,7 @@ PARTS: list[tuple[str, Callable[[Bench, argparse.Namespace], str]]] = [
     ("identify", t_identify),
     ("uart", t_uart),
     ("autobaud", t_autobaud),
+    ("fastbaud", t_fastbaud),
     ("pins", t_pins),
     ("sniff", t_sniff),
     ("simulator", t_simulator),

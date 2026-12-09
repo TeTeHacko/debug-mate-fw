@@ -41,7 +41,7 @@ The wheel browses at the current level, a click acts or goes deeper, a long pres
 <table>
 <tr>
 <td width="296" valign="top"><img src="https://github.com/TeTeHacko/debug-mate-fw/releases/latest/download/splash.gif" alt="boot splash" width="296"><br>Boot splash (<code>dmctl view splash</code>)</td>
-<td width="296" valign="top"><img src="docs/img/menu.png" alt="menu" width="296"><br>Menu: port (mode in the title), power, the board in the socket</td>
+<td width="296" valign="top"><img src="docs/img/menu.png" alt="menu" width="296"><br>Menu: port (mode in the title), power, the board in the socket; along the bottom <a href="docs/USAGE.md#what-the-pictograms-at-the-bottom-of-the-menu-mean">what the PC does</a></td>
 </tr>
 <tr>
 <td width="296" valign="top"><img src="docs/img/port-uart.png" alt="UART live view" width="296"><br>Port, UART: the target's log</td>
