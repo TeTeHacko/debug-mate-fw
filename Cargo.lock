@@ -345,7 +345,6 @@ dependencies = [
  "esp-storage",
  "miniz_oxide 0.9.1",
  "sequential-storage",
- "sha2",
  "static_cell",
  "xtensa-lx",
 ]

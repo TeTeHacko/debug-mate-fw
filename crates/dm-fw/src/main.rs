@@ -140,7 +140,7 @@ async fn main(spawner: Spawner) -> ! {
                 }
             });
     });
-    spawner.spawn(ota::task().expect("spawned once"));
+    spawner.spawn(ota::task(esp_hal::sha::Sha::new(p.SHA)).expect("spawned once"));
     spawner.spawn(usbwatch::task().expect("spawned once"));
     let uart = bridge::Hw {
         uart: p.UART1,

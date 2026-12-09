@@ -26,8 +26,6 @@ miniz_oxide = { version = "=0.9.1", default-features = false }
 static_cell = "=2.1.1"
 embassy-futures = "=0.1.2"
 esp-storage = { version = "=0.10.0", features = ["esp32s3"] }
-# The OTA image check (dm_core::appimage): software SHA-256, ~1 MB once per update.
-sha2 = { version = "=0.11.3", default-features = false }
 critical-section = "=1.2.0"
 dm-dap = { path = "../dm-dap" }
 dm-ui = { path = "../dm-ui" }

@@ -32,7 +32,6 @@ use esp_bootloader_esp_idf::ota::OtaImageState;
 use esp_bootloader_esp_idf::ota_updater::OtaUpdater;
 use esp_bootloader_esp_idf::partitions::{self, FlashRegion};
 use esp_storage::FlashStorage;
-use sha2::Digest as _;
 
 use static_cell::ConstStaticCell;
 
@@ -130,15 +129,24 @@ fn fail(err: ota::Error) {
     STATE.lock(|o| o.borrow_mut().fail(err, 0));
 }
 
-/// SHA-256 for the image check (software: ~1 MB once per update).
-struct Sha(sha2::Sha256);
+/// SHA-256 for the image check on the chip's SHA accelerator (as C's `esp_ota_end`; the software
+/// sha2 took ~0.3 s of a 740 KB update's check).
+struct Sha<'a>(
+    esp_hal::sha::ShaDigest<'static, esp_hal::sha::Sha256, &'a mut esp_hal::sha::Sha<'static>>,
+);
 
-impl appimage::Sha256 for Sha {
-    fn update(&mut self, data: &[u8]) {
-        self.0.update(data);
+impl appimage::Sha256 for Sha<'_> {
+    fn update(&mut self, mut data: &[u8]) {
+        while !data.is_empty() {
+            if let Ok(rest) = self.0.update(data) {
+                data = rest;
+            }
+        }
     }
     fn finalize(&mut self) -> [u8; 32] {
-        self.0.finalize_reset().into()
+        let mut out = [0u8; 32];
+        while self.0.finish(&mut out).is_err() {}
+        out
     }
 }
 
@@ -160,9 +168,10 @@ fn verify(
     region: &mut FlashRegion<'_, '_>,
     size: u32,
     buf: &mut [u8],
+    hw: &mut esp_hal::sha::Sha<'static>,
 ) -> Result<appimage::Image, ota::Error> {
     let mut v = Verifier::new();
-    let mut sha = Sha(sha2::Sha256::new());
+    let mut sha = Sha(hw.start::<esp_hal::sha::Sha256>());
     let mut at = 0;
     while at < size && !v.is_done() {
         let n = (size - at).min(buf.len() as u32) as usize;
@@ -197,7 +206,7 @@ pub fn load(flash: &mut FlashStorage<'static>) {
 
 /// Receives chunks from bulk OUT `0x04` and writes them; verifies and activates on finish.
 #[embassy_executor::task]
-pub async fn task() -> ! {
+pub async fn task(mut sha: esp_hal::sha::Sha<'static>) -> ! {
     let mut pt_buf = [0u8; partitions::PARTITION_TABLE_MAX_LEN];
     // A new image boots as PENDING_VERIFY: confirm it when a host enumerates it.
     {
@@ -273,7 +282,7 @@ pub async fn task() -> ! {
                 .and_then(|mut u| {
                     {
                         let (mut region, _) = u.next_partition().map_err(|_| ota::Error::Image)?;
-                        verify(&mut region, size, &mut chunk[..])?;
+                        verify(&mut region, size, &mut chunk[..], &mut sha)?;
                     }
                     u.activate_next_partition().map_err(|_| ota::Error::Boot)?;
                     u.set_current_ota_state(OtaImageState::New)
