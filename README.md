@@ -60,7 +60,7 @@ The wheel browses at the current level, a click acts or goes deeper, a long pres
 <td width="296" valign="top"><img src="docs/img/port-io.png" alt="IO" width="296"><br>IO levels: level, frequency, edges</td>
 </tr>
 <tr>
-<td width="296" valign="top"><img src="docs/img/port-display.png" alt="display view" width="296"><br>Display view: the board's own picture (Doom on a XIAO nRF52840)</td>
+<td width="296" valign="top"><img src="docs/img/port-display.png" alt="display view" width="296"><br>Display view: the board's own picture (Doom on a XIAO ESP32-S3, 320×200 at 5 Mbaud)</td>
 <td width="296" valign="top"><img src="docs/img/port-display-settings.png" alt="display settings" width="296"><br>Its settings: Fit fill / inside, View</td>
 </tr>
 <tr>

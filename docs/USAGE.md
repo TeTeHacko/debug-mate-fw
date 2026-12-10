@@ -156,7 +156,7 @@ The **Fit** row (in place of Timestamps) switches between filling the screen and
 
 <table>
 <tr>
-<td width="296" valign="top"><img src="img/port-display.png" alt="display view" width="296"><br>Doom on a XIAO nRF52840 in the display view</td>
+<td width="296" valign="top"><img src="img/port-display.png" alt="display view" width="296"><br>Doom on a XIAO ESP32-S3 in the display view (320×200 at 5 Mbaud)</td>
 <td width="296" valign="top"><img src="img/port-display-settings.png" alt="display settings" width="296"><br>Its settings: Fit, View</td>
 </tr>
 </table>
