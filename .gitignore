@@ -8,3 +8,4 @@ version.txt
 backup/
 __pycache__/
 .claude/settings.local.json
+.claude/worktrees/

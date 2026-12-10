@@ -373,7 +373,7 @@ options:
 ```
 usage: dmctl display [-h] [--port PORT | --demo] [--baud BAUD] [--colors {truecolor,256}]
                      [--keys {auto,legacy,x11}] [--hold S] [--fps FPS] [--send TEXT] [--measure S]
-                     [--sweep BAUDS] [--target {xiao,grove}]
+                     [--rate LIST] [--sweep BAUDS] [--target {xiao,grove}]
 
 options:
   -h, --help            show this help message and exit
@@ -388,9 +388,12 @@ options:
   --hold S              legacy keys: how long a key stays down waiting for its first auto-repeat
   --fps FPS             redraw at most this often
   --send TEXT           a text command for the board at start (repeatable), e.g. "mode rows" for
-                        tools/display-sender
+                        tools/display-sender; with --measure sent before each window, after "mode
+                        full" (e.g. "mode count")
   --measure S           no picture: receive for S seconds, print frames / lost / errors / rate as
                         JSON
+  --rate LIST           with --measure: comma-separated sender byte rates ("rate N", 0 = no cap),
+                        one measurement per baud and rate
   --sweep BAUDS         with --measure: switch the sender (and the link) through these rates, e.g.
                         921600,2000000
   --target {xiao,grove}

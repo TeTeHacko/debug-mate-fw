@@ -96,7 +96,12 @@ the encoder and the receiver's decoder, host-tested byte for byte against `tools
 (D6 / D7, the Mate's XIAO port) and to its own USB port (once the host there has written something:
 `dmctl display` does), the arrows move a box, Space colours it. Text commands, as a line between
 packets: `baud N`, `mode full` (every frame new: measures the link) or `mode rows` (only the changed
-rows), `fps N`.
+rows), `fps N`. For measuring the bridge: `rate N` caps everything written to UART0 at N bytes/s
+(0 = no cap), `mode count` is `full` with every row a pure function of a frame counter (row r of frame f
+is `(f*7+r)%254+2`, never black; row 0's first 4 bytes are f, little endian) so a receiver verifies each
+row. A once-a-second line reports fps, bytes/s out, time held back by the cap and by a full TX queue
+(nothing is dropped), bytes the USB port did not take, baud, mode and rate. `DEFAULT_BAUD` in
+`sender.c` is the boot rate (921600).
 
 ```bash
 tools/display-sender/run.sh /dev/serial/by-id/usb-Espressif_USB_JTAG_serial_debug_unit_…-if00   # build + flash

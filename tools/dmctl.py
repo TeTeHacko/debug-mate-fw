@@ -2960,6 +2960,8 @@ def display_argv(args: argparse.Namespace) -> list[str]:
         argv += ["--measure", f"{args.measure:g}"]
     if args.sweep:
         argv += ["--sweep", args.sweep]
+    if args.rate:
+        argv += ["--rate", args.rate]
     for text in args.send or []:
         argv += ["--send", text]
     if args.demo:
@@ -3010,8 +3012,11 @@ def main() -> int:
         argv.index("--") if "--" in argv else len(argv)
     )  # lock run: the command after --
     args = ap.parse_args(argv[:cut])
+    # no command = status, with status's own defaults (--json, --watch)
+    if args.cmd is None:
+        args = ap.parse_args([*argv[:cut], "status"])
     args.command = argv[cut + 1 :]
-    cmd = args.cmd or "status"
+    cmd = args.cmd
     if cmd == "docs":
         print(cli_markdown(ap))
         return 0

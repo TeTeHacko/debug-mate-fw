@@ -366,6 +366,65 @@ class MeasureTest(unittest.TestCase):
         self.assertGreaterEqual(r["frames"], 2)
         self.assertGreater(r["fps"], 0)
 
+    def test_measure_main_sends_and_rates(self) -> None:
+        class Ser:
+            in_waiting = 0
+
+            def __init__(self) -> None:
+                self.sent: list[bytes] = []
+
+            def write(self, b: bytes) -> None:
+                self.sent.append(b)
+
+            def flush(self) -> None:
+                pass
+
+            def reset_input_buffer(self) -> None:
+                self.sent.append(b"<reset>")
+
+            def read(self, n: int) -> bytes:
+                return dd.command("sender: 123 B/s")
+
+            def close(self) -> None:
+                pass
+
+        ser = Ser()
+        saved = (dd.open_port, dd.set_baud, dd.time.sleep)
+        dd.open_port = lambda port, baud: ser  # type: ignore[assignment]
+        dd.set_baud = lambda s, b: None  # type: ignore[assignment]
+        dd.time.sleep = lambda s: None  # type: ignore[assignment]
+        try:
+            args = dd.build_parser().parse_args(
+                [
+                    "--port",
+                    "x",
+                    "--measure",
+                    "0.05",
+                    "--rate",
+                    "0,5000",
+                    "--send",
+                    "mode count",
+                ]
+            )
+            args.baud = 921600
+            dd.measure_main(args)
+        finally:
+            dd.open_port, dd.set_baud, dd.time.sleep = saved  # type: ignore[assignment]
+        sent = [b.strip(b"\0\r\n") for b in ser.sent if b != b"<reset>"]
+        self.assertEqual(
+            sent,
+            [
+                b"hello",
+                b"mode full",
+                b"rate 0",
+                b"mode count",
+                b"rate 5000",
+                b"mode count",
+                b"rate 0",
+                b"mode rows",
+            ],
+        )
+
     def test_command(self) -> None:
         self.assertEqual(dd.command("baud 2000000"), b"\0baud 2000000\r\n\0")
         ((kind, text),) = dd.Decoder().feed(b"\0" + dd.command("mode rows"))

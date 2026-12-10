@@ -5,12 +5,20 @@
  * port) and to its own USB serial port, keys back from both.
  *
  *   - mode "rows" (default): a still background, only the rows the box moved through;
- *   - mode "full": every frame is new (moving diagonal bands): measures the link.
+ *   - mode "full": every frame is new (moving diagonal bands): measures the link;
+ *   - mode "count": like full, but each frame is a pure function of a 32-bit frame counter f: row r
+ *     is filled with (f*7 + r) % 254 + 2 (never 0 = black, so a lost row shows black on the Mate),
+ *     the first 4 bytes of row 0 are f (little endian). A receiver can verify every row.
  * The arrows move the box, Space colours it. Text commands on either port (a line between
- * packets): "baud N" (UART0, the receiver then follows), "mode full|rows", "fps N" (0 = no limit).
+ * packets): "baud N" (UART0, the receiver then follows), "mode full|rows|count", "fps N" (0 = no
+ * limit), "rate N" (cap everything written to UART0 at N bytes/s, token bucket; 0 = no cap).
  * The USB port carries the stream once its host has written anything to it. A text line from a
  * receiver ("hello": dmctl display sends it when it starts) brings the mode and a whole frame.
- * Once a second a text line with the sender's frame rate and byte rate.
+ * Once a second a text line (to both ports, between packets):
+ *   sender: F fps, B B/s out, cap wait C ms, queue wait Q ms, usb lost U B, N Bd, mode M, rate R[, USB too]
+ * B = bytes handed to the UART driver, C = time the rate cap held the sender back, Q = time a full UART
+ * TX queue did (nothing is dropped: it waits), U = bytes the USB port did not take.
+ * Change DEFAULT_BAUD below to boot at another rate.
  *
  *   tools/display-sender/run.sh [PORT]          # build + flash over the XIAO's USB
  *   dmctl display --port <its USB port>         # straight, no Mate
@@ -25,6 +33,7 @@
 #include "driver/uart.h"
 #include "driver/usb_serial_jtag.h"
 #include "esp_app_desc.h"
+#include "esp_rom_sys.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -35,7 +44,8 @@
 #define BOX_W 40
 #define BOX_H 30
 #define UART UART_NUM_0
-#define DEFAULT_BAUD 921600
+#define DEFAULT_BAUD 921600 /* at boot; dmctl display / the Mate switch it with "baud N" */
+#define RATE_CHUNK 128 /* bytes per write while a cap is on */
 
 /* HID usages (docs/DISPLAY.md) */
 #define K_RIGHT 0x4F
@@ -50,18 +60,71 @@ static dm_disp_rx_t s_rx_uart, s_rx_usb;
 static bool s_held[256];
 static bool s_tap[256]; /* went down since the last frame: a press shorter than a frame still counts */
 static uint32_t s_baud = DEFAULT_BAUD;
-static bool s_full; /* rows: a still picture (full is for measuring: it changes every pixel) */
+enum { MODE_ROWS, MODE_FULL, MODE_COUNT };
+static int s_mode = MODE_ROWS; /* rows: a still picture (full, count: every pixel changes, for measuring) */
 static int s_fps_cap;
-static uint32_t s_sent;
+static uint32_t s_rate; /* UART0 cap, bytes/s, 0 = none */
+static int64_t s_due_ns; /* token bucket: when the UART may take the next byte */
+static uint32_t s_count; /* mode count: the frame counter the picture is a function of */
+/* counters of the second */
+static uint32_t s_sent, s_usb_lost;
+static int64_t s_cap_wait_us, s_queue_wait_us;
 /* The USB port gets the stream once its host wrote something to it (a receiver that listens: dmctl
  * display sends an empty line when it opens the port), until a write stalls (nobody reads) */
 static bool s_usb_on;
 
+/* The cap: wait until the bucket has run dry for the chunk (sleep the whole ticks, spin the rest),
+ * then charge it. At most 1 ms of idle credit, so a long pause is no burst. */
+static void rate_wait(size_t n)
+{
+    int64_t t0 = esp_timer_get_time();
+    for (;;) {
+        int64_t late_us = t0 - s_due_ns / 1000; /* >= 0: due */
+        if (late_us >= 0) {
+            break;
+        }
+        int64_t left_us = -late_us;
+        if (left_us > 2 * portTICK_PERIOD_MS * 1000) {
+            vTaskDelay(pdMS_TO_TICKS(left_us / 1000) - 1);
+        } else if (left_us > 20) {
+            esp_rom_delay_us((uint32_t)left_us - 10);
+        }
+        t0 = esp_timer_get_time();
+    }
+    int64_t now_ns = t0 * 1000, floor_ns = now_ns - 1000000;
+    if (s_due_ns < floor_ns) {
+        s_due_ns = floor_ns;
+    }
+    s_due_ns += (int64_t)n * 1000000000 / s_rate;
+}
+
+static void uart_put(const uint8_t *p, size_t n)
+{
+    while (n > 0) {
+        size_t k = (s_rate && n > RATE_CHUNK) ? RATE_CHUNK : n;
+        if (s_rate) {
+            int64_t w0 = esp_timer_get_time();
+            rate_wait(k);
+            s_cap_wait_us += esp_timer_get_time() - w0;
+        }
+        /* uart_write_bytes blocks while the TX queue is full: the time in it is the queue wait */
+        int64_t q0 = esp_timer_get_time();
+        uart_write_bytes(UART, p, k);
+        s_queue_wait_us += esp_timer_get_time() - q0;
+        p += k;
+        n -= k;
+    }
+}
+
 static void emit(const uint8_t *p, size_t n)
 {
-    uart_write_bytes(UART, p, n);
-    if (s_usb_on && usb_serial_jtag_write_bytes(p, n, pdMS_TO_TICKS(500)) < (int)n) {
-        s_usb_on = false;
+    uart_put(p, n);
+    if (s_usb_on) {
+        int w = usb_serial_jtag_write_bytes(p, n, pdMS_TO_TICKS(500));
+        if (w < (int)n) {
+            s_usb_lost += (uint32_t)(n - (w > 0 ? (size_t)w : 0));
+            s_usb_on = false;
+        }
     }
     s_sent += (uint32_t)n;
 }
@@ -116,6 +179,7 @@ static void send_rows(int y0, int y1)
     }
 }
 
+static const char *const MODE_NAME[] = {"rows", "full", "count"};
 static bool send_mode_now = true; /* a receiver joined: the mode and a whole frame at once */
 
 static void command(const char *text, size_t len)
@@ -136,8 +200,12 @@ static void command(const char *text, size_t len)
             uart_set_baudrate(UART, s_baud);
         }
     } else if (strncmp(p, "mode ", 5) == 0) {
-        s_full = strncmp(p + 5, "rows", 4) != 0;
-        say("sender: mode %s\r\n", s_full ? "full" : "rows");
+        s_mode = strncmp(p + 5, "rows", 4) == 0 ? MODE_ROWS : strncmp(p + 5, "count", 5) == 0 ? MODE_COUNT : MODE_FULL;
+        say("sender: mode %s\r\n", MODE_NAME[s_mode]);
+    } else if (strncmp(p, "rate ", 5) == 0) {
+        long r = strtol(p + 5, NULL, 10);
+        s_rate = r > 0 ? (uint32_t)r : 0;
+        say("sender: rate %lu B/s\r\n", (unsigned long)s_rate);
     } else if (strncmp(p, "fps ", 4) == 0) {
         s_fps_cap = atoi(p + 4);
         say("sender: fps limit %d\r\n", s_fps_cap);
@@ -173,6 +241,17 @@ static void draw_background(uint32_t t)
     }
 }
 
+/* mode count: a pure function of f and the position (see the header) */
+static void draw_count(uint32_t f)
+{
+    for (int y = 0; y < H; y++) {
+        memset(s_fb + y * W, (int)((f * 7 + (uint32_t)y) % 254 + 2), W);
+    }
+    for (int i = 0; i < 4; i++) {
+        s_fb[i] = (uint8_t)(f >> (8 * i));
+    }
+}
+
 static void draw_box(int bx, int by, uint8_t colour)
 {
     for (int y = by; y < by + BOX_H; y++) {
@@ -203,13 +282,13 @@ void app_main(void)
     int prev_x = -1, prev_y = -1;
     uint32_t frame = 0, t = 0, frames_s = 0;
     int64_t last = esp_timer_get_time(), second = last;
-    bool was_full = !s_full;
+    int was_mode = -1;
 
     for (;;) {
         poll_input(&s_rx_uart, false);
         poll_input(&s_rx_usb, true);
         int64_t now = esp_timer_get_time();
-        if (was_full != s_full || send_mode_now) {
+        if (was_mode != s_mode || send_mode_now) {
             /* not periodically: a whole frame takes 0.7 s at 921600 Bd, the keys would wait */
             send_mode_now = false;
             send_mode();
@@ -227,9 +306,13 @@ void app_main(void)
         memset(s_tap, 0, sizeof s_tap);
         bool sent = true;
 
-        if (s_full || prev_x < 0 || was_full != s_full) {
-            draw_background(s_full ? t++ : 0);
-            draw_box(bx, by, colour);
+        if (s_mode != MODE_ROWS || prev_x < 0 || was_mode != s_mode) {
+            if (s_mode == MODE_COUNT) {
+                draw_count(s_count++);
+            } else {
+                draw_background(s_mode == MODE_FULL ? t++ : 0);
+                draw_box(bx, by, colour);
+            }
             send_rows(0, H);
         } else if (bx != prev_x || by != prev_y || colour != s_fb[by * W + bx]) {
             draw_background(0);
@@ -239,7 +322,7 @@ void app_main(void)
         } else {
             sent = false; /* nothing changed: no frame */
         }
-        was_full = s_full;
+        was_mode = s_mode;
         prev_x = bx;
         prev_y = by;
         if (sent) {
@@ -250,11 +333,15 @@ void app_main(void)
 
         if (now - second >= 1000000) {
             float s = (float)(now - second) / 1e6f;
-            say("sender: %.1f fps, %.1f KiB/s, %lu Bd, mode %s%s\r\n", (double)(frames_s / s),
-                (double)(s_sent / s / 1024), (unsigned long)s_baud, s_full ? "full" : "rows",
-                s_usb_on ? ", USB too" : "");
+            say("sender: %.1f fps, %lu B/s out, cap wait %ld ms, queue wait %ld ms, usb lost %lu B, %lu Bd, "
+                "mode %s, rate %lu%s\r\n",
+                (double)(frames_s / s), (unsigned long)((double)s_sent / (double)s), (long)(s_cap_wait_us / 1000),
+                (long)(s_queue_wait_us / 1000), (unsigned long)s_usb_lost, (unsigned long)s_baud,
+                MODE_NAME[s_mode], (unsigned long)s_rate, s_usb_on ? ", USB too" : "");
             frames_s = 0;
             s_sent = 0;
+            s_usb_lost = 0;
+            s_cap_wait_us = s_queue_wait_us = 0;
             second = now;
         }
         if (s_fps_cap > 0) {
