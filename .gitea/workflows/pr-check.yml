@@ -42,7 +42,7 @@ jobs:
     runs-on: ubuntu-latest
     env:
       # renovate: datasource=pypi depName=ruff
-      RUFF_VERSION: "0.17.6"
+      RUFF_VERSION: "0.17.7"
       # renovate: datasource=pypi depName=mypy
       MYPY_VERSION: "2.4.1"
       # renovate: datasource=pypi depName=shellcheck-py
@@ -55,7 +55,7 @@ jobs:
       - uses: actions/checkout@v7
       - uses: astral-sh/setup-uv@v10.4.2
         with:
-          version: "0.13.13"
+          version: "0.13.14"
       - name: Lint Python (ruff, mypy)
         run: |
           set -euo pipefail
