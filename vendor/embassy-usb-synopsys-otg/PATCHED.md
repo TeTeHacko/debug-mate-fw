@@ -26,6 +26,13 @@ The crates.io 0.4.0 release (the version esp-hal 1.2.3, the latest, depends on) 
   into it and arms it again when the transfer completes (XFRC, now unmasked in DOEPMSK), `read`
   takes from the ring. 0.4.0 held one packet and armed the endpoint for the next only in `read`, so
   every 64 bytes waited for the task (an update's data ~320 KB/s; now as C's TinyUSB, ~450).
+- `IN_FIFO_WORDS`: the firmware can give an IN endpoint a TX FIFO of several packets (the CDC data
+  endpoint: 80 words); `write` on such an endpoint takes up to its FIFO as one transfer, and a
+  longer buffer (up to 1023 packets) as one transfer whose packets go into the FIFO as room frees
+  up (TXFE), as 0.5.0's `write_transfer` — with 0.5.0's `InXferGuard`, which stops the endpoint and
+  flushes its FIFO when such a write is dropped (a timeout) half way. 0.4.0 sent one packet per
+  transfer; behind a USB 2.0 hub the host then often took the next one only in the next frame
+  (~64 KB/s for the UART bridge's 5 Mbaud stream; now ~250 KB/s, C's TinyUSB ~290+).
 
 Background (found on HW, 2026-12-08): when the host gives up on a control transfer — it timed out
 while the Mate had its interrupts off — 0.4.0's control pipe can wait for that transfer forever and

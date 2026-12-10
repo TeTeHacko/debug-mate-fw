@@ -4,7 +4,7 @@
 //! strings, the serial number = the MAC, CDC-ACM (bridge to the target) + vendor bulk CMSIS-DAP v2
 //! (`0x03` / `0x83`) + vendor bulk sample stream / OTA (`0x04` / `0x84`). The S3 has exactly 4 data
 //! IN FIFOs, all used: CDC notification `0x81`, CDC data `0x82`, DAP `0x83`, stream `0x84`.
-//! FIFO RAM (256 words): RX 30 + 4 × 16 (EP0 + 3 OUT), TX 5 × 16 — 174 words.
+//! FIFO RAM (256 words): RX 30 + 4 × 16 (EP0 + 3 OUT), TX 4 × 16 + 80 (CDC data) — 238 words.
 //!
 //! The CDC endpoints are allocated by `embassy-usb`'s class (OUT `0x01` instead of C's `0x02`) and its
 //! interface has no string (C: "Debug Mate UART"): the host finds the CDC by class, nothing depends
@@ -86,6 +86,12 @@ pub fn start(
     static REMOTE: StaticCell<Remote> = StaticCell::new();
     static SERIAL: StaticCell<heapless_str::Str12> = StaticCell::new();
 
+    // The CDC data IN endpoint 0x82 gets room for several packets: the bridge's target → host
+    // stream at up to 5 Mbaud goes out as multi-packet transfers (the vendored driver's patch).
+    embassy_usb_synopsys_otg::IN_FIFO_WORDS[2].store(
+        crate::bridge::CDC_FIFO_WORDS,
+        core::sync::atomic::Ordering::Relaxed,
+    );
     let driver = Driver::new(
         usb,
         EP_OUT_BUF.init([0; 4 * MPS as usize]),
@@ -334,7 +340,7 @@ impl Handler for Remote {
             }
             req::DIAG => {
                 // As C, the reset reason first (C's second word is the port breadcrumb); then the
-                // UART RX state: DMA ring overruns, RX task turns, `is_done`, bytes available.
+                // UART RX state: DMA ring restarts, RX task turns, CDC drops, bytes available.
                 let reason = esp_hal::rtc_cntl::reset_reason(esp_hal::system::Cpu::ProCpu)
                     .map_or(0, |r| r as u32);
                 let mut b = [0u8; 44 + 4 * crate::usbwatch::RECORD_WORDS];
@@ -346,15 +352,8 @@ impl Handler for Remote {
                 for (o, x) in b[4..20].chunks_exact_mut(4).zip(bridge::rx_diag()) {
                     o.copy_from_slice(&x.to_le_bytes());
                 }
-                // Bring-up: UART1 clock and frame registers.
-                let uart = esp_hal::peripherals::UART1::regs();
-                let regs = [
-                    uart.clk_conf().read().bits(),
-                    uart.clkdiv().read().bits(),
-                    uart.conf0().read().bits(),
-                    uart.conf1().read().bits(),
-                    uart.status().read().bits(),
-                ];
+                // The last UART RX stall: count, UART STATUS / INT_RAW, GDMA IN_STATE / INFIFO_STATUS.
+                let regs = bridge::rx_stall();
                 b[40..44].copy_from_slice(
                     &crate::ui::STATE
                         .load(core::sync::atomic::Ordering::Relaxed)

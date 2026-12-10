@@ -87,6 +87,8 @@ async fn main(spawner: Spawner) -> ! {
     let usb = esp_hal::usb::otg::Usb::new_fs(p.USB_FS, p.GPIO20, p.GPIO19);
     let (cdc, dap_ep, stream_ep) = usb::start(spawner, usb, env!("DM_FW_VERSION"));
     spawner.spawn(stream::task(stream_ep.inp).expect("spawned once"));
+    let (cdc_tx, cdc_rx, cdc_ctl) = cdc.split_with_control();
+    let cdc_tx = bridge::CdcTx(cdc_tx);
     // CMSIS-DAP on core 1: SWD bit-banging overlaps the USB transfers on core 0 (C measured
     // ~140 KiB/s split vs ~55 on one core; one executor here gave 85). The port sampler there too:
     // decoding 4 MS/s takes ~40 % of a core, and on core 0 next to the UI, the power sampler and USB
@@ -133,6 +135,8 @@ async fn main(spawner: Spawner) -> ! {
                 // per OUT endpoint and takes the next only once this task has read it, so every
                 // 64 bytes waited for it to be polled (~270 KB/s between the other tasks).
                 prio_spawner.spawn(ota::rx_task(ota_ep).expect("spawned once"));
+                // The bridge's target → host stream too (up to 5 Mbaud): between core 0's tasks it
+                // went out at ~100 KB/s.
                 // The power sampler on this core (as C's sampler task on core 1): USB and the UI
                 // on core 0 never wait for it; its I2C reads are async (the CPU free meanwhile).
                 if let Some(hw) = power_hw {
@@ -140,6 +144,17 @@ async fn main(spawner: Spawner) -> ! {
                 }
             });
     });
+    // The bridge's target → host stream (up to 5 Mbaud) preempts core 0's other tasks: between
+    // the RX task's turns (the display view decoding the same stream) it went out at ~100 KB/s.
+    // It only moves bytes from a pipe to the endpoint and always awaits. (On core 1's interrupt
+    // executor it never ran — found on HW, cause not found.)
+    {
+        static CDC_EXEC: StaticCell<esp_rtos::embassy::InterruptExecutor<3>> = StaticCell::new();
+        CDC_EXEC
+            .init(esp_rtos::embassy::InterruptExecutor::new(p.FROM_CPU_INTR3))
+            .start(esp_hal::interrupt::Priority::Priority1)
+            .spawn(bridge::cdc_task(cdc_tx).expect("spawned once"));
+    }
     spawner.spawn(ota::task(esp_hal::sha::Sha::new(p.SHA)).expect("spawned once"));
     spawner.spawn(usbwatch::task().expect("spawned once"));
     let uart = bridge::Hw {
@@ -153,7 +168,7 @@ async fn main(spawner: Spawner) -> ! {
     };
     dispview::init();
     // and RMT channel 6 on its RX pin for the port's DHT / ultrasonic captures
-    let io_rmt = bridge::start(spawner, uart, cdc, stored.baud, stored.grove);
+    let io_rmt = bridge::start(spawner, uart, (cdc_rx, cdc_ctl), stored.baud, stored.grove);
     spawner.spawn(settings::task(stored).expect("spawned once"));
     let lcd = display::Hw {
         spi: p.SPI2,

@@ -6,8 +6,11 @@
 //! interrupt-driven RX (the C firmware's IRAM ISR) would lose data once the 128-byte FIFO fills
 //! (1.4 ms at 921600 Bd); the DMA keeps filling the ring without the CPU. 32 KB covers a sector
 //! erase at 5 Mbaud (~23 KB). A task drains the ring every millisecond into the monitor, the
-//! scrollback (PSRAM) and the CDC port; if the ring ever fills, the DMA stops, the task counts an
-//! overrun and restarts it.
+//! scrollback (PSRAM) or the display view, and a pipe to the CDC port, which a task of its own sends
+//! (the RX side never waits for the host: what it does not take in time is dropped). If the ring
+//! ever fills, the DMA stops, the task counts an overrun and restarts it; if UHCI stops taking the
+//! UART's bytes without any stop flag (seen at 5 Mbaud), a full RX FIFO with nothing arriving
+//! restarts it too.
 //!
 //! Auto-baud: RMT RX on the same RX pin (the GPIO matrix feeds both) captures pulse widths at 25 ns
 //! while the target talks; `dm_core::uartlog::autobaud_from_pulses` finds the bit time (the UART's
@@ -33,7 +36,7 @@ use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::pipe::Pipe;
 use embassy_sync::signal::Signal;
 use embassy_time::{Duration, Instant, Timer, with_timeout};
-use embassy_usb::class::cdc_acm::{CdcAcmClass, ControlChanged, Receiver, Sender};
+use embassy_usb::class::cdc_acm::{ControlChanged, Receiver, Sender};
 use esp_hal::Async;
 use esp_hal::dma::DmaRxStreamBuf;
 use esp_hal::gpio::{Input, InputConfig, Level, Output, OutputConfig, Pull};
@@ -57,8 +60,15 @@ const RX_CHUNK: usize = 512;
 const SB_LINES: usize = 20_000;
 /// Host → target bytes waiting for the UART.
 const TX_PIPE: usize = 1024;
+/// Target → host bytes waiting for the CDC port (~65 ms at 5 Mbaud): a board's bursts above what
+/// the host takes (~280 KB/s) wait here.
+const CDC_PIPE: usize = 32 * 1024;
 /// Full-speed CDC packet.
 const PACKET: usize = 64;
+/// The CDC data IN endpoint's TX FIFO, words: five packets (`usb.rs`) …
+pub const CDC_FIFO_WORDS: u16 = 80;
+/// … refilled during transfers of up to this many bytes.
+const CDC_XFER: usize = 2048;
 /// Auto-baud: enough pulses for a stable average (~10 text characters) …
 const AB_PULSES: usize = 600;
 /// … within this time.
@@ -98,10 +108,24 @@ static OPEN: AtomicBool = AtomicBool::new(false);
 static RX_BYTES: AtomicU32 = AtomicU32::new(0);
 static TX_BYTES: AtomicU32 = AtomicU32::new(0);
 static OVERRUNS: AtomicU32 = AtomicU32::new(0);
-/// RX task diagnostics (`DIAG`): loop turns, last `is_done`, bytes the ring reported available.
+/// RX task diagnostics (`DIAG`): loop turns.
 static RX_TURNS: AtomicU32 = AtomicU32::new(0);
-static RX_DONE: AtomicBool = AtomicBool::new(false);
-static RX_AVAIL: AtomicU32 = AtomicU32::new(0);
+/// Received bytes the CDC port dropped: the host did not take them in time (`DIAG`).
+static CDC_DROPS: AtomicU32 = AtomicU32::new(0);
+/// CDC writes that failed (the endpoint disabled or the transfer too long), not timed out (`DIAG`).
+static CDC_ERRS: AtomicU32 = AtomicU32::new(0);
+/// Received bytes on their way to the CDC port. The RX task only puts them here (what does not
+/// fit is dropped); the CDC task sends them: the DMA ring and the display view never wait for the
+/// host (writing the port itself, the RX task waited for it between packets and overran the ring
+/// at 5 Mbaud — found on HW).
+static CDC_OUT: Pipe<CriticalSectionRawMutex, CDC_PIPE> = Pipe::new();
+/// The last RX stall ([`rx_stuck`]) for `DIAG`: stalls so far, then UART1 `STATUS`, `INT_RAW`,
+/// GDMA channel 0 `IN_STATE`, `INFIFO_STATUS` when it was found.
+static RX_STALL: Shared<[u32; 5]> = Mutex::new(RefCell::new([0; 5]));
+/// The UART's RX FIFO holding this many bytes while nothing reaches the ring …
+const STALL_FIFO: u32 = 64;
+/// … for this many RX task turns (~1 ms each) is an RX stall.
+const STALL_TURNS: u32 = 3;
 static AB_START: Signal<CriticalSectionRawMutex, ()> = Signal::new();
 static AB_STATE: AtomicU8 = AtomicU8::new(AbState::Idle as u8);
 /// `measured, raw[3]` of the last run: estimate, then shortest pulse, bit time ×16, pulse count.
@@ -128,9 +152,13 @@ pub fn grove() -> bool {
     GROVE.load(Ordering::Relaxed)
 }
 
-/// Requests a baud rate (applied by the RX task, which owns the UART's receive side).
+/// Requests a baud rate (applied by the RX task, which owns the UART's receive side). The bridge's
+/// rate is the requested one from now on: a request compared with the rate the RX task has not
+/// applied yet would be lost (the host's line coding 115200 then 5 Mbaud in quick succession left
+/// the UART at 115200 — found on HW).
 pub fn set_baud(baud: u32) {
     if baud != 0 {
+        BAUD.store(baud, Ordering::Relaxed);
         BAUD_REQ.signal(baud);
     }
 }
@@ -197,15 +225,21 @@ pub fn sense_take() -> Option<dm_core::rxsense::Event> {
     }
 }
 
-/// Times the RX DMA stopped and was restarted (an overrun, or a line error).
-/// RX diagnostics for `DIAG`: overruns, RX task turns, last `is_done`, available bytes.
+/// RX diagnostics for `DIAG`: RX DMA restarts (an overrun, or a line error), RX task turns, CDC
+/// bytes dropped (the host did not take them in time), CDC writes that failed.
 pub fn rx_diag() -> [u32; 4] {
     [
         OVERRUNS.load(Ordering::Relaxed),
         RX_TURNS.load(Ordering::Relaxed),
-        u32::from(RX_DONE.load(Ordering::Relaxed)),
-        RX_AVAIL.load(Ordering::Relaxed),
+        CDC_DROPS.load(Ordering::Relaxed),
+        CDC_ERRS.load(Ordering::Relaxed),
     ]
+}
+
+/// The last RX stall for `DIAG`: stalls, then UART `STATUS`, `INT_RAW`, GDMA `IN_STATE`,
+/// `INFIFO_STATUS` at the time.
+pub fn rx_stall() -> [u32; 5] {
+    RX_STALL.lock(|r| *r.borrow())
 }
 
 /// The monitor's tail (`GET_MONITOR`).
@@ -295,7 +329,7 @@ static RX_PIN: StaticCell<Input<'static>> = StaticCell::new();
 pub fn start(
     spawner: embassy_executor::Spawner,
     hw: Hw,
-    cdc: CdcAcmClass<'static, UsbDriver>,
+    cdc: (Receiver<'static, UsbDriver>, ControlChanged<'static>),
     baud: u32,
     grove: bool,
 ) -> Option<Channel<'static, Async, Rx>> {
@@ -331,8 +365,8 @@ pub fn start(
     // Static, DMA-aligned, in internal RAM.
     let ring = esp_hal::dma_rx_stream_buffer!(RX_RING, RX_CHUNK);
 
-    let (sender, receiver, control) = cdc.split_with_control();
-    spawner.spawn(rx_task(rx, ring, sender).expect("spawned once"));
+    let (receiver, control) = cdc;
+    spawner.spawn(rx_task(rx, ring).expect("spawned once"));
     spawner.spawn(tx_task(tx.uart_tx).expect("spawned once"));
     spawner.spawn(host_task(receiver, control).expect("spawned once"));
 
@@ -436,32 +470,30 @@ fn uart_config(baud: u32) -> Config {
         .with_clock_source(ClockSource::Apb)
 }
 
-/// Target → host: drains the DMA ring into the monitor, the scrollback and the CDC port.
+/// Target → host: drains the DMA ring into the monitor, the scrollback (or the display view) and
+/// [`CDC_OUT`].
 #[embassy_executor::task]
-async fn rx_task(
-    rx: UhciRx<'static, Async>,
-    ring: DmaRxStreamBuf,
-    mut cdc: Sender<'static, UsbDriver>,
-) -> ! {
+async fn rx_task(rx: UhciRx<'static, Async>, ring: DmaRxStreamBuf) -> ! {
     let mut transfer = start_rx(rx, ring);
-    let mut buf = [0u8; 512];
+    let mut buf = [0u8; 2048];
     // The DMA stops only when every descriptor is full (an EOF just closes one and it moves on):
     // a nearly full ring is the one sign of an overrun, and then the transfer is restarted.
     let mut near_full = false;
     let mut sense = dm_core::rxsense::Sense::new();
+    let mut applied = BAUD.load(Ordering::Relaxed);
+    let mut fifo_turns = 0u32;
     loop {
         if let Some(baud) = BAUD_REQ.try_take() {
             // Registers, not a transfer restart: a cancelled UHCI transfer did not receive again
             // (found on HW).
             set_baud_regs(baud);
-            if baud != BAUD.swap(baud, Ordering::Relaxed) {
+            if baud != applied {
+                applied = baud;
                 sense.rate_changed(); // the window's bytes came at the old rate
             }
         }
         RX_TURNS.fetch_add(1, Ordering::Relaxed);
         let avail = transfer.available_bytes();
-        RX_AVAIL.store(avail as u32, Ordering::Relaxed);
-        RX_DONE.store(rx_dma_stopped(), Ordering::Relaxed);
         near_full |= avail + 2 * RX_CHUNK >= RX_RING;
         let n = transfer.pop(&mut buf);
         if n == 0 {
@@ -472,11 +504,15 @@ async fn rx_task(
             if near_full || rx_dma_stopped() {
                 OVERRUNS.fetch_add(1, Ordering::Relaxed);
                 near_full = false;
+                fifo_turns = 0;
+                transfer = restart_rx(transfer);
+            } else if rx_stuck(&mut fifo_turns) {
                 transfer = restart_rx(transfer);
             }
             Timer::after(Duration::from_millis(1)).await;
             continue;
         }
+        fifo_turns = 0;
         let data = &buf[..n];
         RX_BYTES.fetch_add(n as u32, Ordering::Relaxed);
         let now_ms = embassy_time::Instant::now().as_millis() as u32;
@@ -507,15 +543,58 @@ async fn rx_task(
             });
         }
         if OPEN.load(Ordering::Relaxed) {
-            for p in data.chunks(PACKET) {
-                // An error = the host went away; the rest of the chunk is dropped.
-                if cdc.write_packet(p).await.is_err() {
-                    break;
-                }
+            let k = CDC_OUT.try_write(data).unwrap_or(0);
+            if k < n {
+                CDC_DROPS.fetch_add((n - k) as u32, Ordering::Relaxed);
             }
         }
     }
 }
+
+/// The CDC port's IN side for [`cdc_task`] on core 1.
+pub struct CdcTx(pub Sender<'static, UsbDriver>);
+
+// SAFETY: a `Sender` is not `Send` only for its reference to the class's `ControlShared`, whose
+// `RefCell` holds the waker of `ControlChanged` (`host_task`, core 0). `cdc_task` uses nothing of
+// it — only `write_packet`, i.e. the IN endpoint, which the driver guards with critical sections
+// (multi-core safe on the S3), as the update's OUT endpoint that core 1 also reads.
+unsafe impl Send for CdcTx {}
+
+/// Target → host: [`CDC_OUT`] to the CDC port while it is open. On its own interrupt executor
+/// (`main.rs`): beside the RX task it waited for that task's turns (the display view decoding a
+/// 5 Mbaud stream) between transfers, ~100 KB/s.
+#[embassy_executor::task]
+pub async fn cdc_task(cdc: CdcTx) -> ! {
+    let CdcTx(mut cdc) = cdc;
+    // Up to 2 KB per transfer, the driver refilling the endpoint's FIFO (five packets) while it
+    // goes out: the host finds the next packet ready. One packet per transfer went ~1 per ms.
+    let mut pkt = [0u8; CDC_XFER];
+    loop {
+        let n = CDC_OUT.read(&mut pkt).await;
+        if !OPEN.load(Ordering::Relaxed) {
+            CDC_OUT.clear(); // what came while it closed is not for the next one to open it
+            continue;
+        }
+        // An error = the host went away; a timeout = it does not read (then the pipe fills and
+        // the RX task drops what does not fit). A shorter wait is no better: the host takes bulk
+        // packets frame by frame (1 ms), so a 1 ms timeout dropped most of a steady stream.
+        match with_timeout(CDC_WAIT, cdc.write_packet(&pkt[..n])).await {
+            Ok(Ok(())) => {}
+            Ok(Err(_)) => {
+                CDC_ERRS.fetch_add(1, Ordering::Relaxed);
+                CDC_DROPS.fetch_add(n as u32, Ordering::Relaxed);
+            }
+            Err(_) => {
+                CDC_DROPS.fetch_add(n as u32, Ordering::Relaxed);
+            }
+        }
+    }
+}
+
+/// How long a CDC packet may wait for the host (C: a 20 ms flush): the CDC task must not wait for
+/// good — a host that closed the port or stopped reading while a packet waited left the old RX
+/// task (which wrote the port itself) dead until a restart.
+const CDC_WAIT: Duration = Duration::from_millis(20);
 
 /// The baud divider `sclk / baud` in 1/16 steps, as esp-hal / ESP-IDF compute it: its integral
 /// part has 12 bits, so slow rates (9600 Bd from 80 MHz = 8333) also need the clock pre-divider
@@ -540,6 +619,38 @@ fn set_baud_regs(baud: u32) {
     });
     uart.id().modify(|_, w| w.reg_update().set_bit());
     while uart.id().read().reg_update().bit_is_set() {}
+}
+
+/// The UART's RX FIFO fills while nothing reaches the ring: UHCI / the GDMA stopped taking bytes
+/// without any of the channel's stop reasons (found on HW at 5 Mbaud: FIFO full at 128, ring
+/// empty, no interrupt flag — RX dead until a restart of the Mate). A working DMA keeps the FIFO
+/// near empty; `turns` counts the turns it has been this full. True: restart the RX (and the stall
+/// is recorded for `DIAG`).
+fn rx_stuck(turns: &mut u32) -> bool {
+    let uart = esp_hal::peripherals::UART1::regs();
+    let status = uart.status().read();
+    if u32::from(status.rxfifo_cnt().bits()) < STALL_FIFO {
+        *turns = 0;
+        return false;
+    }
+    *turns += 1;
+    if *turns < STALL_TURNS {
+        return false;
+    }
+    *turns = 0;
+    let ch = esp_hal::peripherals::DMA::regs().ch(0);
+    let snap = [
+        status.bits(),
+        uart.int_raw().read().bits(),
+        ch.in_state().read().bits(),
+        ch.infifo_status().read().bits(),
+    ];
+    RX_STALL.lock(|r| {
+        let mut r = r.borrow_mut();
+        r[0] += 1;
+        r[1..].copy_from_slice(&snap);
+    });
+    true
 }
 
 /// GDMA channel 0 (the RX ring's) stopped: an error EOF, a descriptor error, or out of descriptors.
@@ -567,12 +678,18 @@ fn restart_rx(
             w.in_dscr_err().clear_bit_by_one();
             w.in_dscr_empty().clear_bit_by_one()
         });
+    // the channel's own FSM and FIFO too: UHCI and the UART alone did not always bring it back
+    let ch = esp_hal::peripherals::DMA::regs().ch(0);
+    ch.in_conf0().modify(|_, w| w.in_rst().set_bit());
+    ch.in_conf0().modify(|_, w| w.in_rst().clear_bit());
     let uhci = esp_hal::peripherals::UHCI0::regs();
     uhci.conf0().modify(|_, w| w.rx_rst().set_bit());
     uhci.conf0().modify(|_, w| w.rx_rst().clear_bit());
     let uart = esp_hal::peripherals::UART1::regs();
     uart.conf0().modify(|_, w| w.rxfifo_rst().set_bit());
     uart.conf0().modify(|_, w| w.rxfifo_rst().clear_bit());
+    // RXFIFO_OVF, frame / parity errors of the old stream
+    uart.int_clr().write(|w| unsafe { w.bits(0xFFFF_FFFF) });
     start_rx(rx, ring)
 }
 

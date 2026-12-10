@@ -624,17 +624,6 @@ impl<'d> Driver<'d> {
             }
         };
 
-        let fifo_size_words = match D::dir() {
-            Direction::Out => (max_packet_size + 3) / 4,
-            // INEPTXFD requires minimum size of 16 words
-            Direction::In => u16::max((max_packet_size + 3) / 4, 16),
-        };
-
-        if fifo_size_words + self.allocated_fifo_words() > self.instance.fifo_depth_words {
-            error!("Not enough FIFO capacity");
-            return Err(EndpointAllocError);
-        }
-
         let dir = D::dir();
         let st = self.instance.state;
         let endpoint_count = st.endpoint_count();
@@ -671,6 +660,21 @@ impl<'d> Driver<'d> {
                 }
             }
         };
+
+        let fifo_size_words = match D::dir() {
+            Direction::Out => (max_packet_size + 3) / 4,
+            // INEPTXFD requires minimum size of 16 words
+            // debug-mate-fw patch: or the firmware's size for this IN endpoint (IN_FIFO_WORDS)
+            Direction::In => u16::max(
+                u16::max((max_packet_size + 3) / 4, 16),
+                IN_FIFO_WORDS.get(index).map_or(0, |w| w.load(Ordering::Relaxed)),
+            ),
+        };
+
+        if fifo_size_words + self.allocated_fifo_words() > self.instance.fifo_depth_words {
+            error!("Not enough FIFO capacity");
+            return Err(EndpointAllocError);
+        }
 
         unsafe {
             st.alloc_slot_write(
@@ -1554,15 +1558,160 @@ impl<'d> embassy_usb_driver::EndpointOut for Endpoint<'d, Out> {
     }
 }
 
+/// debug-mate-fw patch: the longest streamed IN transfer, packets (DIEPTSIZ.PKTCNT has 10 bits).
+const STREAM_MAX_PACKETS: usize = 1023;
+
+/// debug-mate-fw patch (0.5.0's `InXferGuard`): stops a streamed IN transfer that is dropped
+/// before all its packets are in the FIFO — EPENA would stay set and the endpoint never send again.
+struct InXferGuard<'a> {
+    regs: Otg,
+    index: usize,
+    in_waker: &'a AtomicWaker,
+    active: bool,
+}
+
+/// debug-mate-fw patch: spins until `f` (bounded: an endpoint that never answers is not worth a
+/// hang).
+fn wait_for(f: impl Fn() -> bool) -> bool {
+    for _ in 0..100_000 {
+        if f() {
+            return true;
+        }
+    }
+    false
+}
+
+impl Drop for InXferGuard<'_> {
+    fn drop(&mut self) {
+        if !self.active {
+            return;
+        }
+        let ctl = self.regs.diepctl(self.index);
+        let int = self.regs.diepint(self.index);
+        let txfnum = ctl.read().txfnum();
+        critical_section::with(|_| {
+            if ctl.read().epena() {
+                // NAK first, then disable (else EPENA stays set)
+                ctl.modify(|w| w.set_snak(true));
+                wait_for(|| int.read().inepne());
+                ctl.modify(|w| {
+                    w.set_snak(true);
+                    w.set_epdis(true);
+                });
+                wait_for(|| int.read().epdisd());
+                int.write(|w| w.set_epdisd(true));
+            }
+            // the part of the transfer already in the FIFO
+            self.regs.grstctl().write(|w| {
+                w.set_txfflsh(true);
+                w.set_txfnum(txfnum);
+            });
+            wait_for(|| !self.regs.grstctl().read().txfflsh());
+        });
+        self.in_waker.wake();
+    }
+}
+
+impl<'d> Endpoint<'d, In> {
+    /// debug-mate-fw patch: `buf` as one transfer, written into the FIFO packet by packet as room
+    /// frees up (the TX FIFO empty interrupt wakes it).
+    async fn write_streamed(&mut self, buf: &[u8], mps: usize) -> Result<(), EndpointError> {
+        let index = self.info.addr.index();
+        poll_fn(|cx| {
+            self.state.in_waker.register(cx.waker());
+            let diepctl = self.regs.diepctl(index).read();
+            if !diepctl.usbaep() {
+                Poll::Ready(Err(EndpointError::Disabled))
+            } else if !diepctl.epena() {
+                Poll::Ready(Ok(()))
+            } else {
+                Poll::Pending
+            }
+        })
+        .await?;
+        critical_section::with(|_| {
+            self.regs.dieptsiz(index).write(|w| {
+                w.set_mcnt(1);
+                w.set_pktcnt(buf.len().div_ceil(mps) as _);
+                w.set_xfrsiz(buf.len() as _);
+            });
+            self.regs.diepctl(index).modify(|w| {
+                w.set_cnak(true);
+                w.set_epena(true);
+            });
+        });
+        let mut guard = InXferGuard {
+            regs: self.regs,
+            index,
+            in_waker: &self.state.in_waker,
+            active: true,
+        };
+        for packet in buf.chunks(mps) {
+            let words = (packet.len() + 3) / 4;
+            poll_fn(|cx| {
+                self.state.in_waker.register(cx.waker());
+                if !self.regs.diepctl(index).read().usbaep() {
+                    return Poll::Ready(Err(EndpointError::Disabled));
+                }
+                if usize::from(self.regs.dtxfsts(index).read().ineptfsav()) >= words {
+                    return Poll::Ready(Ok(()));
+                }
+                critical_section::with(|_| {
+                    self.regs.diepempmsk().modify(|w| {
+                        w.set_ineptxfem(w.ineptxfem() | (1 << index));
+                    });
+                });
+                Poll::Pending
+            })
+            .await?;
+            // ERRATA: no FIFO access may interrupt the write (see `write`)
+            critical_section::with(|_| {
+                let fifo = self.regs.fifo(index);
+                let mut chunks = packet.chunks_exact(4);
+                for chunk in &mut chunks {
+                    fifo.write_value(regs::Fifo(u32::from_ne_bytes(chunk.try_into().unwrap())));
+                }
+                let rem = chunks.remainder();
+                if !rem.is_empty() {
+                    let mut tmp = [0u8; 4];
+                    tmp[..rem.len()].copy_from_slice(rem);
+                    fifo.write_value(regs::Fifo(u32::from_ne_bytes(tmp)));
+                }
+            });
+        }
+        // the core sends what is now in the FIFO and clears EPENA itself
+        guard.active = false;
+        Ok(())
+    }
+}
+
 impl<'d> embassy_usb_driver::EndpointIn for Endpoint<'d, In> {
     async fn write(&mut self, buf: &[u8]) -> Result<(), EndpointError> {
         trace!("write ep={:?} data={:?}", self.info.addr, Bytes(buf));
 
-        if buf.len() > self.info.max_packet_size as usize {
+        let index = self.info.addr.index();
+        let mps = self.info.max_packet_size as usize;
+        // debug-mate-fw patch: a bulk / interrupt endpoint takes up to its whole TX FIFO as one
+        // transfer of several packets (0.4.0: one packet per transfer). The core sends them back
+        // to back; one at a time, each waited for the task to see the last one done, and behind
+        // a hub the host (its TT) then often asked again only in the next frame: ~64 B/ms. The
+        // whole transfer goes into the (by then empty) FIFO at once below, so the write still
+        // never awaits with the endpoint enabled: dropping it (a timeout) leaves nothing half sent.
+        let max = if index != 0 && self.info.ep_type != EndpointType::Isochronous {
+            usize::from(self.regs.dieptxf(index - 1).read().fd()) * 4
+        } else {
+            mps
+        };
+        if buf.len() > max.max(mps) {
+            // debug-mate-fw patch: longer than the FIFO, on an endpoint the firmware gave a FIFO of
+            // several packets: one transfer, the FIFO refilled while it goes out (as 0.5.0's
+            // `write_transfer`), so the host finds the next packet ready.
+            if max > mps && buf.len() <= STREAM_MAX_PACKETS * mps {
+                return self.write_streamed(buf, mps).await;
+            }
             return Err(EndpointError::BufferOverflow);
         }
-
-        let index = self.info.addr.index();
+        let pktcnt = buf.len().div_ceil(mps).max(1);
         // Wait for previous transfer to complete and check if endpoint is disabled
         poll_fn(|cx| {
             self.state.in_waker.register(cx.waker());
@@ -1620,7 +1769,7 @@ impl<'d> embassy_usb_driver::EndpointIn for Endpoint<'d, In> {
             // Setup transfer size
             self.regs.dieptsiz(index).write(|w| {
                 w.set_mcnt(1);
-                w.set_pktcnt(1);
+                w.set_pktcnt(pktcnt as _);
                 w.set_xfrsiz(buf.len() as _);
             });
 
@@ -1667,6 +1816,11 @@ impl<'d> embassy_usb_driver::EndpointIn for Endpoint<'d, In> {
         Ok(())
     }
 }
+
+/// debug-mate-fw patch: the TX FIFO size (words) of IN endpoint `index`, if larger than one packet
+/// — set before the driver allocates the endpoints. A bulk IN endpoint with room for several
+/// packets takes a `write` of up to its FIFO as one transfer (see `EndpointIn::write`).
+pub static IN_FIFO_WORDS: [AtomicU16; 8] = [const { AtomicU16::new(0) }; 8];
 
 /// debug-mate-fw patch: control-pipe progress for the firmware's USB stall watch —
 /// `[SETUPs received (interrupt), SETUPs taken (control pipe), the pipe's current wait, bus events]`.
