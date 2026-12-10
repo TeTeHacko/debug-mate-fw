@@ -910,6 +910,20 @@ class Helpers(unittest.TestCase):
                 sys.stdout = old
         self.assertEqual(e.exception.code, 0)
 
+    def test_no_command_is_status(self) -> None:
+        # Bare `dmctl` once died on args.json: status's defaults were never parsed.
+        sys.argv = ["dmctl"]
+        patch = unittest.mock.patch.object
+        with (
+            patch(dmctl, "find", return_value=object()),
+            patch(dmctl, "status", return_value="S\n"),
+            patch(dmctl, "sampler", return_value="smp"),
+            patch(dmctl, "lock_read_only", return_value=True),
+            unittest.mock.patch("builtins.print") as out,
+        ):
+            self.assertIn(dmctl.main(), (0, None))
+        out.assert_called_once_with("S\nsmp", flush=True)
+
 
 if __name__ == "__main__":
     unittest.main()
