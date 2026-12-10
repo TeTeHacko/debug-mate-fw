@@ -1,7 +1,7 @@
 #!/usr/bin/env -S uv run --quiet --script
 # /// script
 # requires-python = ">=3.11"
-# dependencies = ["pyusb==1.3.1"]
+# dependencies = ["pyusb==1.3.1", "pyserial==3.5"]
 # ///
 """bench_test — the hardware regression run before a release, on a Mate with a test XIAO nRF52840.
 
@@ -33,6 +33,12 @@ Parts (each PASS / FAIL with what it saw; the exit code is the number of failure
   display        the console's `disp 10` (the Mate display protocol, tools/xiao-console/dispenc.h) with
                  the Mate in its display view: the screenshot shows the 8 colour bars in order, then
                  the last frame's counter (9); the view goes back to Power
+  display5m      (opt-in: --only display5m, with a XIAO ESP32-S3 running tools/display-sender in the
+                 socket instead of the nRF52840: no TARGET_DEVICEID, no SWD) the display protocol at
+                 5 Mbaud through the Mate's open CDC port: 60 s bursty (rate 350000), 60 s continuous;
+                 after the first third no lost frame, <= 2 decode errors, >= 95 % of the sender's B/s,
+                 no UART RX FIFO overflow where the firmware reports it (a DIAG reply over 8 bytes);
+                 leaves sender and Mate at 921600 Bd (then "hello": a whole frame at once)
   web            dmctl web: /api/status, /api/update, setting the emulated device
   ota            the build (build/debug-mate-fw.bin) over USB twice; a corrupted image and a
                  merged one refused, the Mate still runs
@@ -634,6 +640,228 @@ def t_display(b: Bench, a: argparse.Namespace) -> str:
     return f"8 bars in order, last frame {value}, picture {pw}x{ph} px"
 
 
+D5M_RATES = (350000, 0)  # the sender's byte cap: bursty, then continuous (0 = none)
+D5M_BAUD = 5_000_000
+D5M_WORDS = (
+    "UART RXFIFO overflows",
+    "UART framing errors",
+    "UART parity errors",
+    "UART glitches",
+)
+
+
+def d5m_capture(
+    read: Callable[[], bytes],
+    seconds: float,
+    clock: Callable[[], float] = time.monotonic,
+    sleep: Callable[[float], None] = time.sleep,
+) -> list[tuple[float, bytes]]:
+    """Raw bytes with their arrival times, as fast as they come: nothing is decoded here (a Python
+    decoder in the read loop stalls the reader and the port's buffer overflows)."""
+    chunks: list[tuple[float, bytes]] = []
+    t0 = clock()
+    while clock() - t0 < seconds:
+        data = read()
+        if data:
+            chunks.append((clock() - t0, data))
+        else:
+            sleep(0.0005)
+    return chunks
+
+
+def d5m_evaluate(chunks: list[tuple[float, bytes]], seconds: float) -> dict[str, Any]:
+    """Decode a capture without its first third of the bytes (the startup): lost frames (gaps in the
+    FRAME counter), decode errors, the received byte rate and the sender's reported one."""
+    dd = dm.dmdisplay_module()
+    total = sum(len(c) for _, c in chunks)
+    cut = total // 3
+    seen, t_cut, kept = 0, 0.0, []
+    for t, c in chunks:
+        if seen >= cut:
+            kept.append(c)
+        else:
+            t_cut = t
+        seen += len(c)
+    dec = dd.Decoder()
+    frames, lost, last, texts = 0, 0, -1, []
+    for kind, p in dec.feed(b"".join(kept)):
+        if kind is None:
+            if t := dd.clean(p):
+                texts.append(t)
+        elif kind == dd.T_FRAME and len(p) >= 2:
+            n = struct.unpack_from("<H", p)[0]
+            if last >= 0:
+                lost += (n - last - 1) & 0xFFFF
+            last = n
+            frames += 1
+    sent = [int(m[1]) for t in texts if (m := re.search(r"(\d+) B/s out", t))]
+    return {
+        "frames": frames,
+        "lost": lost,
+        "errors": dec.errors,
+        "rx": (total - cut) / max(seconds - t_cut, 1e-9),
+        "sender": sum(sent) / len(sent) if sent else 0.0,
+    }
+
+
+def d5m_stats_rate(raw: bytes) -> int | None:
+    """The cap in the last sender stats line of a raw capture (", rate R")."""
+    found = re.findall(rb"sender: [^\r\n]*, rate (\d+)", raw)
+    return int(found[-1]) if found else None
+
+
+def d5m_set_rate(ser: Any, dd: Any, rate: int, tries: int = 3) -> None:
+    """ "rate N" to the sender, confirmed by its next stats line (a command can be lost, e.g. sent
+    while the Mate still switches its UART); the input is empty afterwards, for the window."""
+    for _ in range(tries):
+        ser.write(dd.command(f"rate {rate}"))
+        ser.flush()
+        time.sleep(0.5)
+        ser.reset_input_buffer()
+        got, end = b"", time.monotonic() + 2.5
+        while time.monotonic() < end and d5m_stats_rate(got) is None:
+            got += ser.read(ser.in_waiting or 1)
+            time.sleep(0.01)
+        if d5m_stats_rate(got) == rate:
+            ser.reset_input_buffer()
+            return
+    raise Fail(f"the sender did not take 'rate {rate}' in {tries} tries")
+
+
+def d5m_problems(r: dict[str, Any], diag: dict[str, int], cap: int = 0) -> list[str]:
+    """What fails a window's criteria (empty = pass); diag = the Mate's counter deltas, cap = the
+    sender's byte cap in the window (0 = none): its reported rate must be near it."""
+    bad = []
+    if cap and r["sender"] and abs(r["sender"] - cap) > 0.1 * cap:
+        bad.append(f"the sender sent {r['sender']:.0f} B/s, not about {cap}")
+    if not r["frames"]:
+        bad.append("no frame decoded")
+    if r["lost"]:
+        bad.append(f"{r['lost']} frames lost")
+    if r["errors"] > 2:
+        bad.append(f"{r['errors']} decode errors")
+    if not r["sender"]:
+        bad.append("no sender stats line")
+    elif r["rx"] < 0.95 * r["sender"]:
+        bad.append(f"{r['rx'] / r['sender'] * 100:.0f} % of the sender's byte rate")
+    if diag.get("UART RXFIFO overflows", 0) > 0:
+        bad.append(f"{diag['UART RXFIFO overflows']} UART RX FIFO overflows")
+    return bad
+
+
+def d5m_no_swd(info: dict[str, str]) -> bool:
+    """The probe finished and no SWD target answered (the sender itself is told by its stats line)."""
+    return info.get("state") == "done" and info.get("swd") == "0"
+
+
+def d5m_diag(dev: Any) -> dict[str, int]:
+    """The Mate's loss counters (DIAG: the words after the "RXD1" magic) — empty when the firmware
+    has none (the C firmware's reply is 8 bytes)."""
+    raw = bytes(dev.ctrl_transfer(dm.REQ_IN, dm.DIAG, 0, 0, 1024))
+    words = struct.unpack_from(f"<{len(raw) // 4}I", raw)
+    if len(raw) <= 8 or 0x5258_4431 not in words[11:]:
+        return {}
+    return dict(zip(D5M_WORDS, words[words.index(0x5258_4431, 11) + 1 :], strict=False))
+
+
+def d5m_sync(ser: Any, dd: Any) -> None:
+    """The sender at 921600 Bd and the port with it. It may be at another rate after an earlier run
+    (there is no reset line to the XIAO's EN here), so ask for 921600 at the likely ones."""
+
+    def answers() -> bool:
+        ser.reset_input_buffer()
+        got = b""
+        end = time.monotonic() + 2.5
+        while time.monotonic() < end and b", 921600 Bd" not in got:
+            got += ser.read(ser.in_waiting or 1)
+            time.sleep(0.01)
+        return b"sender: " in got and b", 921600 Bd" in got
+
+    for baud in (921600, D5M_BAUD, 1000000, 2000000, 3000000, 4000000):
+        dd.set_baud(ser, baud)
+        if baud != 921600:
+            ser.write(dd.command("baud 921600"))
+            ser.flush()
+            time.sleep(0.3)
+            dd.set_baud(ser, 921600)
+        if answers():
+            return
+    raise Fail(
+        "no display-sender stats line at 921600 Bd (a XIAO ESP32-S3 running it?)"
+    )
+
+
+def d5m_restore(ser: Any, dd: Any, dev: Any) -> None:
+    """Leave the sender and the Mate on the same rate, 921600 (the sender's boot rate; the Mate
+    follows the sender, not its previous rate): the sender is told "baud 921600" at the rate it
+    runs at, the port and the Mate's UART follow, then "hello" brings its mode and a whole frame
+    so a display view shows a picture at once (in rows mode it sends only changes)."""
+    for cmd in ("rate 0", "mode rows", "baud 921600"):
+        ser.write(dd.command(cmd))
+    ser.flush()
+    time.sleep(0.3)
+    dd.set_baud(ser, 921600)
+    with contextlib.suppress(*dm.LINK_ERRORS):
+        dev.ctrl_transfer(dm.REQ_OUT, dm.SET_BAUD, 921600 & 0xFFFF, 921600 >> 16)
+    time.sleep(0.5)
+    ser.write(dd.command("hello"))
+    ser.flush()
+
+
+def t_display5m(b: Bench, a: argparse.Namespace) -> str:
+    dm.board_info(b.dev, probe=True)
+    time.sleep(0.5)
+    info: dict[str, str] = {}
+    for _ in range(30):
+        info = dm.board_info(b.dev)
+        if info.get("state") == "done":
+            break
+        time.sleep(0.5)
+    # no "present" check: the sender is powered from its own USB, the Mate sees no current
+    check(
+        d5m_no_swd(info),
+        f"an SWD target answers in the socket, not the display-sender: {info}",
+    )
+    dd = dm.dmdisplay_module()
+    b.uart(921600)
+    try:
+        ser = dd.open_port(dd.mate_port(b.serial), 921600)
+    except SystemExit as e:
+        raise Fail(str(e)) from e
+    seconds = getattr(a, "d5m_seconds", 60.0)
+    lines, problems = [], []
+    try:
+        d5m_sync(ser, dd)
+        ser.write(dd.command("rate 0"))
+        ser.write(dd.command("mode count"))
+        ser.write(
+            dd.command(f"baud {D5M_BAUD}")
+        )  # confirmed at the old rate, then switched
+        ser.flush()
+        time.sleep(0.3)
+        dd.set_baud(ser, D5M_BAUD)  # the Mate's UART follows the port, a moment later
+        time.sleep(0.5)
+        for rate in D5M_RATES:
+            d5m_set_rate(ser, dd, rate)
+            d0 = d5m_diag(b.dev)
+            chunks = d5m_capture(lambda: ser.read(ser.in_waiting or 1), seconds)
+            d1 = d5m_diag(b.dev)
+            r = d5m_evaluate(chunks, seconds)
+            diag = {k: d1[k] - d0.get(k, 0) for k in d1}
+            lines.append(
+                f"rate {rate}: {r['rx'] / 1024:.0f} KiB/s of {r['sender'] / 1024:.0f} sent, "
+                f"{r['frames']} frames, {r['lost']} lost, {r['errors']} errors"
+                + (f", mate {diag}" if diag else ", no mate counters")
+            )
+            problems += [f"rate {rate}: {x}" for x in d5m_problems(r, diag, rate)]
+    finally:
+        with contextlib.suppress(Exception):
+            d5m_restore(ser, dd, b.dev)
+        ser.close()
+    check(not problems, "; ".join(problems) + " | " + " | ".join(lines))
+    return " | ".join(lines)
+
+
 def t_web(b: Bench, a: argparse.Namespace) -> str:
     srv = dm.make_web_server(lambda: dm.find(b.serial), "127.0.0.1", 0)
     threading.Thread(target=srv.serve_forever, daemon=True).start()
@@ -826,6 +1054,7 @@ PARTS: list[tuple[str, Callable[[Bench, argparse.Namespace], str]]] = [
     ("stream", t_stream),
     ("screen", t_screen),
     ("display", t_display),
+    ("display5m", t_display5m),
     ("web", t_web),
     ("ota", t_ota),
     ("coredump", t_coredump),
@@ -852,6 +1081,9 @@ def main() -> int:
     )
     ap.add_argument("--soak", type=float, default=0, help="soak: minutes (0 = skip)")
     ap.add_argument("--sniff", type=int, default=60, help="sniff: seconds")
+    ap.add_argument(
+        "--d5m-seconds", type=float, default=60, help="display5m: seconds per window"
+    )
     ap.add_argument(
         "--flash-console",
         nargs="?",
@@ -906,16 +1138,26 @@ def run_parts(a: argparse.Namespace) -> int:
         except (ValueError, dm.UpdateError) as e:
             print(f"ERROR: {e}", file=sys.stderr)
             return 100
+    only = set(a.only.split(",")) if a.only else None
+    sender = only == {
+        "display5m"
+    }  # the display-sender, not an SWD target: no FICR guard
+    if only and "display5m" in only and not sender:
+        print(
+            "ERROR: display5m needs a display-sender in the socket: run it alone (--only display5m)",
+            file=sys.stderr,
+        )
+        return 100
     want = os.environ.get("TARGET_DEVICEID", "")
-    tid = target_id()
-    if not tid or tid != want:
+    tid = "" if sender else target_id()
+    if not sender and (not tid or tid != want):
         print(
             f"ERROR: the target's FICR DEVICEID is '{tid}'; set TARGET_DEVICEID=\"{tid}\" for a board that may be reset / overwritten",
             file=sys.stderr,
         )
         return 100
     a.console_version = ""
-    if a.flash_console:
+    if a.flash_console and not sender:
         run_sh = [str(ROOT / "tools/xiao-console/run.sh")]
         if a.flash_console == "build":
             a.console_version = subprocess.run(
@@ -930,8 +1172,7 @@ def run_parts(a: argparse.Namespace) -> int:
 
     b = Bench(a.serial)
     port0 = dm.port_info(b.dev)
-    only = set(a.only.split(",")) if a.only else None
-    skip = {"rollback": not a.rollback, "soak": not a.soak}
+    skip = {"rollback": not a.rollback, "soak": not a.soak, "display5m": True}
     results = []
     for name, fn in PARTS:
         if (only and name not in only) or (not only and skip.get(name)):

@@ -434,6 +434,10 @@ class Update(unittest.TestCase):
         self.assertEqual(argv[argv.index("--baud") + 1], "5000000")
         self.assertEqual(argv[argv.index("--send") + 1], "res half")
         self.assertEqual(argv[argv.index("--measure") + 1], "3")
+        self.assertNotIn("--rate", argv)
+        a = ap.parse_args(["display", "--measure", "3", "--rate", "0,150000"])
+        argv = dmctl.display_argv(a)
+        self.assertEqual(argv[argv.index("--rate") + 1], "0,150000")
         a = ap.parse_args(["display", "--demo"])
         self.assertIn("--demo", dmctl.display_argv(a))
 
@@ -909,6 +913,20 @@ class Helpers(unittest.TestCase):
             finally:
                 sys.stdout = old
         self.assertEqual(e.exception.code, 0)
+
+    def test_no_command_is_status(self) -> None:
+        # Bare `dmctl` once died on args.json: status's defaults were never parsed.
+        sys.argv = ["dmctl"]
+        patch = unittest.mock.patch.object
+        with (
+            patch(dmctl, "find", return_value=object()),
+            patch(dmctl, "status", return_value="S\n"),
+            patch(dmctl, "sampler", return_value="smp"),
+            patch(dmctl, "lock_read_only", return_value=True),
+            unittest.mock.patch("builtins.print") as out,
+        ):
+            self.assertIn(dmctl.main(), (0, None))
+        out.assert_called_once_with("S\nsmp", flush=True)
 
 
 if __name__ == "__main__":

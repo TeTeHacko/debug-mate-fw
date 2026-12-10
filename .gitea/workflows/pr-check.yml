@@ -46,7 +46,7 @@ jobs:
     runs-on: ubuntu-latest
     env:
       # renovate: datasource=pypi depName=ruff
-      RUFF_VERSION: "0.17.6"
+      RUFF_VERSION: "0.17.7"
       # renovate: datasource=pypi depName=mypy
       MYPY_VERSION: "2.4.1"
       # renovate: datasource=pypi depName=shellcheck-py
@@ -59,7 +59,7 @@ jobs:
       - uses: actions/checkout@v7
       - uses: astral-sh/setup-uv@v10.4.2
         with:
-          version: "0.13.13"
+          version: "0.13.14"
       - name: Lint Python (ruff, mypy)
         run: |
           set -euo pipefail
@@ -91,6 +91,8 @@ jobs:
         run: uv run --no-project --with-requirements tools/screens.py python -m unittest discover -v -s tests/tools -p test_screens.py
       - name: dmdisplay tests (display protocol, picture, keys, the demo in a pty)
         run: uv run --no-project --with-requirements tools/dmdisplay.py python -m unittest discover -v -s tests/tools -p test_dmdisplay.py
+      - name: bench display5m tests (capture, decode and criteria against fake input)
+        run: uv run --no-project --with-requirements tools/bench_test.py python -m unittest discover -v -s tests/tools -p test_bench_display5m.py
 
   # Rust port (branch `rust`): the same container and toolchain as locally (tools/rust.sh):
   # fmt, clippy, host tests of crates/ (golden hashes shared with tests/native), ESP32-S3 build.

@@ -762,6 +762,8 @@ def measure(read: Callable[[], bytes], seconds: float) -> dict:
         "errors": dec.errors + scr.bad,
         "KiB/s": round(rx / dt / 1024, 1),
         "text": texts[-5:],
+        # the sender's own stats line (tools/display-sender): the last one in the window
+        "sender": next((t for t in reversed(texts) if t.startswith("sender:")), ""),
     }
 
 
@@ -779,6 +781,7 @@ def measure_main(args: argparse.Namespace) -> int:
         command("mode full")
     )  # every pixel new in every frame: the link's throughput
     bauds = [int(b) for b in args.sweep.split(",")] if args.sweep else [args.baud]
+    rates = [int(r) for r in args.rate.split(",")] if args.rate else [None]
     worst = 0
     try:
         current = args.baud
@@ -791,16 +794,25 @@ def measure_main(args: argparse.Namespace) -> int:
                 time.sleep(0.3)
                 set_baud(ser, b)
                 current = b
-            time.sleep(0.5)
-            ser.reset_input_buffer()
 
             def read() -> bytes:
                 return ser.read(ser.in_waiting or 1)
 
-            r = {"baud": b, **measure(read, args.measure)}
-            print(json.dumps(r, ensure_ascii=False), flush=True)
-            worst = max(worst, r["lost"] + r["errors"] + (0 if r["frames"] else 1))
+            for rate in rates:
+                if rate is not None:
+                    ser.write(command(f"rate {rate}"))  # bytes/s cap, 0 = none
+                time.sleep(0.5)
+                ser.reset_input_buffer()
+                for text in (
+                    args.send or []
+                ):  # after "mode full": "mode count" overrides it
+                    ser.write(command(text))
+                r = {"baud": b, "rate": rate, **measure(read, args.measure)}
+                print(json.dumps(r, ensure_ascii=False), flush=True)
+                worst = max(worst, r["lost"] + r["errors"] + (0 if r["frames"] else 1))
     finally:
+        if args.rate:
+            ser.write(command("rate 0"))
         ser.write(command("mode rows"))  # back to the still picture
         if args.sweep and bauds[-1] != args.baud:
             ser.write(command(f"baud {args.baud}"))
@@ -1004,13 +1016,19 @@ def add_arguments(ap: argparse.ArgumentParser) -> None:
         "--send",
         action="append",
         metavar="TEXT",
-        help='a text command for the board at start (repeatable), e.g. "mode rows" for tools/display-sender',
+        help='a text command for the board at start (repeatable), e.g. "mode rows" for tools/display-sender; '
+        'with --measure sent before each window, after "mode full" (e.g. "mode count")',
     )
     ap.add_argument(
         "--measure",
         type=float,
         metavar="S",
         help="no picture: receive for S seconds, print frames / lost / errors / rate as JSON",
+    )
+    ap.add_argument(
+        "--rate",
+        metavar="LIST",
+        help='with --measure: comma-separated sender byte rates ("rate N", 0 = no cap), one measurement per baud and rate',
     )
     ap.add_argument(
         "--sweep",
