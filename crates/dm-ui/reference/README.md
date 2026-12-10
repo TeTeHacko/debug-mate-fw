@@ -13,3 +13,11 @@ or by region, not pixel for pixel.
 | `c-board.png`, `c-pins.png` | `dmctl view board / pins` |
 | `c-display.png` | `dmctl view display` (Mate-as-display, no frames) |
 | `c-port-settings.png` | menu → click UART → hold: the port's settings rows |
+
+**Power readouts predate the fixed columns.** Since then both firmwares draw the power page and the menu's
+POWER tile as two columns (number right-aligned, unit left-aligned, tabular digits), so in
+`c-menu.png`, `c-u.png`, `c-low.png`, `c-graph*.png` and `c-stats.png` the value areas are the old
+centred layout. Those regions are not compared any more — `tests/pages.rs` checks them with
+`readout_columns_stable`/`menu_power_tile_stable` instead. Titles, status lines and the graph grid
+are still valid references. The PNGs are kept as they are (v0.3.3); refresh them only from a
+release that is meant to become the new baseline.

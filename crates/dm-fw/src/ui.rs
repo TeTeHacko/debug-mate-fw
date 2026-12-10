@@ -79,6 +79,10 @@ pub fn persisted(s: &mut dm_core::settings::Settings) {
 
 /// `dmctl view`: 0..3 the Power views, 0xFB display, 0xFC pins, 0xFD board, 0xFE splash, 0xFF menu.
 const VIEW_DISPLAY: i32 = 0xFB;
+/// The port's live view; the argument a `PortView` index (C `UI_VIEW_PORT`).
+const VIEW_PORT: i32 = 0xFA;
+/// The port's settings; the argument the selected row (C `UI_VIEW_SETTINGS`).
+const VIEW_SETTINGS: i32 = 0xF9;
 const VIEW_PINS: i32 = 0xFC;
 const VIEW_BOARD: i32 = 0xFD;
 const VIEW_SPLASH: i32 = 0xFE;
@@ -230,6 +234,8 @@ struct Runner {
     last_graph: u64,
     last_pins: u64,
     logic: Logic,
+    /// The port's view before the board's frames switched it to the display (`dm_core::rxsense`).
+    auto_prev_view: Option<PortView>,
 }
 
 /// The logic view's state between ticks (C `update_logic`'s statics).
@@ -364,6 +370,28 @@ impl Runner {
                     self.ui.port_view = PortView::Display;
                 }
             }
+            VIEW_PORT | VIEW_SETTINGS => {
+                // dmctl view port|log|logic|settings
+                self.ui.page = Page::Port;
+                self.ui.port_live = v == VIEW_PORT;
+                self.ui.port_sel = -1;
+                let views = [
+                    PortView::Main,
+                    PortView::Log,
+                    PortView::Logic,
+                    PortView::Display,
+                ];
+                if v == VIEW_PORT
+                    && let Some(&pv) = usize::try_from(tb).ok().and_then(|i| views.get(i))
+                    && self.ui.view_allowed(pv)
+                {
+                    self.ui.port_view = pv;
+                }
+                if v == VIEW_SETTINGS {
+                    let (_, n) = self.ui.port_rows();
+                    self.ui.port_sel = if (0..n as i32).contains(&tb) { tb } else { 0 };
+                }
+            }
             VIEW_BOARD | VIEW_PINS => {
                 self.ui.page = Page::Board;
                 self.ui.board_view = if v == VIEW_PINS {
@@ -399,6 +427,24 @@ impl Runner {
         self.ui.i2c_role = role;
         self.ui.pullups = port::pullup();
         self.ui.i2c_emu = crate::emu::kind().index();
+        // The board started sending display frames, or text again (`dm_core::rxsense`): the
+        // port's view follows by itself, once per change; a view picked by hand afterwards stays.
+        if self.ui.port_mode == dm_core::ui::PortMode::Uart {
+            match bridge::sense_take() {
+                Some(dm_core::rxsense::Event::Display)
+                    if self.ui.port_view != PortView::Display =>
+                {
+                    self.auto_prev_view = Some(self.ui.port_view);
+                    self.ui.port_view = PortView::Display;
+                }
+                Some(dm_core::rxsense::Event::Text) if self.ui.port_view == PortView::Display => {
+                    if let Some(v) = self.auto_prev_view.take() {
+                        self.ui.port_view = v;
+                    }
+                }
+                _ => {}
+            }
+        }
         if let Some(i) = dm_core::leds::baud_index(bridge::baud())
             && i != self.ui.baud_idx
             && self.ui.page != Page::Baud
@@ -654,6 +700,7 @@ pub async fn task(
         swd_rate: dm_core::pcbar::Rate::new(),
         last_graph: 0,
         last_pins: 0,
+        auto_prev_view: None,
         logic: Logic {
             armed_ms: None,
             shown_zoom: -1,

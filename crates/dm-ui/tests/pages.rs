@@ -2,6 +2,10 @@
 //! implemented page is rendered with a fixed model into a PNG under the cargo target's tmp dir
 //! (`target/tmp/pages/<name>.png`, at 2x like the references) and compared region by region: the
 //! bounding box of the lit pixels in each region must match the reference's within a few px.
+//!
+//! The power readouts and the menu's POWER tile are two-column number/unit rows now,
+//! so they deliberately differ from the C screenshots: those regions are covered by
+//! [`readout_columns_stable`] (nothing but the number itself moves) instead.
 #![allow(missing_docs, clippy::many_single_char_names, clippy::cast_lossless)]
 
 mod common;
@@ -169,7 +173,6 @@ fn menu() {
         ("uart title", r(32, 30, 100, 30)),
         ("uart info", r(32, 58, 100, 70)),
         ("power title", r(172, 30, 100, 30)),
-        ("power info", r(172, 58, 100, 70)),
         ("board name", r(40, 154, 220, 26)),
         ("board fw", r(40, 180, 220, 16)),
         ("board mem", r(40, 197, 220, 16)),
@@ -220,7 +223,6 @@ fn power_views() {
         };
         let regions = [
             ("title", r(30, 0, 240, 24)),
-            ("values", r(0, 30, 296, 170)),
             ("status", r(60, 212, 180, 24)),
         ];
         check(&format!("power{view}"), file, &ui, &m, &regions, 2);
@@ -282,13 +284,95 @@ fn power_graph() {
     };
     let regions = [
         ("title", r(30, 0, 240, 22)),
-        ("values", r(0, 22, 296, 30)),
         ("top label", r(28, 56, 100, 18)),
         ("plot", r(28, 76, 240, 110)),
         ("bottom label", r(28, 186, 100, 18)),
         ("status", r(60, 212, 180, 24)),
     ];
     check("power3", "c-graph1.png", &ui, &m, &regions, 2);
+}
+
+/// The ink of `region` in `ui` / `m` rendered to a fresh screen.
+fn ink(ui: &Ui, m: &Model, region: Rect) -> Rect {
+    let mut px = buffer();
+    let mut c = Canvas::screen(&mut px).unwrap();
+    render(ui, m, &mut c);
+    common::ink_bbox_in(&c, region).unwrap_or_else(|| panic!("no ink in {region:?}"))
+}
+
+/// The right edge of the ink of `region` in `ui` / `m`.
+fn ink_right(ui: &Ui, m: &Model, region: Rect) -> i32 {
+    let b = ink(ui, m, region);
+    b.x + b.w
+}
+
+/// A readout is two columns — the number right-aligned in its own column, its unit from
+/// a fixed edge — so a value that changes moves nothing but the number itself.
+#[test]
+fn readout_columns_stable() {
+    // currents in one decade (the unit stays "mA") that end in the same digit, so their last
+    // glyph's ink has the same right bearing: "104.9", "8.849", "999.9" (7 glyphs in the low-power
+    // view: "104.900", "8.849", "999.900")
+    let currents = [104.9e-3, 8.849e-3, 999.9e-3];
+    // per view: the number column, the unit column, the top of the current's row
+    let views = [
+        // U / I / P in 48 px: the current is the second row
+        (0, r(0, 91, 164, 52), r(172, 91, 120, 52)),
+        // low power in 28 px: the current in mA is the second row
+        (1, r(9, 93, 148, 30), r(165, 93, 110, 30)),
+        // the graph's header in 28 px: the current on the left
+        (3, r(6, 26, 88, 22), r(98, 26, 60, 22)),
+    ];
+    for (view, num, unit) in views {
+        let ui = Ui {
+            page: Page::Power,
+            power_view: view,
+            ..ui_xiao()
+        };
+        let mut units = Vec::new();
+        let mut rights = Vec::new();
+        for a in currents {
+            let mut m = model();
+            m.disp_current_a = a;
+            units.push(ink(&ui, &m, unit));
+            rights.push(ink_right(&ui, &m, num));
+        }
+        assert!(
+            units.windows(2).all(|w| w[0] == w[1]),
+            "power{view}: the unit moved {units:?}"
+        );
+        // the number is right-aligned in its column: the ink ends at one x (±2 px: a digit is
+        // centred in its cell, and the low-power row pads the decimals)
+        assert!(
+            rights.iter().all(|x| (x - rights[0]).abs() <= 2),
+            "power{view}: the number's right edge moved {rights:?}"
+        );
+    }
+}
+
+/// The same for the menu's POWER tile (20 px rows inside the 110 px content of the box).
+#[test]
+fn menu_power_tile_stable() {
+    let ui = ui_xiao();
+    let cols = (r(159, 57 + 24, 69, 22), r(232, 57 + 24, 48, 22));
+    let mut units = Vec::new();
+    let mut rights = Vec::new();
+    for a in [1.111e-3, 8.888e-3, 104.9e-3] {
+        let mut m = model();
+        m.disp_current_a = a;
+        units.push(ink(&ui, &m, cols.1));
+        rights.push(ink_right(&ui, &m, cols.0));
+    }
+    assert!(
+        units.windows(2).all(|w| w[0] == w[1]),
+        "the tile's unit moved {units:?}"
+    );
+    // the number's cells end at one x; its ink can end up to 6 px earlier, because a digit is
+    // centred in its cell ("1" sits ~4 px left of a "9" at 20 px)
+    assert!(
+        rights.iter().all(|x| (x - rights[0]).abs() <= 6),
+        "the tile's number right edge moved {rights:?}"
+    );
 }
 
 #[test]
@@ -471,7 +555,10 @@ fn baud() {
     assert!(common::ink_bbox_in(&c, r(0, 150, 296, 40)).is_some());
     assert!(common::ink_bbox_in(&c, r(0, 215, 296, 25)).is_some());
     // the ends of the list have one neighbour only
-    for (cursor, empty) in [(0, r(0, 50, 296, 30)), (8, r(0, 160, 296, 40))] {
+    for (cursor, empty) in [
+        (0, r(0, 50, 296, 30)),
+        (dm_core::leds::BAUD_COUNT - 1, r(0, 160, 296, 40)),
+    ] {
         let ui = Ui {
             baud_cursor: cursor,
             ..ui

@@ -122,6 +122,9 @@ as the sniffer; never restored at boot). Pins are only ever driven low (open dra
 **Display layout:** the red rounded frame of the calibration pattern (`dmctl pattern <radius>`, long press in the
 menu) outlines exactly the visible area of the enclosure cut-out (radius = calibrated `corner_r`, `dmctl corner`);
 whatever is inside it is visible. `dmctl view splash` shows the boot splash; each release carries it as `splash.gif` (the README shows the latest one), rendered by the Rust port's `dm-ui` example on branch `rust` and assembled by `tools/splash-gif.sh`.
+The README's screenshots come the same way: `tools/screens.py capture` takes them from a real Mate (the test XIAO
+running the console) together with the data they show, `tools/screens.py rust` writes that data for `dm-ui`'s `screens`
+example, `tools/screens.py compare` puts real and generated side by side; each release renders `screen-*.png`.
 
 **No WiFi / BLE:** the board has **no antenna** (`LNA_IN` not connected, `docs/HARDWARE.md` §9); the radio is unused.
 

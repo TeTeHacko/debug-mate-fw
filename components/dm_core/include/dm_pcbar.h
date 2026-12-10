@@ -22,9 +22,9 @@ typedef enum {
     DM_PCACT_SET,    /* changes a setting: port, mode, baud, pull-ups, backlight, statistics reset */
     DM_PCACT_BUS,    /* works the bus: I2C transactions, the emulated device, an IO output */
     DM_PCACT_LA,     /* the logic analyzer: arm, read the capture */
-    DM_PCACT_BOARD,  /* the board in the socket: probe, pin state (over SWD, by the Mate) */
+    DM_PCACT_BOARD,  /* the board in the socket: a probe, pin state (over SWD, by the Mate) */
     DM_PCACT_OTA,    /* a firmware update */
-    DM_PCACT_CRASH,  /* reads or erases the crash core dump */
+    DM_PCACT_CRASH,  /* reads the crash core dump's data, erases it, a crash test (not its summary) */
     DM_PCACT_N,
     DM_PCACT_NONE = DM_PCACT_N, /* shown otherwise (the sample stream has its own pictogram) */
 } dm_pcact_kind_t;

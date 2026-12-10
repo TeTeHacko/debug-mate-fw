@@ -3,12 +3,12 @@
 
 use crate::draw::{
     Anchor, Border, COL_ACCENT, COL_BG, COL_BORDER, COL_BOX, COL_DIM, COL_FG, COL_GRID, COL_POWER,
-    COL_UART, COL_WARN, SCREEN, Span, draw_label, draw_label_in, draw_rich_label, label_size,
-    place, rounded_rect,
+    COL_UART, COL_WARN, Readout, SCREEN, Span, draw_label, draw_label_in, draw_readout,
+    draw_rich_label, label_size, place, rounded_rect,
 };
 use crate::fb::{Canvas, Rect};
-use crate::fonts::{MONTSERRAT_14, MONTSERRAT_20, MONTSERRAT_28};
-use crate::model::{Model, si};
+use crate::fonts::{MONTSERRAT_14, MONTSERRAT_20, MONTSERRAT_20_TABULAR, MONTSERRAT_28};
+use crate::model::{Model, si_cols};
 use crate::text::{Align, draw_text};
 use core::fmt::Write;
 use dm_core::pcbar::{PIECES, PcAct, Symbol};
@@ -182,7 +182,8 @@ pub fn draw(ui: &Ui, model: &Model, canvas: &mut Canvas) {
         },
     );
 
-    // The power tile: the displayed values.
+    // The power tile: the displayed values, one row per quantity with the unit in its own column
+    // so nothing moves as they change.
     tile(
         canvas,
         152,
@@ -190,29 +191,37 @@ pub fn draw(ui: &Ui, model: &Model, canvas: &mut Canvas) {
         COL_POWER,
         ui.menu_sel == MenuItem::Power,
         |canvas, inner| {
-            let text = if model.ina_ok {
-                let mut t: FixedStr<64> = FixedStr::new();
-                let _ = write!(
-                    t,
-                    "{}\n{}\n{}",
-                    si(model.disp_voltage_v, "V"),
-                    si(model.disp_current_a, "A"),
-                    si(model.disp_power_w, "W")
-                );
-                t
+            if model.ina_ok {
+                let cols = Readout::at(inner.x - 4, 69, 4);
+                let vals = [
+                    (model.disp_voltage_v, "V"),
+                    (model.disp_current_a, "A"),
+                    (model.disp_power_w, "W"),
+                ];
+                for (k, (v, unit)) in vals.into_iter().enumerate() {
+                    let (num, un) = si_cols(v, unit);
+                    draw_readout(
+                        canvas,
+                        &MONTSERRAT_20_TABULAR,
+                        num.as_str(),
+                        un.as_str(),
+                        cols,
+                        inner.y + 30 + 24 * k as i32,
+                        COL_FG,
+                    );
+                }
             } else {
-                FixedStr::from_bytes(b"INA228\nerror")
-            };
-            draw_label(
-                canvas,
-                &MONTSERRAT_20,
-                text.as_str(),
-                inner,
-                Anchor::TopMid,
-                (0, 32),
-                Align::Center,
-                COL_FG,
-            );
+                draw_label(
+                    canvas,
+                    &MONTSERRAT_20,
+                    "INA228\nerror",
+                    inner,
+                    Anchor::TopMid,
+                    (0, 32),
+                    Align::Center,
+                    COL_FG,
+                );
+            }
         },
     );
 

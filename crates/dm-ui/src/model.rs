@@ -240,6 +240,18 @@ pub fn si(value: f64, unit: &str) -> FixedStr<16> {
     FixedStr::from_bytes(&buf[..n])
 }
 
+/// The two columns of [`si`]: the number (`"12.34"`) and the unit with its prefix (`"mA"`), for a
+/// display that aligns them separately. Joined with a space they give `si` back.
+#[must_use]
+pub fn si_cols(value: f64, unit: &str) -> (FixedStr<16>, FixedStr<8>) {
+    let s = si(value, unit);
+    let (num, un) = s.as_str().split_once(' ').unwrap_or((s.as_str(), ""));
+    (
+        FixedStr::from_bytes(num.as_bytes()),
+        FixedStr::from_bytes(un.as_bytes()),
+    )
+}
+
 /// `printf("%.4g")` for the magnitudes the UI shows (0.001 ..< 10^4, no exponent form): four
 /// significant digits, trailing zeros dropped (`"2.4"`, `"12"`, `"300"`).
 #[must_use]

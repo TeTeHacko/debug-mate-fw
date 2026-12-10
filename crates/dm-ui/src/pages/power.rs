@@ -10,11 +10,14 @@
 
 use crate::draw::{
     Anchor, COL_BG, COL_DIM, COL_ENVELOPE, COL_FG, COL_GRID, COL_MEAN, COL_POWER, COL_RED,
-    COL_WARN, SCREEN, dotted_hline, draw_label, draw_label_in, vline,
+    COL_WARN, Readout, SCREEN, dotted_hline, draw_label, draw_label_in, draw_readout, vline,
 };
 use crate::fb::{Canvas, Rect, WIDTH};
-use crate::fonts::{Font, MONTSERRAT_14, MONTSERRAT_20, MONTSERRAT_28, MONTSERRAT_48};
-use crate::model::{Model, g4, si};
+use crate::fonts::{
+    MONTSERRAT_14, MONTSERRAT_20, MONTSERRAT_20_TABULAR, MONTSERRAT_28, MONTSERRAT_28_TABULAR,
+    MONTSERRAT_48_TABULAR,
+};
+use crate::model::{Model, g4, si, si_cols};
 use crate::text::Align;
 use core::fmt::Write;
 use dm_core::chart::{self, COLS, Col};
@@ -39,6 +42,19 @@ pub const GRAPH_H: i32 = 110;
 pub const GRAPH_X: i32 = (WIDTH as i32 - GRAPH_W) / 2;
 /// Top edge of the plot: decade labels sit above and below, never over the data (`GRAPH_Y`).
 pub const GRAPH_Y: i32 = 76;
+
+// The readout columns: the number right-aligned in its column, its unit left-aligned
+// from a fixed edge, so neither moves when the value changes (the C layout's `k_cols_*`).
+/// U / I / P in 48 px: `"-999.9"` and `"mW"`.
+const COLS_48: Readout = Readout::at(0, 164, 8);
+/// The low-power view in 28 px: up to `"1500.000"`.
+const COLS_28: Readout = Readout::at(9, 148, 8);
+/// The graph's current, in 20 px.
+const COLS_GRAPH_I: Readout = Readout::at(6, 88, 4);
+/// The graph's voltage, in 20 px.
+const COLS_GRAPH_U: Readout = Readout::at(160, 84, 8);
+/// The keys of the statistics table.
+const STATS_KEYS: &str = "U\nI\nI avg\nI max\nQ\nE\ntime";
 
 /// The name of a HW range on the status line (`k_range_name`).
 #[must_use]
@@ -69,93 +85,35 @@ pub fn draw(ui: &Ui, m: &Model, canvas: &mut Canvas) {
         COL_POWER,
     );
 
-    let u = si(m.disp_voltage_v, "V");
-    let i = si(m.disp_current_a, "A");
-    let w = si(m.disp_power_w, "W");
-    let mut font: &Font = &MONTSERRAT_48;
-    let mut text: FixedStr<192> = FixedStr::new();
-    match view {
-        3 => {
-            font = &MONTSERRAT_28;
-            let _ = write!(text, "{i}   {u}");
-        }
-        0 => {
-            let _ = write!(text, "{u}\n{i}\n{w}");
-        }
-        1 => {
-            font = &MONTSERRAT_28;
-            let _ = write!(
-                text,
-                "{u}\n{:.3} mA\n{:.1} µA\n{w}",
-                m.disp_current_a * 1e3,
-                m.disp_current_a * 1e6
-            );
-        }
-        _ => {
-            // statistics: "I avg" = charge / time, the number that matters for battery life
-            let s = &m.stats;
-            let max = si(if s.started { s.max_a } else { 0.0 }, "A");
-            let avg = si(s.mean_a(), "A");
-            let q = si(s.charge_ah, "Ah");
-            let e = si(s.energy_wh, "Wh");
-            let mut hms = [0u8; 12];
-            let n = fmt_hms(&mut hms, s.elapsed_s(m.now_us));
-            let t = FixedStr::<12>::from_bytes(&hms[..n]);
-            if m.ina_ok {
-                let _ = write!(text, "{u}\n{i}\n{avg}\n{max}\n{q}\n{e}\n{t}");
-                draw_label(
-                    canvas,
-                    &MONTSERRAT_20,
-                    "U\nI\nI avg\nI max\nQ\nE\ntime",
-                    SCREEN,
-                    Anchor::TopLeft,
-                    (52, 34),
-                    Align::Left,
-                    COL_DIM,
-                );
-                draw_label_in(
-                    canvas,
-                    &MONTSERRAT_20,
-                    text.as_str(),
-                    (WIDTH as i32 - 52 - 150, 34),
-                    150,
-                    Align::Right,
-                    COL_FG,
-                );
-                text = FixedStr::new();
-            } else {
-                draw_label(
-                    canvas,
-                    &MONTSERRAT_20,
-                    "U\nI\nI avg\nI max\nQ\nE\ntime",
-                    SCREEN,
-                    Anchor::TopLeft,
-                    (52, 34),
-                    Align::Left,
-                    COL_DIM,
-                );
-            }
-        }
-    }
-    if !m.ina_ok {
-        text = FixedStr::from_bytes(b"INA228\nerror");
-    }
-    if !text.is_empty() {
-        let color = if m.current_a > 1.0 { COL_RED } else { COL_FG };
-        let (anchor, dy) = if graph {
-            (Anchor::TopMid, 24)
-        } else {
-            (Anchor::Center, 4)
-        };
+    if view == 2 {
         draw_label(
             canvas,
-            font,
-            text.as_str(),
+            &MONTSERRAT_20,
+            STATS_KEYS,
             SCREEN,
-            anchor,
-            (0, dy),
+            Anchor::TopLeft,
+            (52, 34),
+            Align::Left,
+            COL_DIM,
+        );
+    }
+    if m.ina_ok {
+        match view {
+            3 => graph_readouts(m, canvas),
+            0 => uip_readouts(m, canvas),
+            1 => low_power_readouts(m, canvas),
+            _ => stats_values(m, canvas),
+        }
+    } else {
+        draw_label(
+            canvas,
+            &MONTSERRAT_28,
+            "INA228\nerror",
+            SCREEN,
+            Anchor::Center,
+            (0, 4),
             Align::Center,
-            color,
+            COL_FG,
         );
     }
 
@@ -195,6 +153,133 @@ pub fn draw(ui: &Ui, m: &Model, canvas: &mut Canvas) {
         (0, -8),
         Align::Center,
         if stuck { COL_WARN } else { COL_DIM },
+    );
+}
+
+/// The U / I / P view: three 48 px rows, the current in red once it is above 1 A.
+fn uip_readouts(m: &Model, canvas: &mut Canvas) {
+    let over = m.current_a > 1.0;
+    let vals = [
+        (m.disp_voltage_v, "V"),
+        (m.disp_current_a, "A"),
+        (m.disp_power_w, "W"),
+    ];
+    for (k, (v, unit)) in vals.into_iter().enumerate() {
+        let (num, un) = si_cols(v, unit);
+        let color = if k == 1 && over { COL_RED } else { COL_FG };
+        draw_readout(
+            canvas,
+            &MONTSERRAT_48_TABULAR,
+            num.as_str(),
+            un.as_str(),
+            COLS_48,
+            41 + 50 * k as i32,
+            color,
+        );
+    }
+}
+
+/// The low-power view: U, the current in mA and µA, then P, in 28 px rows. The mA and µA rows show
+/// the displayed value at a fixed resolution (the µA range is ±20 µA noisy, so whole µA).
+fn low_power_readouts(m: &Model, canvas: &mut Canvas) {
+    let color = if m.current_a > 1.0 { COL_RED } else { COL_FG };
+    let mut ma: FixedStr<16> = FixedStr::new();
+    let mut ua: FixedStr<16> = FixedStr::new();
+    let _ = write!(ma, "{:.3}", m.disp_current_a * 1e3);
+    let _ = write!(ua, "{:.0}", m.disp_current_a * 1e6);
+    let rows = [si_cols(m.disp_voltage_v, "V"), si_cols(m.disp_power_w, "W")];
+    let (un, uu) = &rows[0];
+    draw_readout(
+        canvas,
+        &MONTSERRAT_28_TABULAR,
+        un.as_str(),
+        uu.as_str(),
+        COLS_28,
+        60,
+        COL_FG,
+    );
+    draw_readout(
+        canvas,
+        &MONTSERRAT_28_TABULAR,
+        ma.as_str(),
+        "mA",
+        COLS_28,
+        93,
+        color,
+    );
+    draw_readout(
+        canvas,
+        &MONTSERRAT_28_TABULAR,
+        ua.as_str(),
+        "µA",
+        COLS_28,
+        126,
+        color,
+    );
+    let (wn, wu) = &rows[1];
+    draw_readout(
+        canvas,
+        &MONTSERRAT_28_TABULAR,
+        wn.as_str(),
+        wu.as_str(),
+        COLS_28,
+        159,
+        COL_FG,
+    );
+}
+
+/// The graph's header: the current and the voltage, 20 px, above the plot.
+fn graph_readouts(m: &Model, canvas: &mut Canvas) {
+    let (ni, ui) = si_cols(m.disp_current_a, "A");
+    let (nu, uu) = si_cols(m.disp_voltage_v, "V");
+    let color = if m.current_a > 1.0 { COL_RED } else { COL_FG };
+    draw_readout(
+        canvas,
+        &MONTSERRAT_20_TABULAR,
+        ni.as_str(),
+        ui.as_str(),
+        COLS_GRAPH_I,
+        26,
+        color,
+    );
+    draw_readout(
+        canvas,
+        &MONTSERRAT_20_TABULAR,
+        nu.as_str(),
+        uu.as_str(),
+        COLS_GRAPH_U,
+        26,
+        COL_FG,
+    );
+}
+
+/// The statistics table's values: one right-aligned column, so every unit ends at the same edge
+/// (only a different prefix, `µAh` against `mA`, starts a little further left).
+fn stats_values(m: &Model, canvas: &mut Canvas) {
+    // "I avg" = charge / time, the number that matters for battery life
+    let s = &m.stats;
+    let max = si(if s.started { s.max_a } else { 0.0 }, "A");
+    let avg = si(s.mean_a(), "A");
+    let q = si(s.charge_ah, "Ah");
+    let e = si(s.energy_wh, "Wh");
+    let mut hms = [0u8; 12];
+    let n = fmt_hms(&mut hms, s.elapsed_s(m.now_us));
+    let t = FixedStr::<12>::from_bytes(&hms[..n]);
+    let mut text: FixedStr<192> = FixedStr::new();
+    let _ = write!(
+        text,
+        "{}\n{}\n{avg}\n{max}\n{q}\n{e}\n{t}",
+        si(m.disp_voltage_v, "V"),
+        si(m.disp_current_a, "A")
+    );
+    draw_label_in(
+        canvas,
+        &MONTSERRAT_20_TABULAR,
+        text.as_str(),
+        (WIDTH as i32 - 52 - 150, 34),
+        150,
+        Align::Right,
+        COL_FG,
     );
 }
 

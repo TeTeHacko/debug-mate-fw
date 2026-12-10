@@ -5,7 +5,10 @@ use dm_ui::Font;
 
 /// One expected glyph: char, `adv_w`, `box_w`, `box_h`, `ofs_x`, `ofs_y`.
 type Expect = (char, u16, u8, u8, i8, i8);
-use dm_ui::fonts::{MONTSERRAT_14, MONTSERRAT_20, MONTSERRAT_28, MONTSERRAT_48};
+use dm_ui::fonts::{
+    MONTSERRAT_14, MONTSERRAT_14_TABULAR, MONTSERRAT_20, MONTSERRAT_20_TABULAR, MONTSERRAT_28,
+    MONTSERRAT_28_TABULAR, MONTSERRAT_48, MONTSERRAT_48_TABULAR,
+};
 
 const FONTS: [(u8, &Font); 4] = [
     (14, &MONTSERRAT_14),
@@ -14,15 +17,26 @@ const FONTS: [(u8, &Font); 4] = [
     (48, &MONTSERRAT_48),
 ];
 
+/// The same four with tabular digits ([`FONTS`] keeps the TTF's proportional ones).
+const TABULAR: [(u8, &Font); 4] = [
+    (14, &MONTSERRAT_14_TABULAR),
+    (20, &MONTSERRAT_20_TABULAR),
+    (28, &MONTSERRAT_28_TABULAR),
+    (48, &MONTSERRAT_48_TABULAR),
+];
+
 #[test]
 fn lookup_covers_ascii_and_extras() {
     for (size, f) in FONTS {
-        for c in (0x20u8..=0x7E).map(char::from).chain(['°', '±', 'µ', '·']) {
+        for c in (0x20u8..=0x7E)
+            .map(char::from)
+            .chain(['°', '±', 'µ', '·', '…', '←', '→'])
+        {
             let g = f.glyph(c).unwrap_or_else(|| panic!("missing {c:?}"));
             assert_eq!(u32::from(g.cp), c as u32);
         }
         // 14 px also has the PC status line's 13 LVGL symbols (`menu.rs` draw_pcbar)
-        assert_eq!(f.glyphs.len(), 95 + 4 + if size == 14 { 13 } else { 0 });
+        assert_eq!(f.glyphs.len(), 95 + 7 + if size == 14 { 13 } else { 0 });
         assert!(f.glyphs.windows(2).all(|w| w[0].cp < w[1].cp), "sorted");
         assert!(f.glyph('€').is_none());
         assert!(f.glyph('😀').is_none());
@@ -123,6 +137,34 @@ fn text_widths() {
     }
     // A missing character is measured as '?'.
     assert_eq!(MONTSERRAT_20.text_width("€"), MONTSERRAT_20.text_width("?"));
+}
+
+/// Every digit is laid out in one cell (the widest), its ink centred: a number keeps its width
+/// whichever digits it holds, so nothing after it moves.
+#[test]
+fn digits_are_tabular() {
+    for (size, f) in TABULAR {
+        assert_ne!(f.tabular_adv_w, 0, "{size}");
+        let cell = (i32::from(f.tabular_adv_w) + 8) >> 4;
+        // the widest digit's own advance, and the whole line of ten
+        let widest = (0..10)
+            .map(|d| char::from(b'0' + d))
+            .map(|c| f.glyph(c).unwrap().advance());
+        assert_eq!(widest.max().unwrap(), cell, "{size}");
+        // a digit's ink is centred in the cell: equal white space left and right (±1 px)
+        for c in ['1', '7', '0'] {
+            let g = f.glyph(c).unwrap();
+            let left = f.advance_of(c, g).1;
+            let right = cell - left - i32::from(g.box_w);
+            assert!((left - right).abs() <= 1, "{size} {c}: {left} vs {right}");
+        }
+        // every digit occupies the cell, so same-length numbers have one width
+        for (a, b) in [("111.1", "888.8"), ("4.928", "104.9"), ("-0.000", "-9.999")] {
+            assert_eq!(f.text_width(a), f.text_width(b), "{size} {a} / {b}");
+        }
+        // a zero has to be visible ink (the tables are 4 bpp, blank glyphs have box_w 0)
+        assert!(f.glyph('0').unwrap().box_w > 0, "{size}");
+    }
 }
 
 #[test]

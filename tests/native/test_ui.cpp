@@ -6,6 +6,7 @@
 #include "check.h"
 #include "dm_input.h"
 #include "dm_leds.h"
+#include "dm_settings.h"
 #include "dm_ui.h"
 
 // Stock DisplayContext::updateBaudLED() verbatim, except that instead of shiftOut it returns (dataB << 8) | dataA:
@@ -26,20 +27,27 @@ static uint16_t stock_baud_frame(int baudIndex, bool background)
 
 static void test_leds()
 {
-    for (int i = 0; i < DM_BAUD_COUNT; i++) {
+    for (int i = 0; i < DM_BAUD_GROUPS; i++) {
         for (bool bg : {false, true}) {
             CHECK(dm_leds_baud_frame(i, bg) == stock_baud_frame(i, bg), "idx=%d bg=%d: 0x%04X vs 0x%04X", i, bg,
                   dm_leds_baud_frame(i, bg), stock_baud_frame(i, bg));
         }
     }
     CHECK(dm_leds_baud_frame(-1, true) == DM_LEDS_BACKLIGHT, "no group");
-    CHECK(dm_leds_baud_frame(9, false) == 0, "out of range");
+    // the fast rates light the last group, "921600 and up"
+    for (int i = DM_BAUD_GROUPS; i < DM_BAUD_COUNT; i++) {
+        CHECK(dm_leds_baud_frame(i, false) == dm_leds_group_bit(DM_BAUD_GROUPS - 1), "idx=%d: 0x%04X", i,
+              dm_leds_baud_frame(i, false));
+    }
+    CHECK(dm_leds_baud_frame(DM_BAUD_COUNT, false) == 0, "out of range");
     CHECK(dm_leds_bar_frame(0, false) == 0, "bar 0");
     CHECK(dm_leds_bar_frame(9, false) == 0x03FE, "bar 9 = all 9 groups: 0x%04X", dm_leds_bar_frame(9, false));
     CHECK(dm_leds_bar_frame(42, true) == (0x03FE | DM_LEDS_BACKLIGHT), "bar clamp");
     CHECK(dm_leds_bar_frame(3, false) == 0x000E, "bar 3: 0x%04X", dm_leds_bar_frame(3, false));
     CHECK(dm_baud_index(115200) == 5 && dm_baud_index(4800) == 0 && dm_baud_index(921600) == 8, "baud index");
     CHECK(dm_baud_index(12345) == -1, "unknown baud");
+    CHECK(dm_baud_index(1000000) == 9 && dm_baud_index(5000000) == DM_BAUD_COUNT - 1, "fast rates");
+    CHECK(dm_baud_rates[DM_BAUD_COUNT - 1] == DM_SETTINGS_BAUD_MAX, "up to what the settings keep");
 }
 
 // Simulates holding the button: returns the sequence of actions when sampling every 5 ms.
@@ -426,7 +434,7 @@ static void test_ui_nav()
         dm_ui_handle(&ui, DM_EV_CW);
     }
     CHECK(ui.baud_cursor == DM_BAUD_COUNT - 1, "clamp at the highest (CW = right = higher)");
-    CHECK(dm_ui_handle(&ui, DM_EV_CLICK) == DM_ACT_BAUD_CHANGED && ui.baud_idx == 8, "confirm");
+    CHECK(dm_ui_handle(&ui, DM_EV_CLICK) == DM_ACT_BAUD_CHANGED && ui.baud_idx == DM_BAUD_COUNT - 1, "confirm");
     dm_ui_handle(&ui, DM_EV_CLICK);
     CHECK(dm_ui_handle(&ui, DM_EV_CLICK) == DM_ACT_NONE, "same baud = no action");
 

@@ -170,7 +170,7 @@ input[type=range]{accent-color:var(--power);flex:1;min-width:120px}
 "use strict";
 const $ = id => document.getElementById(id);
 const RANGES = ["µA range", "mA range", "A range", "range ?"];
-const BAUDS = [300, 1200, 2400, 4800, 9600, 19200, 38400, 57600, 74880, 115200, 230400, 250000, 460800, 500000, 921600, 1000000, 1500000, 2000000];
+const BAUDS = [300, 1200, 2400, 4800, 9600, 19200, 38400, 57600, 74880, 115200, 230400, 250000, 460800, 500000, 921600, 1000000, 1500000, 2000000, 3000000, 4000000, 5000000];
 const TBS = [["2.4 s", 0], ["12 s", 1], ["60 s", 2], ["5 min", 3]];
 let st = null, tb = 0, lastSeq = -1, bootMs = 0, failures = 0, lastRx = null, lastTx = null;
 const logLines = [];

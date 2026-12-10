@@ -25,7 +25,8 @@ pub fn draw_text(canvas: &mut Canvas, font: &Font, text: &str, x: i32, y: i32, c
     let top = y + i32::from(font.line_height) - i32::from(font.base_line);
     for c in text.chars() {
         let g = font.glyph_or_fallback(c);
-        let gx = pen + i32::from(g.ofs_x);
+        let (adv, ofs) = font.advance_of(c, g);
+        let gx = pen + ofs;
         let gy = top - i32::from(g.ofs_y) - i32::from(g.box_h);
         let visible =
             Rect::new(gx, gy, i32::from(g.box_w), i32::from(g.box_h)).intersect(canvas.clip());
@@ -35,7 +36,7 @@ pub fn draw_text(canvas: &mut Canvas, font: &Font, text: &str, x: i32, y: i32, c
                 canvas.blend(px, py, color, a);
             }
         }
-        pen += g.advance();
+        pen += adv;
     }
     pen - x
 }

@@ -46,6 +46,11 @@ bool dm_calib_valid(const dm_calib_t *c);
 /* "12.34 mA", "987.6 µA", "1.234 A" — 4 significant digits, prefix µ/m/(none)/k (UTF-8). */
 void dm_fmt_si(char *buf, size_t len, double value, const char *unit);
 
+/* The same value split for a table: the number, the prefix ("m", "k", "µ" or "") and the unit letter,
+ * so the display can put each part in a fixed column and a changing value never moves the layout. */
+void dm_fmt_si_parts(char *num, size_t nlen, char *prefix, size_t plen, char *unit, size_t ulen,
+                     double value, const char *suffix);
+
 /* Exponential average: the first sample (*init == false) is taken as is, then prev + alpha·(x − prev). */
 double dm_ema(double prev, double x, double alpha, bool *init);
 

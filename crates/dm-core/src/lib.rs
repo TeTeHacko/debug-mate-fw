@@ -28,6 +28,7 @@ pub mod ota;
 pub mod pcbar;
 pub mod power;
 pub mod remote;
+pub mod rxsense;
 pub mod sampler;
 pub mod settings;
 pub mod stream;

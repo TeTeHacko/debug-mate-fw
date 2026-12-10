@@ -14,7 +14,9 @@ A guide by task: what the Mate can do for you, where to find it on the device, i
 - [Sharing the Mate between sessions](#sharing-the-mate-between-sessions) — the lock for agents and scripts
 - [Updates, crashes and troubleshooting](#updates-crashes-and-troubleshooting)
 
-`dmctl` below is `tools/dmctl.py` (or `dmctl` on the PATH after `tools/install-agent.sh`).
+`dmctl` below is `tools/dmctl.py` (or `dmctl` on the PATH after `tools/install-agent.sh`, which also
+installs its bash tab completion: commands, options, their choices, files; zsh: `eval "$(dmctl
+completion zsh)"` in `~/.zshrc`).
 
 ## Getting around
 
@@ -52,9 +54,9 @@ They show what the PC does with the Mate right now: each one while it lasts (a r
 | <img src="img/pcbar/set.png" width="28" alt="set"> | changes a setting: port, mode, baud, pull-ups, backlight, a statistics reset |
 | <img src="img/pcbar/bus.png" width="28" alt="bus"> | works the bus: I2C transactions, the simulated sensor, an IO output |
 | <img src="img/pcbar/la.png" width="28" alt="la"> | runs the logic analyzer |
-| <img src="img/pcbar/board.png" width="28" alt="board"> | probes the board in the socket or reads its pins |
+| <img src="img/pcbar/board.png" width="28" alt="board"> | probes the board in the socket or reads its pins (not the summary every status poll reads) |
 | <img src="img/pcbar/ota.png" width="28" alt="ota"> | updates the firmware, with its progress (`47 %`) |
-| <img src="img/pcbar/crash.png" width="28" alt="crash"> | reads or erases the crash core dump |
+| <img src="img/pcbar/crash.png" width="28" alt="crash"> | reads the crash core dump (`dmctl coredump -o`), erases it or crashes the Mate on purpose (not the summary every status poll reads) |
 | <img src="img/pcbar/stream.png" width="28" alt="stream"> | receives the raw sample stream (`dmctl stream`, `dmctl plot`) |
 | <img src="img/pcbar/swd.png" width="28" alt="swd"> | debugs over the SWD probe (OpenOCD, pyOCD, probe-rs; until 1 s after its last packet), with its throughput from 1 KiB/s (`140 KiB/s`) |
 
@@ -113,10 +115,17 @@ Things to know:
 
 The Mate's USB serial port (`/dev/serial/by-id/usb-*_XIAO_Debug_Mate_<MAC>-if00`) is a bridge to
 the target's UART — on the XIAO socket (target TX on D6, RX on D7) or on the Grove connector
-(`dmctl target xiao|grove`). Lossless up to 921600 Bd.
+(`dmctl target xiao|grove`). Lossless up to 921600 Bd; up to 5 Mbaud for bursts such as the display
+protocol (see the view `display`).
 
-- **Baud:** the port settings, `dmctl baud 115200`, the serial program's own setting, or `dmctl baud
+- **Baud:** the port settings (4800 … 5 000 000; above 921600 the last baud LED stays lit), `dmctl baud 115200`, the serial program's own setting, or `dmctl baud
   auto` — measured while the target talks.
+- **It sets itself up:** when what arrives is mostly neither text nor display packets (the UART at a
+  rate the board does not send), the Mate measures the board's rate and switches to it by itself, and
+  says so in the log (`[Mate] undecodable bytes at 115200 Bd: the board sends 1000000 Bd`); at most
+  every 10 s, and a binary protocol at the right rate is left alone. When the board starts sending the
+  [display protocol](DISPLAY.md), the port's view switches to **display**; when its frames stop and
+  text comes again, back to the view it had. A view or rate picked by hand afterwards stays.
 - **Scrollback:** the Mate keeps the last 20 000 lines with timestamps, whether or not the PC listens:
   the display (wheel = history), `dmctl log -n 50 --ts [-f]`, the Web UI.
 - **Sending** without opening the serial port: `dmctl send "help"`, the Web UI's or TUI's console.
@@ -136,13 +145,13 @@ dmctl display                       # the board in the XIAO socket (XIAO + UART,
 dmctl display --port /dev/serial/by-id/usb-…-if00   # a board on its own USB port, the Mate not used
 ```
 
-**On the Mate's own screen:** in UART mode the port has a **display** view (Port → View → display, or
-`dmctl view display`): the board's frames fill the screen while the PC still gets the same bytes, so the
+**On the Mate's own screen:** in UART mode the port has a **display** view — the Mate switches to it by
+itself when the board's frames arrive, at the board's rate measured by itself too (above); by hand:
+Port → View → display, or `dmctl view display`: the board's frames fill the screen while the PC still gets the same bytes, so the
 terminal and the Mate can show them at once. The wheel holds Keypad 4 / 6 (KP Left / Right) down while it turns (Doom turns smoothly, or moves through its
 menu), a click is the board's key
 (Enter + Ctrl: select in Doom's menu, fire in the game); a long press leaves the game for the settings, the
-next one goes to the menu (Port there brings the game back); set the
-Mate's UART to the board's rate first (`dmctl baud 5000000` for tools/display-sender or a Doom port at 5 Mbaud).
+next one goes to the menu (Port there brings the game back).
 The **Fit** row (in place of Timestamps) switches between filling the screen and fitting the picture inside the enclosure's rounded corners (the calibrated corner radius), so a status bar at the picture's edge is not cut off.
 
 <table>

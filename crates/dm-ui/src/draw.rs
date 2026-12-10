@@ -424,6 +424,58 @@ pub fn draw_label_in(
     }
 }
 
+/// Columns of a [`draw_readout`] row: where the number ends and where the unit starts.
+///
+/// A number is right-aligned in its column, so it grows to the left and its right edge stays put;
+/// the unit is left-aligned from a fixed edge, so it never moves as the value changes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Readout {
+    /// Right edge of the number's column.
+    pub num_right: i32,
+    /// Width of the number's column; a wider number is cut off on its left.
+    pub num_w: i32,
+    /// Left edge of the unit.
+    pub unit_x: i32,
+}
+
+impl Readout {
+    /// The columns of a row whose number column starts at `x` and is `num_w` wide, with the unit
+    /// `gap` px to the right of it.
+    #[must_use]
+    pub const fn at(x: i32, num_w: i32, gap: i32) -> Self {
+        Self {
+            num_right: x + num_w,
+            num_w,
+            unit_x: x + num_w + gap,
+        }
+    }
+}
+
+/// Draws a two-column readout (a number and its unit) with the line's top at `y`.
+///
+/// The number is right-aligned in its column and clipped to it; the unit (may be empty) starts at
+/// [`Readout::unit_x`], so neither moves when the value changes.
+pub fn draw_readout(
+    canvas: &mut Canvas,
+    font: &Font,
+    num: &str,
+    unit: &str,
+    c: Readout,
+    y: i32,
+    color: u16,
+) {
+    let saved = canvas.clip();
+    let left = c.num_right - c.num_w;
+    canvas.set_clip(Some(
+        Rect::new(left, y, c.num_w, i32::from(font.line_height)).intersect(saved),
+    ));
+    draw_label_in(canvas, font, num, (left, y), c.num_w, Align::Right, color);
+    canvas.set_clip(Some(saved));
+    if !unit.is_empty() {
+        draw_label_in(canvas, font, unit, (c.unit_x, y), 0, Align::Left, color);
+    }
+}
+
 /// An auto-sized label (as wide as its widest line) placed with [`place`] inside `parent`;
 /// `align` aligns the lines inside the label. Equivalent to `make_label` + `lv_obj_align`.
 #[allow(clippy::too_many_arguments)]

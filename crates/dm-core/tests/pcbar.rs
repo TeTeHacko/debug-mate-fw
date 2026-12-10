@@ -41,7 +41,11 @@ fn what_each_request_is_about() {
         (req::TARGET, 1, Some(Board)),
         (req::PINS, 0, Some(Board)),
         (req::OTA, 0, Some(Ota)),
-        (req::COREDUMP, 0, Some(Crash)),
+        // the summaries every status poll reads (the Web UI lit them for good)
+        (req::TARGET, 0, Some(Poll)),
+        (req::COREDUMP, 0, Some(Poll)),
+        (req::COREDUMP, 1, Some(Crash)),
+        (req::COREDUMP, 2, Some(Crash)),
         (req::COREDUMP_READ, 0, Some(Crash)),
         (req::STREAM, 1, None),
         (0xEE, 0, Some(Poll)),

@@ -87,6 +87,8 @@ jobs:
         run: uv run --no-project --with-requirements tools/dmtui.py python -m unittest discover -v -s tests/tools -p test_dmtui.py
       - name: dmplot tests (renders a synthetic recording)
         run: uv run --no-project --with-requirements tools/dmplot.py python -m unittest discover -v -s tests/tools -p test_dmplot.py
+      - name: screens tests (a real Mate's snapshot as Rust for dm-ui's screens example)
+        run: uv run --no-project --with-requirements tools/screens.py python -m unittest discover -v -s tests/tools -p test_screens.py
       - name: dmdisplay tests (display protocol, picture, keys, the demo in a pty)
         run: uv run --no-project --with-requirements tools/dmdisplay.py python -m unittest discover -v -s tests/tools -p test_dmdisplay.py
 

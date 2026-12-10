@@ -7,7 +7,9 @@ the port's **display view** (UART mode, Port → View → display, or `dmctl vie
 board's frames on its screen, scaled to fit (296×222 for 4:3), while the PC still gets the same bytes, so
 both can show it at once. The Mate's wheel holds Keypad 4 / Keypad 6 (KP Left / KP Right: a board can tell it from a keyboard's
 arrows; treat them as Left / Right, or e.g. as Up / Down in a menu) down while it turns and its click sends Enter + Ctrl; the Mate's UART
-must run at the board's rate (`dmctl baud 5000000`).
+must run at the board's rate — it measures and sets it by itself when the bytes make no sense, and
+switches to its display view on the first packet (or by hand: `dmctl baud 5000000`, Baud in the port
+settings).
 
 The protocol is small enough for any MCU: COBS framing, CRC-16, 8-bit indexed pixels at an offset.
 

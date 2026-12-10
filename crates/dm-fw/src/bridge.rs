@@ -13,6 +13,10 @@
 //! while the target talks; `dm_core::uartlog::autobaud_from_pulses` finds the bit time (the UART's
 //! own autobaud counters do not work with an external signal on the S3 — verified on HW in C).
 //!
+//! Self-setup (`dm_core::rxsense`): bytes that are mostly neither text nor display
+//! packets start an auto-baud by themselves; the display protocol and text after it go to the UI
+//! ([`sense_take`]), which switches the port's view.
+//!
 //! TX (host → target) goes through a pipe that the CDC port and EP0 `UART_TX` feed.
 //! Line coding from the host sets the baud rate (`dm_core::bridge::HostBaud`), the 1200 bps touch
 //! reboots into the ROM bootloader (`dm_core::bridge::Touch`).
@@ -102,6 +106,12 @@ static AB_START: Signal<CriticalSectionRawMutex, ()> = Signal::new();
 static AB_STATE: AtomicU8 = AtomicU8::new(AbState::Idle as u8);
 /// `measured, raw[3]` of the last run: estimate, then shortest pulse, bit time ×16, pulse count.
 static AB_RESULT: Shared<[u32; 4]> = Mutex::new(RefCell::new([0; 4]));
+/// The running auto-baud was started by the garbage sense, from this rate (0 = by a person).
+static AB_AUTO_FROM: AtomicU32 = AtomicU32::new(0);
+/// An automatic auto-baud found no other rate: the sense holds off (a binary protocol).
+static AB_SAME: AtomicBool = AtomicBool::new(false);
+/// What the board started to send, for the UI: 0 none, 1 display frames, 2 text.
+static SENSE_EV: AtomicU8 = AtomicU8::new(0);
 
 /// UART target: true = Grove, false = the XIAO socket's D6/D7.
 pub fn set_grove(grove: bool) {
@@ -177,6 +187,16 @@ pub fn autobaud_status() -> [u8; 17] {
     out
 }
 
+/// What the board started to send (`bridge_sense_take`): the display protocol or text after it;
+/// each once.
+pub fn sense_take() -> Option<dm_core::rxsense::Event> {
+    match SENSE_EV.swap(0, Ordering::Relaxed) {
+        1 => Some(dm_core::rxsense::Event::Display),
+        2 => Some(dm_core::rxsense::Event::Text),
+        _ => None,
+    }
+}
+
 /// Times the RX DMA stopped and was restarted (an overrun, or a line error).
 /// RX diagnostics for `DIAG`: overruns, RX task turns, last `is_done`, available bytes.
 pub fn rx_diag() -> [u32; 4] {
@@ -199,6 +219,9 @@ pub fn log_text(line: &str) {
     let now = embassy_time::Instant::now().as_millis() as u32;
     LOG.lock(|l| {
         if let Some(sb) = l.borrow_mut().scrollback.as_mut() {
+            if sb.is_open() && sb.count() > 0 {
+                sb.feed(b"\n", now); // a line of its own, not after a half-received one
+            }
             sb.feed(line.as_bytes(), now);
             sb.feed(b"\n", now);
         }
@@ -371,7 +394,31 @@ async fn autobaud_task(mut ch: Channel<'static, Async, Rx>) -> ! {
         let min = p.iter().copied().min().unwrap_or(0);
         AB_RESULT
             .lock(|r| *r.borrow_mut() = [measured, min, ab.map_or(0, |a| a.unit_x16), n as u32]);
-        let state = match dm_core::uartlog::autobaud_snap(measured) {
+        let snapped = dm_core::uartlog::autobaud_snap(measured);
+        let from = AB_AUTO_FROM.swap(0, Ordering::Relaxed);
+        if from != 0 {
+            // say it in the log, where the person sees the garbage stop
+            let mut line: dm_core::target::FixedStr<96> = dm_core::target::FixedStr::new();
+            match snapped {
+                Some(b) if b != from => {
+                    let _ = core::fmt::write(
+                        &mut line,
+                        format_args!(
+                            "[Mate] undecodable bytes at {from} Bd: the board sends {b} Bd"
+                        ),
+                    );
+                }
+                _ => {
+                    let _ = core::fmt::write(
+                        &mut line,
+                        format_args!("[Mate] undecodable bytes at {from} Bd, no other rate found"),
+                    );
+                    AB_SAME.store(true, Ordering::Relaxed);
+                }
+            }
+            log_text(line.as_str());
+        }
+        let state = match snapped {
             Some(b) => {
                 set_baud(b);
                 AbState::Ok
@@ -401,12 +448,15 @@ async fn rx_task(
     // The DMA stops only when every descriptor is full (an EOF just closes one and it moves on):
     // a nearly full ring is the one sign of an overrun, and then the transfer is restarted.
     let mut near_full = false;
+    let mut sense = dm_core::rxsense::Sense::new();
     loop {
         if let Some(baud) = BAUD_REQ.try_take() {
             // Registers, not a transfer restart: a cancelled UHCI transfer did not receive again
             // (found on HW).
             set_baud_regs(baud);
-            BAUD.store(baud, Ordering::Relaxed);
+            if baud != BAUD.swap(baud, Ordering::Relaxed) {
+                sense.rate_changed(); // the window's bytes came at the old rate
+            }
         }
         RX_TURNS.fetch_add(1, Ordering::Relaxed);
         let avail = transfer.available_bytes();
@@ -430,6 +480,20 @@ async fn rx_task(
         let data = &buf[..n];
         RX_BYTES.fetch_add(n as u32, Ordering::Relaxed);
         let now_ms = embassy_time::Instant::now().as_millis() as u32;
+        if AB_SAME.swap(false, Ordering::Relaxed) {
+            sense.holdoff(now_ms, 60_000); // a binary protocol at the right rate: leave it
+        }
+        match sense.feed(data, now_ms) {
+            Some(dm_core::rxsense::Event::Garbage)
+                if AB_STATE.load(Ordering::Relaxed) != AbState::Running as u8 =>
+            {
+                AB_AUTO_FROM.store(BAUD.load(Ordering::Relaxed), Ordering::Relaxed);
+                autobaud_start();
+            }
+            Some(dm_core::rxsense::Event::Display) => SENSE_EV.store(1, Ordering::Relaxed),
+            Some(dm_core::rxsense::Event::Text) => SENSE_EV.store(2, Ordering::Relaxed),
+            _ => {}
+        }
         if crate::dispview::active() {
             // Frames, not text: the scrollback would fill with noise.
             crate::dispview::feed(data).await;

@@ -5,6 +5,10 @@
 //!
 //! Like the C firmware's LVGL fonts, text width is the sum of the glyph advances, each rounded to
 //! whole pixels (`(adv_w + 8) >> 4`); there is no kerning.
+//!
+//! Each size comes in two variants: the proportional digits of the TTF, and `FONT_TABULAR`
+//! ([`MONTSERRAT_20_TABULAR`] etc.) whose every digit is laid out in one cell with its ink centred
+//! ([`Font::tabular_adv_w`]), so a readout does not jump as its value changes.
 
 pub mod montserrat_14;
 pub mod montserrat_20;
@@ -15,6 +19,13 @@ pub use montserrat_14::FONT as MONTSERRAT_14;
 pub use montserrat_20::FONT as MONTSERRAT_20;
 pub use montserrat_28::FONT as MONTSERRAT_28;
 pub use montserrat_48::FONT as MONTSERRAT_48;
+
+// The same fonts for numbers that must not move: the digits of the numbers the power meter shows
+// change ten times a second.
+pub use montserrat_14::FONT_TABULAR as MONTSERRAT_14_TABULAR;
+pub use montserrat_20::FONT_TABULAR as MONTSERRAT_20_TABULAR;
+pub use montserrat_28::FONT_TABULAR as MONTSERRAT_28_TABULAR;
+pub use montserrat_48::FONT_TABULAR as MONTSERRAT_48_TABULAR;
 
 /// One glyph of a [`Font`] (LVGL's `lv_font_fmt_txt_glyph_dsc_t` plus its code point).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -50,6 +61,10 @@ pub struct Font {
     pub line_height: u8,
     /// Distance from the bottom of the line to the baseline in px.
     pub base_line: u8,
+    /// If non-zero, every digit `0`–`9` is laid out in one cell of this advance (1/16 px) instead
+    /// of its own, its ink centred in it: numbers keep their width as they change.
+    /// 0 = proportional digits, as the TTF has them.
+    pub tabular_adv_w: u16,
     /// The glyphs, sorted by [`Glyph::cp`].
     pub glyphs: &'static [Glyph],
     /// Glyph bitmaps, 4 bits per pixel (high nibble first, rows continuous, each glyph starting
@@ -79,11 +94,25 @@ impl Font {
             .expect("font has '?'")
     }
 
+    /// The advance of the glyph of `c` in whole px and the X offset of its bitmap from the pen.
+    ///
+    /// A digit of a [tabular](Font::tabular_adv_w) font is centred in the shared cell instead of
+    /// keeping the font's own side bearings (a `'1'` is 18 px of ink in a 32 px cell at 48 px);
+    /// every other glyph keeps its advance and its `ofs_x`.
+    #[must_use]
+    pub fn advance_of(&self, c: char, g: &Glyph) -> (i32, i32) {
+        if self.tabular_adv_w != 0 && c.is_ascii_digit() {
+            let cell = (i32::from(self.tabular_adv_w) + 8) >> 4;
+            return (cell, (cell - i32::from(g.box_w)) / 2);
+        }
+        (g.advance(), i32::from(g.ofs_x))
+    }
+
     /// Width of `text` in px: the sum of the rounded glyph advances.
     #[must_use]
     pub fn text_width(&self, text: &str) -> i32 {
         text.chars()
-            .map(|c| self.glyph_or_fallback(c).advance())
+            .map(|c| self.advance_of(c, self.glyph_or_fallback(c)).0)
             .sum()
     }
 

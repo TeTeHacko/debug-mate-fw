@@ -532,7 +532,7 @@ fn ui_nav() {
         "clamp at the highest (CW = right = higher)"
     );
     assert!(
-        ui.handle(Ev::Click) == Act::BaudChanged && ui.baud_idx == 8,
+        ui.handle(Ev::Click) == Act::BaudChanged && ui.baud_idx == BAUD_COUNT - 1,
         "confirm"
     );
     ui.handle(Ev::Click);

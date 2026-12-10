@@ -10,15 +10,20 @@
  * - Auto-baud: RMT RX captures the RX pulse widths (25 ns resolution) while the target talks and
  *   dm_autobaud_from_pulses() finds the bit time. (The UART's own autobaud counters stay frozen at
  *   their reset value on the S3 with an external signal and are only 12 bit — verified on HW.)
+ * - Self-setup (dm_rxsense): bytes that are mostly neither text nor display packets start
+ *   an auto-baud by themselves (the UART at a rate the board does not send); the display protocol and
+ *   text after it are passed to the UI (bridge_sense_take), which switches the port's view.
  */
 #include "bridge.h"
 #include "dispview.h"
 #include "ui.h"
 
+#include <stdio.h>
 #include <string.h>
 
 #include "board.h"
 #include "dm_bridge.h"
+#include "dm_rxsense.h"
 #include "dm_uartlog.h"
 #include "esp_heap_caps.h"
 #include "esp_timer.h"
@@ -58,6 +63,12 @@ static dm_monitor_t s_mon;
 static dm_sb_t s_sb;
 static TaskHandle_t s_ab_task;
 static volatile uint8_t s_ab_state; /* bridge_autobaud_state_t */
+static dm_rxsense_t *s_sense;        /* PSRAM; only the bridge task feeds it */
+static volatile uint8_t s_sense_ev;  /* DM_SENSE_DISPLAY / DM_SENSE_TEXT for the UI */
+static volatile bool s_ab_auto;      /* the running auto-baud was started by the garbage sense */
+static volatile uint32_t s_ab_auto_from; /* the rate before it */
+static volatile bool s_rate_changed; /* bridge_set_baud: the sense window starts over */
+static volatile bool s_ab_same;      /* an automatic auto-baud found no other rate: hold off */
 static volatile uint32_t s_ab_baud, s_ab_raw[3]; /* low, high, edges of the last run */
 static dm_touch_t s_touch;
 static dm_hostbaud_t s_hostbaud;
@@ -156,6 +167,41 @@ static void cdc_line_coding_cb(int itf, cdcacm_event_t *event)
     }
 }
 
+/* What the bytes say (dm_rxsense): the wrong rate starts an auto-baud, the display protocol and
+ * text after it go to the UI. In the bridge task, the only one feeding s_sense. */
+static void sense(const uint8_t *buf, size_t n)
+{
+    if (!s_sense) {
+        return;
+    }
+    uint32_t now = (uint32_t)(esp_timer_get_time() / 1000);
+    if (s_rate_changed) {
+        s_rate_changed = false;
+        dm_rxsense_rate_changed(s_sense);
+    }
+    if (s_ab_same) {
+        s_ab_same = false;
+        dm_rxsense_holdoff(s_sense, now, 60000); /* a binary protocol at the right rate: leave it */
+    }
+    dm_sense_event_t ev = dm_rxsense_feed(s_sense, buf, n, now);
+    if (ev == DM_SENSE_GARBAGE && s_ab_state != BRIDGE_AB_RUNNING) {
+        ESP_LOGI(TAG, "undecodable bytes at %lu Bd: auto-baud", (unsigned long)s_baud);
+        s_ab_auto = true;
+        s_ab_auto_from = s_baud;
+        bridge_autobaud_start();
+    } else if (ev == DM_SENSE_DISPLAY || ev == DM_SENSE_TEXT) {
+        ESP_LOGI(TAG, "the board sends %s", ev == DM_SENSE_DISPLAY ? "display frames" : "text");
+        s_sense_ev = (uint8_t)ev;
+    }
+}
+
+int bridge_sense_take(void)
+{
+    int ev = s_sense_ev;
+    s_sense_ev = DM_SENSE_NONE;
+    return ev;
+}
+
 static void uart_to_usb_task(void *arg)
 {
     (void)arg;
@@ -166,6 +212,7 @@ static void uart_to_usb_task(void *arg)
             continue;
         }
         s_rx += (uint32_t)n;
+        sense(buf, (size_t)n);
         if (dispview_active()) {
             dispview_feed(buf, (size_t)n); /* frames, not text: the scrollback would fill with noise */
         } else {
@@ -191,6 +238,9 @@ void bridge_set_baud(uint32_t baud)
 {
     if (baud == 0) {
         return;
+    }
+    if (baud != s_baud) {
+        s_rate_changed = true;
     }
     s_baud = baud; /* before bridge_start() the persisted rate it starts with wins */
     if (s_ready) {
@@ -244,6 +294,9 @@ void bridge_log_text(const char *line)
 {
     uint32_t t = (uint32_t)(esp_timer_get_time() / 1000);
     xSemaphoreTake(s_lock, portMAX_DELAY);
+    if (s_sb.open && s_sb.count) {
+        dm_sb_feed(&s_sb, (const uint8_t *)"\n", 1, t); /* a line of its own, not after a half-received one */
+    }
     dm_sb_feed(&s_sb, (const uint8_t *)line, strlen(line), t);
     dm_sb_feed(&s_sb, (const uint8_t *)"\n", 1, t);
     xSemaphoreGive(s_lock);
@@ -353,6 +406,21 @@ static void autobaud_task(void *arg)
         for (int i = 0; i < 3; i++) {
             s_ab_raw[i] = raw[i];
         }
+        bool automatic = s_ab_auto;
+        s_ab_auto = false;
+        if (automatic) {
+            /* say it in the log, where the person sees the garbage stop */
+            char line[80];
+            if (baud && baud != s_ab_auto_from) {
+                snprintf(line, sizeof line, "[Mate] undecodable bytes at %lu Bd: the board sends %lu Bd",
+                         (unsigned long)s_ab_auto_from, (unsigned long)baud);
+            } else {
+                snprintf(line, sizeof line, "[Mate] undecodable bytes at %lu Bd, no other rate found",
+                         (unsigned long)s_ab_auto_from);
+                s_ab_same = true;
+            }
+            bridge_log_text(line);
+        }
         if (baud) {
             bridge_set_baud(baud);
             s_ab_state = BRIDGE_AB_OK;
@@ -417,6 +485,10 @@ void bridge_init(void)
     dm_sb_line_t *slots = heap_caps_malloc(SB_LINES * sizeof(dm_sb_line_t), MALLOC_CAP_SPIRAM);
     dm_sb_init(&s_sb, slots, slots ? SB_LINES : 0);
     xTaskCreatePinnedToCore(autobaud_task, "autobaud", 4096, NULL, 2, &s_ab_task, 0);
+    s_sense = heap_caps_malloc(sizeof *s_sense, MALLOC_CAP_SPIRAM);
+    if (s_sense) {
+        dm_rxsense_init(s_sense);
+    }
     dm_monitor_init(&s_mon);
     dm_touch_init(&s_touch);
     dm_hostbaud_init(&s_hostbaud);

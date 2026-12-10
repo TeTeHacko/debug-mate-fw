@@ -128,6 +128,7 @@ fn autobaud() {
     let line = b"baud 115200 line 17 The quick brown fox jumps over the lazy dog\r\n";
     let rates = [
         1200u32, 2400, 9600, 19200, 57600, 115200, 230400, 460800, 921600, 1000000, 2000000,
+        3000000, 4000000, 5000000,
     ];
     for r in rates {
         for mode in 0..3 {

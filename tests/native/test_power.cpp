@@ -104,6 +104,21 @@ static void test_fmt()
         dm_fmt_si(b, sizeof b, c.v, c.unit);
         CHECK(std::strcmp(b, c.want) == 0, "%g %s → '%s' (expected '%s')", c.v, c.unit, b, c.want);
     }
+    // the same values split for a table: number, prefix, unit letter (ui.c puts them in fixed columns)
+    struct {
+        double v;
+        const char *unit, *num, *pre, *sym;
+    } parts[] = {
+        {0.012345, "A", "12.35", "m", "A"},  {1.2345, "A", "1.234", "", "A"},   {987.6e-6, "A", "987.6", "µ", "A"},
+        {0.0, "A", "0.000", "", "A"},        {-0.0025, "A", "-2.500", "m", "A"}, {1234.5, "Wh", "1.234", "k", "Wh"},
+        {5.01234, "V", "5.012", "", "V"},
+    };
+    char n[24], p[4], s[8];
+    for (auto &c : parts) {
+        dm_fmt_si_parts(n, sizeof n, p, sizeof p, s, sizeof s, c.v, c.unit);
+        CHECK(std::strcmp(n, c.num) == 0 && std::strcmp(p, c.pre) == 0 && std::strcmp(s, c.sym) == 0,
+              "%g %s → '%s' '%s' '%s' (expected '%s' '%s' '%s')", c.v, c.unit, n, p, s, c.num, c.pre, c.sym);
+    }
     dm_fmt_hms(b, sizeof b, 3 * 3600 + 25 * 60 + 7);
     CHECK(std::strcmp(b, "03:25:07") == 0, "hms '%s'", b);
 }

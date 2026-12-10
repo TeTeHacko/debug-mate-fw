@@ -43,12 +43,16 @@ dm_pcact_kind_t dm_pcact_classify(uint8_t request, uint16_t w_value)
     case DM_REQ_LA:
     case DM_REQ_LA_READ:
         return DM_PCACT_LA;
+    /* The board's and the core dump's summaries are part of every status poll (the Web UI asks for
+     * them each second): only a probe, the pins, an erase, a crash test or the dump's data count. */
     case DM_REQ_TARGET:
+        return w_value == 1 ? DM_PCACT_BOARD : DM_PCACT_POLL;
     case DM_REQ_PINS:
         return DM_PCACT_BOARD;
     case DM_REQ_OTA:
         return DM_PCACT_OTA;
     case DM_REQ_COREDUMP:
+        return w_value == 0 ? DM_PCACT_POLL : DM_PCACT_CRASH;
     case DM_REQ_COREDUMP_READ:
         return DM_PCACT_CRASH;
     case DM_REQ_STREAM:

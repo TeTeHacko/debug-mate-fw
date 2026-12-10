@@ -239,12 +239,13 @@ pub fn autobaud_from_pulses(ticks: &[u32], res_hz: u32) -> Option<Autobaud> {
 }
 
 /// Standard rates [`autobaud_snap`] snaps to.
-const STD_RATES: [u32; 23] = [
+const STD_RATES: [u32; 25] = [
     300, 600, 1200, 2400, 4800, 9600, 14400, 19200, 28800, 38400, 57600, 76800, 115200, 230400,
-    250000, 460800, 500000, 576000, 921600, 1000000, 1500000, 2000000, 3000000,
+    250000, 460800, 500000, 576000, 921600, 1000000, 1500000, 2000000, 3000000, 4000000, 5000000,
 ];
 
-/// Port of `dm_autobaud_snap()`: nearest standard rate (300 … 3 000 000) within ±6 %, else `None`
+/// Port of `dm_autobaud_snap()`: nearest standard rate (300 … 5 000 000: the display protocol runs
+/// at up to 5 Mbaud) within ±6 %, else `None`
 /// (C: 0). Ties go to the higher rate, as in C (`<=`).
 #[must_use]
 pub fn autobaud_snap(measured: u32) -> Option<u32> {

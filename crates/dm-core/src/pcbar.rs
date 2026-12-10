@@ -80,6 +80,10 @@ pub fn classify(request: u8, w_value: u16) -> Option<PcAct> {
         req::UART_TX => PcAct::Type,
         req::I2C | req::I2C_RESULT | req::IO_OUT | req::EMU => PcAct::Bus,
         req::LA | req::LA_READ => PcAct::La,
+        // the board's and the core dump's summaries are part of every status poll (the Web UI
+        // asks for them each second): only a probe, an erase, a crash test count
+        req::TARGET if w_value != 1 => PcAct::Poll,
+        req::COREDUMP if w_value == 0 => PcAct::Poll,
         req::TARGET | req::PINS => PcAct::Board,
         req::OTA => PcAct::Ota,
         req::COREDUMP | req::COREDUMP_READ => PcAct::Crash,

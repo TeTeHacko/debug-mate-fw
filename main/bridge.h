@@ -39,6 +39,10 @@ void bridge_autobaud_start(void);
 /* raw: shortest pulse [25 ns ticks], bit time [1/16 ticks], pulses captured in the last run (diagnostics). */
 bridge_autobaud_state_t bridge_autobaud_state(uint32_t *measured, uint32_t raw[3]);
 
+/* What the board started to send (dm_rxsense): DM_SENSE_DISPLAY, DM_SENSE_TEXT, or
+ * DM_SENSE_NONE; each event once. (The wrong rate the bridge handles itself: an auto-baud.) */
+int bridge_sense_take(void);
+
 /* The UART on the pins (UART mode) or off them (port.c uses them as I2C / GPIO). */
 void bridge_attach(bool on);
 

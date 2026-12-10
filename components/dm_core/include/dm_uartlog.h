@@ -55,7 +55,7 @@ const dm_sb_line_t *dm_sb_get(const dm_sb_t *sb, uint32_t back, uint32_t *seq);
  */
 uint32_t dm_autobaud_from_pulses(const uint32_t *ticks, size_t n, uint32_t res_hz, uint32_t *unit_x16);
 
-/* Nearest standard rate (300 … 3 000 000) within ±6 %, else 0. */
+/* Nearest standard rate (300 … 5 000 000: the display protocol runs at up to 5 Mbaud) within ±6 %, else 0. */
 uint32_t dm_autobaud_snap(uint32_t measured);
 
 #define DM_AUTOBAUD_MIN_EDGES 40

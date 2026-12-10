@@ -17,6 +17,7 @@
 #include "dm_i2cemu.h"
 #include "dm_la.h"
 #include "dm_pcbar.h"
+#include "dm_rxsense.h"
 #include "dm_ui.h"
 #include "driver/gpio.h"
 #include "dm_bridge.h"
@@ -89,6 +90,12 @@ static dm_ui_t s_ui;
 extern const lv_font_t dm_font_extra_14, dm_font_extra_20, dm_font_extra_28, dm_font_extra_48;
 static lv_font_t s_font14, s_font20, s_font28, s_font48;
 
+/* Tabular digits (main/fonts/dm_font_tabular.c, tools/gen_font_tabular.py): the readouts' numbers —
+ * '0'-'9' share one advance, so a value that grows a digit never shifts the row.
+ * Anything that is not a digit falls back to Montserrat above. */
+extern const lv_font_t dm_font_tabular_20, dm_font_tabular_28, dm_font_tabular_48;
+static lv_font_t s_dig20, s_dig28, s_dig48;
+
 static void fonts_init(void)
 {
     s_font14 = lv_font_montserrat_14;
@@ -99,6 +106,12 @@ static void fonts_init(void)
     s_font28.fallback = &dm_font_extra_28;
     s_font48 = lv_font_montserrat_48;
     s_font48.fallback = &dm_font_extra_48;
+    s_dig20 = dm_font_tabular_20;
+    s_dig20.fallback = &s_font20;
+    s_dig28 = dm_font_tabular_28;
+    s_dig28.fallback = &s_font28;
+    s_dig48 = dm_font_tabular_48;
+    s_dig48.fallback = &s_font48;
 }
 static void persist_settings(void);
 static int s_corner_r = DISP_CORNER_R;
@@ -192,11 +205,42 @@ int ui_get_corner_radius(void)
     return s_corner_r;
 }
 
+/* A readout row: the number and its unit in two fixed, right-aligned columns.
+ * Numbers use tabular digits (s_dig*), so a value that grows a digit extends to the left and
+ * nothing else on the screen moves. */
+typedef struct {
+    lv_obj_t *num, *unit;
+} readout_t;
+
+typedef struct {
+    int x, w; /* left edge and width of the column (text right-aligned inside) */
+} col_t;
+
+typedef struct {
+    col_t num;    /* the number: right-aligned inside its column, so its right edge never moves */
+    int unit_x;   /* the unit: left-aligned from here, exactly as wide as its text */
+} cols_t;
+
+/* Coordinates are relative to the parent's content area: inside a make_box() parent the origin is
+ * already 11 px in (3 px border + 8 px padding), which leaves 110 px inside a 132 px tile.
+ * The unit is left-aligned on purpose: right-aligned units pushed a short "V" far away from its
+ * number while "mW" sat right next to it. Each number column holds the widest value with a minus sign
+ * ("-999.9", low power "1500.000"): a label that does not fit its width wraps onto a second line. */
+static const cols_t k_cols_power48 = {{0, 164}, 172};   /* U / I / P: "102.4" "mA" */
+static const cols_t k_cols_power28 = {{9, 148}, 165};   /* low power: four rows */
+static const cols_t k_cols_graph_l = {{6, 88}, 98};     /* graph: the current */
+static const cols_t k_cols_graph_r = {{160, 84}, 252};  /* graph: the voltage */
+static const cols_t k_cols_tile = {{-4, 69}, 69};       /* the menu tile (110 px of content) */
+
+#define POWER_ROWS 4
+#define TILE_ROWS 3
+
 static struct {
     lv_obj_t *menu, *uart, *baud, *power, *board;
     /* menu */
     lv_obj_t *menu_icons; /* who uses the Mate from the PC (update_menu_icons) */
     lv_obj_t *tile_uart, *tile_port_title, *tile_power, *menu_uart_info, *menu_power_info, *board_box, *menu_board, *menu_fw, *menu_mem;
+    readout_t tile_power_vals[TILE_ROWS]; /* U / I / P in the POWER tile */
     /* uart */
     lv_obj_t *lbl_uart_title, *prow[DM_PORT_ROWS_MAX], *prow_label[DM_PORT_ROWS_MAX], *prow_value[DM_PORT_ROWS_MAX],
         *lbl_uart_info, *monitor, *port_live;
@@ -205,7 +249,8 @@ static struct {
     /* baud */
     lv_obj_t *lbl_baud_prev, *lbl_baud_cur, *lbl_baud_next;
     /* power */
-    lv_obj_t *lbl_power_view, *lbl_power_vals, *lbl_power_status;
+    lv_obj_t *lbl_power_view, *lbl_power_err, *lbl_power_status;
+    readout_t pro[POWER_ROWS]; /* voltage, current, … of the current view */
     lv_obj_t *graph, *lbl_graph_top, *lbl_graph_bottom;
     lv_obj_t *lbl_stats_keys, *lbl_stats_vals; /* statistics view: aligned two-column table */
     /* board */
@@ -240,6 +285,66 @@ static lv_obj_t *make_label(lv_obj_t *parent, const lv_font_t *font, uint32_t co
     lv_obj_set_style_text_color(l, lv_color_hex(color), 0);
     lv_label_set_text(l, text);
     return l;
+}
+
+/* ── readout rows ─────────────────────────────────────────────── */
+
+static void readout_place(readout_t *r, const lv_font_t *digit, const lv_font_t *text, int y, const cols_t *c)
+{
+    lv_obj_set_style_text_font(r->num, digit, 0);
+    lv_obj_set_style_text_font(r->unit, text, 0);
+    lv_obj_set_pos(r->num, c->num.x, y);
+    lv_obj_set_width(r->num, c->num.w);
+    lv_obj_set_pos(r->unit, c->unit_x, y);
+    lv_obj_set_width(r->unit, LV_SIZE_CONTENT);
+}
+
+static readout_t make_readout(lv_obj_t *parent, const lv_font_t *digit, const lv_font_t *text, int y,
+                              const cols_t *c)
+{
+    readout_t r;
+    r.num = make_label(parent, digit, COL_FG, "");
+    r.unit = make_label(parent, text, COL_FG, "");
+    lv_obj_set_style_text_align(r.num, LV_TEXT_ALIGN_RIGHT, 0);
+    lv_obj_set_style_text_align(r.unit, LV_TEXT_ALIGN_LEFT, 0);
+    readout_place(&r, digit, text, y, c);
+    return r;
+}
+
+static void readout_set(readout_t *r, const char *num, const char *unit)
+{
+    lv_obj_t *l[2] = {r->num, r->unit};
+    const char *t[2] = {num, unit};
+    for (int i = 0; i < 2; i++) {
+        if (strcmp(lv_label_get_text(l[i]), t[i]) != 0) {
+            lv_label_set_text(l[i], t[i]);
+        }
+    }
+}
+
+/* The value split the way the table wants it: "12.35" | "mA". */
+static void readout_value(readout_t *r, double value, const char *unit)
+{
+    char num[24], pre[4], sym[8], u[12];
+    dm_fmt_si_parts(num, sizeof num, pre, sizeof pre, sym, sizeof sym, value, unit);
+    snprintf(u, sizeof u, "%s%s", pre, sym);
+    readout_set(r, num, u);
+}
+
+static void readout_show(readout_t *r, bool on)
+{
+    lv_obj_t *l[2] = {r->num, r->unit};
+    for (int i = 0; i < 2; i++) {
+        lv_obj_set_hidden(l[i], !on);
+    }
+}
+
+static void readout_color(readout_t *r, uint32_t color)
+{
+    lv_obj_t *l[2] = {r->num, r->unit};
+    for (int i = 0; i < 2; i++) {
+        lv_obj_set_style_text_color(l[i], lv_color_hex(color), 0);
+    }
 }
 
 static lv_obj_t *make_box(lv_obj_t *parent, int x, int y, int w, int h)
@@ -302,6 +407,12 @@ static void build_menu(void)
     s_w.menu = make_screen();
     s_w.tile_uart = make_tile(s_w.menu, 12, "UART", COL_UART, &s_w.menu_uart_info, &s_w.tile_port_title);
     s_w.tile_power = make_tile(s_w.menu, 152, "POWER", COL_POWER, &s_w.menu_power_info, NULL);
+    /* U / I / P in the tile's own table (the same columns as the POWER screen, scaled to the box);
+     * the tile's info label stays for "INA228 error" only. */
+    for (int i = 0; i < TILE_ROWS; i++) {
+        s_w.tile_power_vals[i] = make_readout(s_w.tile_power, &s_dig20, &s_font20, 30 + 24 * i, &k_cols_tile);
+    }
+    lv_obj_set_hidden(s_w.menu_power_info, true);
     lv_label_set_recolor(s_w.menu_uart_info, true);
 
     /* The board in the XIAO socket (target.c) in a full-width bubble under the tiles: the chip,
@@ -862,15 +973,20 @@ static void build_power(void)
     s_w.power = make_screen();
     s_w.lbl_power_view = make_label(s_w.power, &s_font14, COL_POWER, "");
     lv_obj_align(s_w.lbl_power_view, LV_ALIGN_TOP_MID, 0, 8);
-    s_w.lbl_power_vals = make_label(s_w.power, &s_font48, COL_FG, "");
-    lv_obj_set_style_text_align(s_w.lbl_power_vals, LV_TEXT_ALIGN_CENTER, 0);
-    lv_obj_align(s_w.lbl_power_vals, LV_ALIGN_CENTER, 0, 0);
+    /* The readouts: up to four rows, placed by power_layout() when the view changes. */
+    for (int i = 0; i < POWER_ROWS; i++) {
+        s_w.pro[i] = make_readout(s_w.power, &s_dig48, &s_font48, 41 + 50 * i, &k_cols_power48);
+    }
+    s_w.lbl_power_err = make_label(s_w.power, &s_font28, COL_FG, "INA228\nerror");
+    lv_obj_set_style_text_align(s_w.lbl_power_err, LV_TEXT_ALIGN_CENTER, 0);
+    lv_obj_align(s_w.lbl_power_err, LV_ALIGN_CENTER, 0, 4);
+    lv_obj_set_hidden(s_w.lbl_power_err, true);
     s_w.lbl_power_status = make_label(s_w.power, &s_font14, COL_DIM, "");
     lv_obj_align(s_w.lbl_power_status, LV_ALIGN_BOTTOM_MID, 0, -8);
 
     s_w.lbl_stats_keys = make_label(s_w.power, &s_font20, COL_DIM, "U\nI\nI avg\nI max\nQ\nE\ntime");
     lv_obj_set_pos(s_w.lbl_stats_keys, 52, 34);
-    s_w.lbl_stats_vals = make_label(s_w.power, &s_font20, COL_FG, "");
+    s_w.lbl_stats_vals = make_label(s_w.power, &s_dig20, COL_FG, "");
     lv_obj_set_width(s_w.lbl_stats_vals, 150);
     lv_obj_set_style_text_align(s_w.lbl_stats_vals, LV_TEXT_ALIGN_RIGHT, 0);
     lv_obj_set_pos(s_w.lbl_stats_vals, DISP_HRES - 52 - 150, 34);
@@ -947,10 +1063,37 @@ static void update_graph(void)
     lv_label_set_text(s_w.lbl_graph_bottom, buf);
 }
 
+/* The rows of the power table per view: 48 px U / I / P, 28 px low-power rows (four), or the graph's
+ * two side-by-side pairs above the plot. Re-placed only when the wheel changes the view. */
+static void power_layout(int view)
+{
+    switch (view) {
+    case 1: /* low power: U, mA, µA, W */
+        for (int i = 0; i < POWER_ROWS; i++) {
+            readout_place(&s_w.pro[i], &s_dig28, &s_font28, 60 + 33 * i, &k_cols_power28);
+        }
+        break;
+    case DM_POWER_VIEW_GRAPH:
+        /* under the "POWER graph" title (font 14 at y 8), above the decade label at y 58 */
+        readout_place(&s_w.pro[0], &s_dig20, &s_font20, 26, &k_cols_graph_l);
+        readout_place(&s_w.pro[1], &s_dig20, &s_font20, 26, &k_cols_graph_r);
+        for (int i = 2; i < POWER_ROWS; i++) {
+            readout_show(&s_w.pro[i], false);
+        }
+        break;
+    default: /* U / I / P, and the statistics view (which hides the rows) */
+        for (int i = 0; i < POWER_ROWS; i++) {
+            readout_place(&s_w.pro[i], &s_dig48, &s_font48, 41 + 50 * i, &k_cols_power48);
+        }
+        break;
+    }
+}
+
 /* Live measurement values: the Power page (per view) and the tiles in the menu. Called every UI_TICK_MS. */
 static void update_power(bool force)
 {
     static int64_t last_us;
+    static int s_layout_view = -1;
     int64_t t = esp_timer_get_time();
     if (s_ui.page != DM_PAGE_POWER && s_ui.page != DM_PAGE_MENU) {
         return;
@@ -961,61 +1104,80 @@ static void update_power(bool force)
     last_us = t;
     power_snapshot_t p;
     power_get(&p);
-    char u[16], i[16], w[16], buf[192];
-
-    dm_fmt_si(u, sizeof u, p.disp_voltage_V, "V");
-    dm_fmt_si(i, sizeof i, p.disp_current_A, "A");
-    dm_fmt_si(w, sizeof w, p.disp_power_W, "W");
+    char buf[192];
 
     if (s_ui.page == DM_PAGE_MENU) {
-        snprintf(buf, sizeof buf, "%s\n%s\n%s", u, i, w);
-        lv_label_set_text(s_w.menu_power_info, p.ina_ok ? buf : "INA228\nerror");
+        if (p.ina_ok) {
+            readout_value(&s_w.tile_power_vals[0], p.disp_voltage_V, "V");
+            readout_value(&s_w.tile_power_vals[1], p.disp_current_A, "A");
+            readout_value(&s_w.tile_power_vals[2], p.disp_power_W, "W");
+        }
+        for (int i = 0; i < TILE_ROWS; i++) {
+            readout_show(&s_w.tile_power_vals[i], p.ina_ok);
+        }
+        lv_obj_set_hidden(s_w.menu_power_info, p.ina_ok);
         return;
     }
 
-    const lv_font_t *font = &s_font48;
+    if (s_layout_view != (int)s_ui.power_view) {
+        s_layout_view = (int)s_ui.power_view;
+        power_layout(s_layout_view); /* the view's rows: font, columns and y (the wheel changes the view) */
+    }
     bool graph = s_ui.power_view == DM_POWER_VIEW_GRAPH;
+    bool stats = s_ui.power_view == 2;
     lv_obj_set_hidden(s_w.graph, !graph);
     lv_obj_set_hidden(s_w.lbl_graph_top, !graph);
     lv_obj_set_hidden(s_w.lbl_graph_bottom, !graph);
-    switch (s_ui.power_view) {
-    case DM_POWER_VIEW_GRAPH:
-        font = &s_font28;
-        snprintf(buf, sizeof buf, "%s   %s", i, u);
-        break;
-    case 0:
-        snprintf(buf, sizeof buf, "%s\n%s\n%s", u, i, w);
-        break;
-    case 1: /* current in both mA and µA at fixed resolution (like stock, without the leading zeros) */
-        font = &s_font28;
-        snprintf(buf, sizeof buf, "%s\n%.3f mA\n%.1f µA\n%s", u, p.disp_current_A * 1e3, p.disp_current_A * 1e6, w);
-        break;
-    default: {
+    lv_obj_set_hidden(s_w.lbl_stats_keys, !stats);
+    lv_obj_set_hidden(s_w.lbl_stats_vals, !stats || !p.ina_ok);
+
+    /* One row per value; the columns never move, so a value that gains a digit only extends left. */
+    int rows = 0;
+    if (p.ina_ok && !stats) {
+        if (graph) { /* the current and the voltage side by side above the plot */
+            readout_value(&s_w.pro[0], p.disp_current_A, "A");
+            readout_value(&s_w.pro[1], p.disp_voltage_V, "V");
+            rows = 2;
+        } else if (s_ui.power_view == 1) { /* current in both mA and µA at fixed resolution (like stock) */
+            char n[24];
+            readout_value(&s_w.pro[0], p.disp_voltage_V, "V");
+            snprintf(n, sizeof n, "%.3f", p.disp_current_A * 1e3);
+            readout_set(&s_w.pro[1], n, "mA");
+            snprintf(n, sizeof n, "%.0f", p.disp_current_A * 1e6); /* the µA range is ±20 µA noisy: no decimals */
+            readout_set(&s_w.pro[2], n, "µA");
+            readout_value(&s_w.pro[3], p.disp_power_W, "W");
+            rows = POWER_ROWS;
+        } else {
+            readout_value(&s_w.pro[0], p.disp_voltage_V, "V");
+            readout_value(&s_w.pro[1], p.disp_current_A, "A");
+            readout_value(&s_w.pro[2], p.disp_power_W, "W");
+            rows = 3;
+        }
+    }
+    for (int i = 0; i < POWER_ROWS; i++) {
+        readout_show(&s_w.pro[i], i < rows);
+        readout_color(&s_w.pro[i], COL_FG);
+    }
+    if (rows && p.current_A > 1.0) { /* over 1 A in red (a short, an overload) */
+        readout_color(&s_w.pro[graph ? 0 : 1], 0xFF0000);
+        if (s_ui.power_view == 1) {
+            readout_color(&s_w.pro[2], 0xFF0000);
+        }
+    }
+    lv_obj_set_hidden(s_w.lbl_power_err, p.ina_ok);
+    if (stats) {
         /* Statistics: aligned table; "I avg" = charge / time, the number that matters for battery life. */
-        char mx[16], avg[16], q[16], e[16], t[12];
+        char u[16], i_b[16], mx[16], avg[16], q[16], e[16], t[12];
         bool any = p.stats.started;
+        dm_fmt_si(u, sizeof u, p.disp_voltage_V, "V");
+        dm_fmt_si(i_b, sizeof i_b, p.disp_current_A, "A");
         dm_fmt_si(mx, sizeof mx, any ? p.stats.max_A : 0, "A");
         dm_fmt_si(avg, sizeof avg, dm_stats_mean_A(&p.stats), "A");
         dm_fmt_si(q, sizeof q, p.stats.charge_Ah, "Ah");
         dm_fmt_si(e, sizeof e, p.stats.energy_Wh, "Wh");
         dm_fmt_hms(t, sizeof t, dm_stats_elapsed_s(&p.stats, p.now_us));
-        snprintf(buf, sizeof buf, "%s\n%s\n%s\n%s\n%s\n%s\n%s", u, i, avg, mx, q, e, t);
+        snprintf(buf, sizeof buf, "%s\n%s\n%s\n%s\n%s\n%s\n%s", u, i_b, avg, mx, q, e, t);
         lv_label_set_text(s_w.lbl_stats_vals, buf);
-        buf[0] = 0;
-        break;
-    }
-    }
-    bool stats = s_ui.power_view == 2;
-    lv_obj_set_hidden(s_w.lbl_stats_keys, !stats);
-    lv_obj_set_hidden(s_w.lbl_stats_vals, !stats || !p.ina_ok);
-    lv_obj_set_hidden(s_w.lbl_power_vals, stats && p.ina_ok);
-    lv_obj_set_style_text_font(s_w.lbl_power_vals, font, 0);
-    lv_obj_set_style_text_color(s_w.lbl_power_vals, lv_color_hex(p.current_A > 1.0 ? 0xFF0000 : COL_FG), 0);
-    lv_label_set_text(s_w.lbl_power_vals, p.ina_ok ? buf : "INA228\nerror");
-    if (graph) {
-        lv_obj_align(s_w.lbl_power_vals, LV_ALIGN_TOP_MID, 0, 24);
-    } else {
-        lv_obj_align(s_w.lbl_power_vals, LV_ALIGN_CENTER, 0, 4);
     }
     bool stuck = dm_range_stuck_hint(p.range, p.current_A);
     lv_obj_set_style_text_color(s_w.lbl_power_status, lv_color_hex(stuck ? COL_WARN : COL_DIM), 0);
@@ -1585,6 +1747,20 @@ static void ui_task(void *arg)
                     s_ui.port_sel = -1;
                     s_ui.port_view = DM_VIEW_DISPLAY;
                 }
+            } else if (v == UI_VIEW_PORT || v == UI_VIEW_SETTINGS) { /* dmctl view port|log|logic|settings */
+                int arg = s_req_tb;
+                s_ui.page = DM_PAGE_PORT;
+                s_ui.port_live = v == UI_VIEW_PORT;
+                s_ui.port_sel = -1;
+                if (v == UI_VIEW_PORT && arg >= 0 && arg < DM_PORT_VIEWS &&
+                    dm_ui_view_allowed(&s_ui, (dm_port_view_t)arg)) {
+                    s_ui.port_view = (dm_port_view_t)arg;
+                }
+                if (v == UI_VIEW_SETTINGS) {
+                    dm_port_row_t rows[DM_PORT_ROWS_MAX];
+                    int n = dm_ui_port_rows(&s_ui, rows);
+                    s_ui.port_sel = arg >= 0 && arg < n ? arg : 0;
+                }
             } else if (v == UI_VIEW_BOARD || v == UI_VIEW_PINS) {
                 s_ui.page = DM_PAGE_BOARD;
                 s_ui.board_view = v == UI_VIEW_PINS ? DM_BOARD_VIEW_PINS : 0;
@@ -1604,6 +1780,22 @@ static void ui_task(void *arg)
             lvgl_port_lock(0);
             render();
             update_power(true);
+            lvgl_port_unlock();
+        }
+        /* The board started sending display frames, or text again (dm_rxsense): the port's
+         * view follows by itself, once per change; a view picked by hand afterwards stays. */
+        static int auto_prev_view = -1; /* the view before an automatic switch to the display */
+        int sense = bridge_sense_take();
+        if (sense && s_ui.port_mode == DM_PORT_UART) {
+            if (sense == DM_SENSE_DISPLAY && s_ui.port_view != DM_VIEW_DISPLAY) {
+                auto_prev_view = s_ui.port_view;
+                s_ui.port_view = DM_VIEW_DISPLAY;
+            } else if (sense == DM_SENSE_TEXT && s_ui.port_view == DM_VIEW_DISPLAY && auto_prev_view >= 0) {
+                s_ui.port_view = (dm_port_view_t)auto_prev_view;
+                auto_prev_view = -1;
+            }
+            lvgl_port_lock(0);
+            render();
             lvgl_port_unlock();
         }
         /* The target may have been changed by a remote command (dmctl). */

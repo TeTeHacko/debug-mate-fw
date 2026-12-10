@@ -85,7 +85,7 @@ The display view's frames in the Web UI (`dmctl web`), the PC's keys to the boar
 
 1. [Back up](#before-you-flash-anything) the stock firmware and [install a release](#install-a-release).
 2. Install the host tools: [uv](https://docs.astral.sh/uv/), then `tools/install-agent.sh` (puts
-   `dmctl` on your PATH; optional) — or call `tools/dmctl.py` directly.
+   `dmctl` on your PATH with its bash tab completion; optional) — or call `tools/dmctl.py` directly.
 3. Plug in a board and look:
 
 ```bash
