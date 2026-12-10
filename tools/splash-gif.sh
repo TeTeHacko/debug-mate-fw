@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # tools/splash-gif.sh — the animated boot splash from its frames: splash.gif of each release (the
-# release workflow), which the README shows as releases/latest/download/splash.gif.
+# release workflow), which the README shows as releases/download/latest/splash.gif.
 #
 #   tools/splash-gif.sh FRAMES_DIR OUT.gif
 #

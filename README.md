@@ -40,40 +40,40 @@ The wheel browses at the current level, a click acts or goes deeper, a long pres
 
 <table>
 <tr>
-<td width="296" valign="top"><img src="https://github.com/TeTeHacko/debug-mate-fw/releases/latest/download/splash.gif" alt="boot splash" width="296"><br>Boot splash (<code>dmctl view splash</code>)</td>
-<td width="296" valign="top"><img src="docs/img/menu.png" alt="menu" width="296"><br>Menu: port (mode in the title), power, the board in the socket; along the bottom <a href="docs/USAGE.md#what-the-pictograms-at-the-bottom-of-the-menu-mean">what the PC does</a></td>
+<td width="296" valign="top"><img src="https://git.rfa.cz/tth-pub/debug-mate-fw/releases/download/latest/splash.gif" alt="boot splash" width="296"><br>Boot splash (<code>dmctl view splash</code>)</td>
+<td width="296" valign="top"><img src="https://git.rfa.cz/tth-pub/debug-mate-fw/releases/download/latest/screen-menu.png" alt="menu" width="296"><br>Menu: port (mode in the title), power, the board in the socket; along the bottom <a href="docs/USAGE.md#what-the-pictograms-at-the-bottom-of-the-menu-mean">what the PC does</a></td>
 </tr>
 <tr>
-<td width="296" valign="top"><img src="docs/img/port-uart.png" alt="UART live view" width="296"><br>Port, UART: the target's log</td>
-<td width="296" valign="top"><img src="docs/img/port-uart-settings.png" alt="UART settings" width="296"><br>Port settings (click; rows follow the mode)</td>
+<td width="296" valign="top"><img src="https://git.rfa.cz/tth-pub/debug-mate-fw/releases/download/latest/screen-port-uart.png" alt="UART live view" width="296"><br>Port, UART: the target's log</td>
+<td width="296" valign="top"><img src="https://git.rfa.cz/tth-pub/debug-mate-fw/releases/download/latest/screen-port-uart-settings.png" alt="UART settings" width="296"><br>Port settings (click; rows follow the mode)</td>
 </tr>
 <tr>
-<td width="296" valign="top"><img src="docs/img/port-i2c-device.png" alt="I2C" width="296"><br>I2C sniff / device: one line per transaction</td>
-<td width="296" valign="top"><img src="docs/img/port-i2c-settings.png" alt="I2C settings" width="296"><br>I2C on XIAO: sniff or a simulated sensor</td>
+<td width="296" valign="top"><img src="https://git.rfa.cz/tth-pub/debug-mate-fw/releases/download/latest/screen-port-i2c-device.png" alt="I2C" width="296"><br>I2C sniff / device: one line per transaction</td>
+<td width="296" valign="top"><img src="https://git.rfa.cz/tth-pub/debug-mate-fw/releases/download/latest/screen-port-i2c-settings.png" alt="I2C settings" width="296"><br>I2C on XIAO: sniff or a simulated sensor</td>
 </tr>
 <tr>
-<td width="296" valign="top"><img src="docs/img/port-i2c-devices.png" alt="I2C devices" width="296"><br>I2C sniff, devices: every device on the bus with its decoded values</td>
-<td width="296" valign="top"><img src="docs/img/port-i2c-logic.png" alt="logic view" width="296"><br>Logic view: both pins live, the newest transactions with their meaning</td>
+<td width="296" valign="top"><img src="https://git.rfa.cz/tth-pub/debug-mate-fw/releases/download/latest/screen-port-i2c-devices.png" alt="I2C devices" width="296"><br>I2C sniff, devices: every device on the bus with its decoded values</td>
+<td width="296" valign="top"><img src="https://git.rfa.cz/tth-pub/debug-mate-fw/releases/download/latest/screen-port-i2c-logic.png" alt="logic view" width="296"><br>Logic view: both pins live, the newest transactions with their meaning</td>
 </tr>
 <tr>
-<td width="296" valign="top"><img src="docs/img/port-i2c-view.png" alt="View setting" width="296"><br>View: the mode's own view, the log or logic</td>
-<td width="296" valign="top"><img src="docs/img/port-io.png" alt="IO" width="296"><br>IO levels: level, frequency, edges</td>
+<td width="296" valign="top"><img src="https://git.rfa.cz/tth-pub/debug-mate-fw/releases/download/latest/screen-port-i2c-view.png" alt="View setting" width="296"><br>View: the mode's own view, the log or logic</td>
+<td width="296" valign="top"><img src="https://git.rfa.cz/tth-pub/debug-mate-fw/releases/download/latest/screen-port-io.png" alt="IO" width="296"><br>IO levels: level, frequency, edges</td>
 </tr>
 <tr>
 <td width="296" valign="top"><img src="docs/img/port-display.png" alt="display view" width="296"><br>Display view: the board's own picture (Doom on a XIAO ESP32-S3, 320×200 at 5 Mbaud)</td>
-<td width="296" valign="top"><img src="docs/img/port-display-settings.png" alt="display settings" width="296"><br>Its settings: Fit fill / inside, View</td>
+<td width="296" valign="top"><img src="https://git.rfa.cz/tth-pub/debug-mate-fw/releases/download/latest/screen-port-display-settings.png" alt="display settings" width="296"><br>Its settings: Fit fill / inside, View</td>
 </tr>
 <tr>
-<td width="296" valign="top"><img src="docs/img/power-u.png" alt="U I P" width="296"><br>Power: U / I / P</td>
-<td width="296" valign="top"><img src="docs/img/power-low.png" alt="low power" width="296"><br>Low power view</td>
+<td width="296" valign="top"><img src="https://git.rfa.cz/tth-pub/debug-mate-fw/releases/download/latest/screen-power-u.png" alt="U I P" width="296"><br>Power: U / I / P</td>
+<td width="296" valign="top"><img src="https://git.rfa.cz/tth-pub/debug-mate-fw/releases/download/latest/screen-power-low.png" alt="low power" width="296"><br>Low power view</td>
 </tr>
 <tr>
-<td width="296" valign="top"><img src="docs/img/power-stats.png" alt="statistics" width="296"><br>Statistics of the session</td>
-<td width="296" valign="top"><img src="docs/img/power-graph.png" alt="graph" width="296"><br>Current graph (log), click = time base</td>
+<td width="296" valign="top"><img src="https://git.rfa.cz/tth-pub/debug-mate-fw/releases/download/latest/screen-power-stats.png" alt="statistics" width="296"><br>Statistics of the session</td>
+<td width="296" valign="top"><img src="https://git.rfa.cz/tth-pub/debug-mate-fw/releases/download/latest/screen-power-graph.png" alt="graph" width="296"><br>Current graph (log), click = time base</td>
 </tr>
 <tr>
-<td width="296" valign="top"><img src="docs/img/board.png" alt="board" width="296"><br>Board: chip, firmware, bootloader (SWD)</td>
-<td width="296" valign="top"><img src="docs/img/pins.png" alt="pins" width="296"><br>Pins of a XIAO nRF52840 as it sits in the Mate</td>
+<td width="296" valign="top"><img src="https://git.rfa.cz/tth-pub/debug-mate-fw/releases/download/latest/screen-board.png" alt="board" width="296"><br>Board: chip, firmware, bootloader (SWD)</td>
+<td width="296" valign="top"><img src="https://git.rfa.cz/tth-pub/debug-mate-fw/releases/download/latest/screen-pins.png" alt="pins" width="296"><br>Pins of a XIAO nRF52840 as it sits in the Mate</td>
 </tr>
 </table>
 
