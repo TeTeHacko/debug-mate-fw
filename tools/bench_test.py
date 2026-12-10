@@ -37,7 +37,8 @@ Parts (each PASS / FAIL with what it saw; the exit code is the number of failure
                  socket instead of the nRF52840: no TARGET_DEVICEID, no SWD) the display protocol at
                  5 Mbaud through the Mate's open CDC port: 60 s bursty (rate 350000), 60 s continuous;
                  after the first third no lost frame, <= 2 decode errors, >= 95 % of the sender's B/s,
-                 no UART RX FIFO overflow where the firmware reports it (a DIAG reply over 8 bytes)
+                 no UART RX FIFO overflow where the firmware reports it (a DIAG reply over 8 bytes);
+                 leaves sender and Mate at 921600 Bd (then "hello": a whole frame at once)
   web            dmctl web: /api/status, /api/update, setting the emulated device
   ota            the build (build/debug-mate-fw.bin) over USB twice; a corrupted image and a
                  merged one refused, the Mate still runs
@@ -790,6 +791,23 @@ def d5m_sync(ser: Any, dd: Any) -> None:
     )
 
 
+def d5m_restore(ser: Any, dd: Any, dev: Any) -> None:
+    """Leave the sender and the Mate on the same rate, 921600 (the sender's boot rate; the Mate
+    follows the sender, not its previous rate): the sender is told "baud 921600" at the rate it
+    runs at, the port and the Mate's UART follow, then "hello" brings its mode and a whole frame
+    so a display view shows a picture at once (in rows mode it sends only changes)."""
+    for cmd in ("rate 0", "mode rows", "baud 921600"):
+        ser.write(dd.command(cmd))
+    ser.flush()
+    time.sleep(0.3)
+    dd.set_baud(ser, 921600)
+    with contextlib.suppress(*dm.LINK_ERRORS):
+        dev.ctrl_transfer(dm.REQ_OUT, dm.SET_BAUD, 921600 & 0xFFFF, 921600 >> 16)
+    time.sleep(0.5)
+    ser.write(dd.command("hello"))
+    ser.flush()
+
+
 def t_display5m(b: Bench, a: argparse.Namespace) -> str:
     dm.board_info(b.dev, probe=True)
     time.sleep(0.5)
@@ -805,7 +823,6 @@ def t_display5m(b: Bench, a: argparse.Namespace) -> str:
         f"an SWD target answers in the socket, not the display-sender: {info}",
     )
     dd = dm.dmdisplay_module()
-    prev = dm.status_baud(b.dev)
     b.uart(921600)
     try:
         ser = dd.open_port(dd.mate_port(b.serial), 921600)
@@ -839,13 +856,8 @@ def t_display5m(b: Bench, a: argparse.Namespace) -> str:
             problems += [f"rate {rate}: {x}" for x in d5m_problems(r, diag, rate)]
     finally:
         with contextlib.suppress(Exception):
-            for cmd in ("rate 0", "mode rows", "baud 921600"):
-                ser.write(dd.command(cmd))
-            ser.flush()
-            time.sleep(0.3)
+            d5m_restore(ser, dd, b.dev)
         ser.close()
-        with contextlib.suppress(*dm.LINK_ERRORS):
-            b.dev.ctrl_transfer(dm.REQ_OUT, dm.SET_BAUD, prev & 0xFFFF, prev >> 16)
     check(not problems, "; ".join(problems) + " | " + " | ".join(lines))
     return " | ".join(lines)
 

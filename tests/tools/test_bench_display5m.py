@@ -151,6 +151,47 @@ class Rate(unittest.TestCase):
             bt.d5m_set_rate(self.Ser(3), dd, 350000)
 
 
+class Restore(unittest.TestCase):
+    class Ser:
+        def __init__(self, log: list[str]) -> None:
+            self.log = log
+
+        def write(self, data: bytes) -> None:
+            self.log.append(data.strip(b"\0\r\n").decode())
+
+        def flush(self) -> None: ...
+
+    class Dev:
+        def __init__(self, log: list[str]) -> None:
+            self.log = log
+
+        def ctrl_transfer(
+            self, _t: int, _r: int, lo: int, hi: int, *_a: object
+        ) -> bytes:
+            self.log.append(f"mate {hi << 16 | lo}")
+            return b""
+
+    def test_sender_then_mate_at_921600_then_hello(self) -> None:
+        log: list[str] = []
+        orig = dd.set_baud
+        dd.set_baud = lambda _s, baud: log.append(f"port {baud}")
+        try:
+            bt.d5m_restore(self.Ser(log), dd, self.Dev(log))
+        finally:
+            dd.set_baud = orig
+        self.assertEqual(
+            log,
+            [
+                "rate 0",
+                "mode rows",
+                "baud 921600",
+                "port 921600",
+                "mate 921600",
+                "hello",
+            ],
+        )
+
+
 class Board(unittest.TestCase):
     def test_only_an_swd_target_is_refused(self) -> None:
         # present=0: the sender is powered from its own USB and draws nothing through the Mate
