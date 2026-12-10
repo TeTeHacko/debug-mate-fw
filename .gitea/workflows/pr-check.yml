@@ -87,6 +87,8 @@ jobs:
         run: uv run --no-project --with-requirements tools/screens.py python -m unittest discover -v -s tests/tools -p test_screens.py
       - name: dmdisplay tests (display protocol, picture, keys, the demo in a pty)
         run: uv run --no-project --with-requirements tools/dmdisplay.py python -m unittest discover -v -s tests/tools -p test_dmdisplay.py
+      - name: bench display5m tests (capture, decode and criteria against fake input)
+        run: uv run --no-project --with-requirements tools/bench_test.py python -m unittest discover -v -s tests/tools -p test_bench_display5m.py
 
   firmware:
     runs-on: ubuntu-latest
