@@ -5,12 +5,28 @@
 //! and writes (OTA, settings) run with interrupts disabled for up to ~45 ms per sector, so an
 //! interrupt-driven RX (the C firmware's IRAM ISR) would lose data once the 128-byte FIFO fills
 //! (1.4 ms at 921600 Bd); the DMA keeps filling the ring without the CPU. 32 KB covers a sector
-//! erase at 5 Mbaud (~23 KB). A task drains the ring every millisecond into the monitor, the
-//! scrollback (PSRAM) or the display view, and a pipe to the CDC port, which a task of its own sends
-//! (the RX side never waits for the host: what it does not take in time is dropped). If the ring
-//! ever fills, the DMA stops, the task counts an overrun and restarts it; if UHCI stops taking the
-//! UART's bytes without any stop flag (seen at 5 Mbaud), a full RX FIFO with nothing arriving
-//! restarts it too.
+//! erase at 5 Mbaud (~23 KB).
+//!
+//! The ring is circular (`rxring.rs`), [`RX_DESCS`] = 256 descriptors of 128 B. Found on HW: esp-hal's
+//! stream buffer is a linear chain the CPU re-extends, and under bursty traffic (an idle EOF closes
+//! a descriptor at every pause) the DMA ran off its NULL end and stopped silently, the UART FIFO
+//! overflowing; and a few large descriptors were eaten by small transfers, each EOF using up a
+//! whole one. A task drains *everything* the DMA closed on every turn (1 ms) into the monitor, the
+//! scrollback (PSRAM) or the display view, and into [`CDC_OUT`]; the RX side never waits for the
+//! host: what the pipe cannot take is dropped and counted. If the ring truly fills, the DMA stops
+//! at the owner check, the task counts an overrun and restarts it; if UHCI stops taking the UART's
+//! bytes without any stop flag, a full RX FIFO with nothing arriving restarts it too (the stall
+//! detector, a safety net: 0 restarts in the bursty and continuous 5 Mbaud tests).
+//!
+//! To the host, [`cdc_task`] sends [`CDC_OUT`] as a two-buffer pipeline of up to 2 KB transfers (one
+//! fills while the other is in flight; an idle pipe gathers for 2 ms first), the driver refilling
+//! the endpoint's FIFO during a transfer. [`try_write_all`] writes the pipe completely: embassy's
+//! `Pipe::try_write` stops at the end of its ring and drops the rest (found on HW). A closing port
+//! ends a write that waits for the host. Result: 245 / 392 / 489 KiB/s at 250 / 400 / 500 KB/s in,
+//! no decode errors, as the C firmware.
+//!
+//! `DIAG` (`usb.rs`, tools/rxdiag.py): "RXD1" UART events and decoder counters, "CDC1" transfers /
+//! bytes / gathers, "HST1" pipe-full drop events and the largest pipe fill.
 //!
 //! Auto-baud: RMT RX on the same RX pin (the GPIO matrix feeds both) captures pulse widths at 25 ns
 //! while the target talks; `dm_core::uartlog::autobaud_from_pulses` finds the bit time (the UART's
@@ -25,6 +41,7 @@
 //! reboots into the ROM bootloader (`dm_core::bridge::Touch`).
 
 use core::cell::RefCell;
+use core::pin::pin;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use core::sync::atomic::AtomicU8;
@@ -38,7 +55,6 @@ use embassy_sync::signal::Signal;
 use embassy_time::{Duration, Instant, Timer, with_timeout};
 use embassy_usb::class::cdc_acm::{ControlChanged, Receiver, Sender};
 use esp_hal::Async;
-use esp_hal::dma::DmaRxStreamBuf;
 use esp_hal::gpio::{Input, InputConfig, Level, Output, OutputConfig, Pull};
 use esp_hal::peripherals::{DMA_CH0, GPIO43, GPIO44, GPIO48, RMT, UART1, UHCI0};
 use esp_hal::rmt::{Channel, PulseCode, Rmt, Rx, RxChannelConfig, RxChannelCreator};
@@ -47,21 +63,25 @@ use esp_hal::uart::uhci::{Uhci, UhciDmaRxTransfer, UhciRx};
 use esp_hal::uart::{ClockSource, Config, Uart, UartTx};
 use static_cell::StaticCell;
 
+use crate::rxring::CircRxBuf;
 use crate::usb::{REBOOT, UsbDriver};
 
 /// The DMA ring for received bytes (internal RAM).
 const RX_RING: usize = 32 * 1024;
-/// Bytes per DMA descriptor. Data becomes visible to the CPU only when the DMA closes a descriptor
-/// — full, or at an EOF, which UHCI raises when the RX line goes idle (the UART's RX timeout). An
-/// EOF closes the descriptor however little it holds, so small descriptors (64 × 512 B) keep a
-/// chatty target's short bursts from eating the ring 4 KB at a time.
-const RX_CHUNK: usize = 512;
+/// DMA descriptors over [`RX_RING`] (12 B each, internal RAM; at most 4095 B of buffer per
+/// descriptor). Data becomes visible to the CPU only when the DMA closes a descriptor — full, or at
+/// an EOF, which UHCI raises when the RX line goes idle (the UART's RX timeout). An EOF closes the
+/// descriptor however little it holds, so many small descriptors keep a chatty target's short
+/// bursts from using the ring up in descriptor count long before in bytes.
+const RX_DESCS: usize = 256;
+/// Bytes per DMA descriptor.
+const RX_CHUNK: usize = RX_RING / RX_DESCS;
 /// Scrollback lines in PSRAM (× 104 B ≈ 2 MB), as the C firmware.
 const SB_LINES: usize = 20_000;
 /// Host → target bytes waiting for the UART.
 const TX_PIPE: usize = 1024;
 /// Target → host bytes waiting for the CDC port (~65 ms at 5 Mbaud): a board's bursts above what
-/// the host takes (~280 KB/s) wait here.
+/// the host takes wait here, and so does a host that pauses reading (a script decoding).
 const CDC_PIPE: usize = 32 * 1024;
 /// Full-speed CDC packet.
 const PACKET: usize = 64;
@@ -69,6 +89,9 @@ const PACKET: usize = 64;
 pub const CDC_FIFO_WORDS: u16 = 80;
 /// … refilled during transfers of up to this many bytes.
 const CDC_XFER: usize = 2048;
+/// A CDC transfer is held back this long after its first byte to collect more (bursty senders
+/// otherwise cost one transfer — about a USB frame behind a hub — per few hundred bytes).
+const CDC_GATHER: Duration = Duration::from_millis(2);
 /// Auto-baud: enough pulses for a stable average (~10 text characters) …
 const AB_PULSES: usize = 600;
 /// … within this time.
@@ -105,14 +128,35 @@ static BAUD_REQ: Signal<CriticalSectionRawMutex, u32> = Signal::new();
 static BAUD: AtomicU32 = AtomicU32::new(0);
 static GROVE: AtomicBool = AtomicBool::new(true);
 static OPEN: AtomicBool = AtomicBool::new(false);
+/// Signalled when the host closes the port (DTR false): ends the CDC write waiting for the host.
+static CDC_CLOSED: Signal<CriticalSectionRawMutex, ()> = Signal::new();
 static RX_BYTES: AtomicU32 = AtomicU32::new(0);
 static TX_BYTES: AtomicU32 = AtomicU32::new(0);
 static OVERRUNS: AtomicU32 = AtomicU32::new(0);
+/// CDC task diagnostics (`DIAG`, "CDC1"): transfers started, bytes in them, the longest
+/// `write_packet` (µs), gathers that ended by [`CDC_GATHER`]'s timeout and by a full buffer.
+static CDC_XFERS: AtomicU32 = AtomicU32::new(0);
+static CDC_XFER_BYTES: AtomicU32 = AtomicU32::new(0);
+static CDC_WRITE_MAX_US: AtomicU32 = AtomicU32::new(0);
+static CDC_GATHER_TIMEOUTS: AtomicU32 = AtomicU32::new(0);
+static CDC_GATHER_FULL: AtomicU32 = AtomicU32::new(0);
+/// Pipe-full drop events (`DIAG`, "HST1": writes into [`CDC_OUT`] that could not take everything)
+/// and the largest fill the CDC task saw.
+static CDC_DROP_EVENTS: AtomicU32 = AtomicU32::new(0);
+static CDC_FILL_MAX: AtomicU32 = AtomicU32::new(0);
 /// RX task diagnostics (`DIAG`): loop turns.
 static RX_TURNS: AtomicU32 = AtomicU32::new(0);
-/// Received bytes the CDC port dropped: the host did not take them in time (`DIAG`).
+/// UART1 line events the RX task counted from `INT_RAW` (`DIAG`): RX FIFO overflow (bytes lost
+/// before the DMA took them), framing errors, parity errors, glitches on the line.
+static UART_EVENTS: [AtomicU32; 4] = [const { AtomicU32::new(0) }; 4];
+/// The longest RX task turn that had data, µs since boot (`DIAG`): what the decoder takes from
+/// the ring's draining.
+static RX_TURN_MAX_US: AtomicU32 = AtomicU32::new(0);
+/// Received bytes dropped because [`CDC_OUT`] was full: the host did not take them (`DIAG`).
 static CDC_DROPS: AtomicU32 = AtomicU32::new(0);
-/// CDC writes that failed (the endpoint disabled or the transfer too long), not timed out (`DIAG`).
+/// Bytes the CDC task discarded because the port closed (or was not open) or its write failed (`DIAG`).
+static CDC_CLOSE_DROPS: AtomicU32 = AtomicU32::new(0);
+/// CDC writes that failed (the endpoint disabled, e.g. a USB reset or unplug) (`DIAG`).
 static CDC_ERRS: AtomicU32 = AtomicU32::new(0);
 /// Received bytes on their way to the CDC port. The RX task only puts them here (what does not
 /// fit is dropped); the CDC task sends them: the DMA ring and the display view never wait for the
@@ -170,10 +214,26 @@ pub fn baud() -> u32 {
 
 /// Bytes to the target (EP0 `UART_TX`); false when they do not fit right now.
 pub fn write(data: &[u8]) -> bool {
-    if TX.free_capacity() < data.len() {
-        return false;
+    // One critical section: the capacity check and the writes cannot interleave with the CDC
+    // side's `write_all` into the same pipe, so what was promised to fit does fit.
+    critical_section::with(|_| {
+        TX.free_capacity() >= data.len() && try_write_all(&TX, data) == data.len()
+    })
+}
+
+/// Writes as much of `data` into `pipe` as fits right now and returns how many bytes it took.
+/// `Pipe::try_write` copies only up to the end of its internal ring and returns a short count when
+/// a write wraps (the pipe is not full then), so it is repeated while it makes progress — found on
+/// HW: every wrap of the CDC pipe dropped the tail of a chunk.
+fn try_write_all<const N: usize>(pipe: &Pipe<CriticalSectionRawMutex, N>, data: &[u8]) -> usize {
+    let mut off = 0;
+    while off < data.len() {
+        match pipe.try_write(&data[off..]) {
+            Ok(k) if k > 0 => off += k,
+            _ => break,
+        }
     }
-    TX.try_write(data).is_ok_and(|n| n == data.len())
+    off
 }
 
 /// `(rx bytes, tx bytes, host port open)` for `GET_STATUS`.
@@ -225,8 +285,13 @@ pub fn sense_take() -> Option<dm_core::rxsense::Event> {
     }
 }
 
+/// Bytes the CDC task discarded: the port closed, or its write failed (`DIAG`).
+pub fn cdc_close_drops() -> u32 {
+    CDC_CLOSE_DROPS.load(Ordering::Relaxed)
+}
+
 /// RX diagnostics for `DIAG`: RX DMA restarts (an overrun, or a line error), RX task turns, CDC
-/// bytes dropped (the host did not take them in time), CDC writes that failed.
+/// bytes dropped (the pipe was full: the host did not take them), CDC writes that failed.
 pub fn rx_diag() -> [u32; 4] {
     [
         OVERRUNS.load(Ordering::Relaxed),
@@ -234,6 +299,36 @@ pub fn rx_diag() -> [u32; 4] {
         CDC_DROPS.load(Ordering::Relaxed),
         CDC_ERRS.load(Ordering::Relaxed),
     ]
+}
+
+/// UART line events for `DIAG`: RX FIFO overflows, framing errors, parity errors, glitches.
+pub fn uart_events() -> [u32; 4] {
+    core::array::from_fn(|i| UART_EVENTS[i].load(Ordering::Relaxed))
+}
+
+/// CDC transfer statistics for `DIAG`: transfers, bytes, longest `write_packet` (µs), gathers ended
+/// by the timeout, gathers ended by a full buffer.
+pub fn cdc_diag() -> [u32; 5] {
+    [
+        CDC_XFERS.load(Ordering::Relaxed),
+        CDC_XFER_BYTES.load(Ordering::Relaxed),
+        CDC_WRITE_MAX_US.load(Ordering::Relaxed),
+        CDC_GATHER_TIMEOUTS.load(Ordering::Relaxed),
+        CDC_GATHER_FULL.load(Ordering::Relaxed),
+    ]
+}
+
+/// CDC pipe diagnostics for `DIAG` ("HST1"): pipe-full drop events, the largest pipe fill seen.
+pub fn cdc_pipe() -> [u32; 2] {
+    [
+        CDC_DROP_EVENTS.load(Ordering::Relaxed),
+        CDC_FILL_MAX.load(Ordering::Relaxed),
+    ]
+}
+
+/// The longest RX task turn with data (µs) for `DIAG`.
+pub fn rx_turn_max_us() -> u32 {
+    RX_TURN_MAX_US.load(Ordering::Relaxed)
 }
 
 /// The last RX stall for `DIAG`: stalls, then UART `STATUS`, `INT_RAW`, GDMA `IN_STATE`,
@@ -363,7 +458,7 @@ pub fn start(
         .modify(|_, w| w.uart_idle_eof_en().set_bit());
     let (rx, tx) = uhci.split();
     // Static, DMA-aligned, in internal RAM.
-    let ring = esp_hal::dma_rx_stream_buffer!(RX_RING, RX_CHUNK);
+    let ring = CircRxBuf::new(esp_hal::dma_rx_stream_buffer!(RX_RING, RX_CHUNK));
 
     let (receiver, control) = cdc;
     spawner.spawn(rx_task(rx, ring).expect("spawned once"));
@@ -473,7 +568,7 @@ fn uart_config(baud: u32) -> Config {
 /// Target → host: drains the DMA ring into the monitor, the scrollback (or the display view) and
 /// [`CDC_OUT`].
 #[embassy_executor::task]
-async fn rx_task(rx: UhciRx<'static, Async>, ring: DmaRxStreamBuf) -> ! {
+async fn rx_task(rx: UhciRx<'static, Async>, ring: CircRxBuf) -> ! {
     let mut transfer = start_rx(rx, ring);
     let mut buf = [0u8; 2048];
     // The DMA stops only when every descriptor is full (an EOF just closes one and it moves on):
@@ -494,8 +589,10 @@ async fn rx_task(rx: UhciRx<'static, Async>, ring: DmaRxStreamBuf) -> ! {
         }
         RX_TURNS.fetch_add(1, Ordering::Relaxed);
         let avail = transfer.available_bytes();
+        count_uart_events();
+        let turn_start = embassy_time::Instant::now();
         near_full |= avail + 2 * RX_CHUNK >= RX_RING;
-        let n = transfer.pop(&mut buf);
+        let mut n = transfer.pop(&mut buf);
         if n == 0 {
             // The DMA stopped: every descriptor full (an overrun) or a line error ended the
             // transfer (framing errors at a baud change — found on HW). `is_done()` is no guide:
@@ -513,41 +610,72 @@ async fn rx_task(rx: UhciRx<'static, Async>, ring: DmaRxStreamBuf) -> ! {
             continue;
         }
         fifo_turns = 0;
-        let data = &buf[..n];
-        RX_BYTES.fetch_add(n as u32, Ordering::Relaxed);
-        let now_ms = embassy_time::Instant::now().as_millis() as u32;
-        if AB_SAME.swap(false, Ordering::Relaxed) {
-            sense.holdoff(now_ms, 60_000); // a binary protocol at the right rate: leave it
-        }
-        match sense.feed(data, now_ms) {
-            Some(dm_core::rxsense::Event::Garbage)
-                if AB_STATE.load(Ordering::Relaxed) != AbState::Running as u8 =>
-            {
-                AB_AUTO_FROM.store(BAUD.load(Ordering::Relaxed), Ordering::Relaxed);
-                autobaud_start();
+        // Drain everything the DMA has closed, chunk by chunk, so a burst of small descriptors does
+        // not wait one turn per 2 KB while the ring fills.
+        while n > 0 {
+            let data = &buf[..n];
+            RX_BYTES.fetch_add(n as u32, Ordering::Relaxed);
+            let now_ms = embassy_time::Instant::now().as_millis() as u32;
+            if AB_SAME.swap(false, Ordering::Relaxed) {
+                sense.holdoff(now_ms, 60_000); // a binary protocol at the right rate: leave it
             }
-            Some(dm_core::rxsense::Event::Display) => SENSE_EV.store(1, Ordering::Relaxed),
-            Some(dm_core::rxsense::Event::Text) => SENSE_EV.store(2, Ordering::Relaxed),
-            _ => {}
-        }
-        if crate::dispview::active() {
-            // Frames, not text: the scrollback would fill with noise.
-            crate::dispview::feed(data).await;
-        } else {
-            LOG.lock(|l| {
-                let mut l = l.borrow_mut();
-                l.monitor.append(data);
-                if let Some(sb) = l.scrollback.as_mut() {
-                    sb.feed(data, now_ms);
+            match sense.feed(data, now_ms) {
+                Some(dm_core::rxsense::Event::Garbage)
+                    if AB_STATE.load(Ordering::Relaxed) != AbState::Running as u8 =>
+                {
+                    AB_AUTO_FROM.store(BAUD.load(Ordering::Relaxed), Ordering::Relaxed);
+                    autobaud_start();
                 }
-            });
-        }
-        if OPEN.load(Ordering::Relaxed) {
-            let k = CDC_OUT.try_write(data).unwrap_or(0);
-            if k < n {
-                CDC_DROPS.fetch_add((n - k) as u32, Ordering::Relaxed);
+                Some(dm_core::rxsense::Event::Display) => SENSE_EV.store(1, Ordering::Relaxed),
+                Some(dm_core::rxsense::Event::Text) => SENSE_EV.store(2, Ordering::Relaxed),
+                _ => {}
             }
+            if crate::dispview::active() {
+                // Frames, not text: the scrollback would fill with noise.
+                crate::dispview::feed(data).await;
+            } else {
+                LOG.lock(|l| {
+                    let mut l = l.borrow_mut();
+                    l.monitor.append(data);
+                    if let Some(sb) = l.scrollback.as_mut() {
+                        sb.feed(data, now_ms);
+                    }
+                });
+            }
+            if OPEN.load(Ordering::Relaxed) {
+                let k = try_write_all(&CDC_OUT, data);
+                if k < n {
+                    CDC_DROPS.fetch_add((n - k) as u32, Ordering::Relaxed);
+                    CDC_DROP_EVENTS.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            n = transfer.pop(&mut buf);
         }
+        RX_TURN_MAX_US.fetch_max(turn_start.elapsed().as_micros() as u32, Ordering::Relaxed);
+    }
+}
+
+/// Counts the UART's RX FIFO overflow, framing, parity and glitch events (`INT_RAW`) for `DIAG` and
+/// clears exactly those bits — the others (UHCI, esp-hal) stay as they are.
+fn count_uart_events() {
+    let uart = esp_hal::peripherals::UART1::regs();
+    let raw = uart.int_raw().read();
+    let hit = [
+        raw.rxfifo_ovf().bit(),
+        raw.frm_err().bit(),
+        raw.parity_err().bit(),
+        raw.glitch_det().bit(),
+    ];
+    if hit.iter().any(|&h| h) {
+        for (c, _) in UART_EVENTS.iter().zip(hit).filter(|(_, h)| *h) {
+            c.fetch_add(1, Ordering::Relaxed);
+        }
+        uart.int_clr().write(|w| {
+            w.rxfifo_ovf().bit(hit[0]);
+            w.frm_err().bit(hit[1]);
+            w.parity_err().bit(hit[2]);
+            w.glitch_det().bit(hit[3])
+        });
     }
 }
 
@@ -560,41 +688,136 @@ pub struct CdcTx(pub Sender<'static, UsbDriver>);
 // (multi-core safe on the S3), as the update's OUT endpoint that core 1 also reads.
 unsafe impl Send for CdcTx {}
 
+/// How one in-flight CDC write ended ([`cdc_flight`]).
+enum Flight {
+    Done,
+    /// The endpoint is disabled (USB reset, unplug).
+    Failed,
+    /// The port closed while the write waited for the host.
+    Closed,
+}
+
+/// Writes `src` to the CDC port and, while the write is in flight, fills `dst` from [`CDC_OUT`]
+/// (no timer: whatever arrives meanwhile goes out right after). Returns how it ended and how many
+/// bytes `dst` holds. The pipe's `read` is cancel-safe (it copies only in the poll that returns
+/// the data), so dropping its future when the write wins loses nothing.
+async fn cdc_flight(
+    cdc: &mut Sender<'static, UsbDriver>,
+    src: &[u8],
+    dst: &mut [u8],
+) -> (Flight, usize) {
+    let write = pin!(cdc.write_packet(src));
+    let closed = pin!(CDC_CLOSED.wait());
+    let mut end = select(write, closed);
+    let mut nb = 0;
+    let started = Instant::now();
+    let res = loop {
+        let r = if nb < dst.len() {
+            match select(&mut end, CDC_OUT.read(&mut dst[nb..])).await {
+                Either::First(r) => r,
+                Either::Second(k) => {
+                    nb += k;
+                    continue;
+                }
+            }
+        } else {
+            (&mut end).await
+        };
+        break match r {
+            Either::First(Ok(())) => Flight::Done,
+            Either::First(Err(_)) => Flight::Failed,
+            Either::Second(()) => Flight::Closed,
+        };
+    };
+    let us = started.elapsed().as_micros();
+    CDC_WRITE_MAX_US.fetch_max(us as u32, Ordering::Relaxed);
+    (res, nb)
+}
+
 /// Target → host: [`CDC_OUT`] to the CDC port while it is open. On its own interrupt executor
 /// (`main.rs`): beside the RX task it waited for that task's turns (the display view decoding a
 /// 5 Mbaud stream) between transfers, ~100 KB/s.
+///
+/// A two-buffer pipeline: while one buffer's write is in flight the other fills from the pipe,
+/// and the next write starts the moment the previous one ends. Serial (gather, write, gather
+/// again with the timer restarted) every cycle cost ~4.5 ms whatever its size, and the output
+/// barely matched a 250 KB/s input — found on HW. The gather timer now only runs when the pipe
+/// was idle.
 #[embassy_executor::task]
 pub async fn cdc_task(cdc: CdcTx) -> ! {
     let CdcTx(mut cdc) = cdc;
     // Up to 2 KB per transfer, the driver refilling the endpoint's FIFO (five packets) while it
     // goes out: the host finds the next packet ready. One packet per transfer went ~1 per ms.
-    let mut pkt = [0u8; CDC_XFER];
+    // Two separate arrays: one is borrowed shared (in flight), the other mutably (filling).
+    let mut buf_a = [0u8; CDC_XFER];
+    let mut buf_b = [0u8; CDC_XFER];
+    let mut a_front = true; // which buffer holds the next write
+    let mut n = 0; // its bytes
     loop {
-        let n = CDC_OUT.read(&mut pkt).await;
+        let fill = CDC_OUT.len();
+        CDC_FILL_MAX.fetch_max(fill as u32, Ordering::Relaxed);
+        let (front, back) = if a_front {
+            (&mut buf_a, &mut buf_b)
+        } else {
+            (&mut buf_b, &mut buf_a)
+        };
+        if n == 0 {
+            // Idle: wait for the first byte, then collect more for up to CDC_GATHER, so a bursty
+            // sender's pieces go out as one transfer (every transfer end costs a USB frame); the
+            // wait is a timer, not a poll.
+            n = CDC_OUT.read(&mut front[..]).await;
+            let deadline = Instant::now() + CDC_GATHER;
+            while n < CDC_XFER {
+                let left = deadline.saturating_duration_since(Instant::now());
+                if left == Duration::from_ticks(0) {
+                    CDC_GATHER_TIMEOUTS.fetch_add(1, Ordering::Relaxed);
+                    break;
+                }
+                if let Ok(k) = with_timeout(left, CDC_OUT.read(&mut front[n..])).await {
+                    n += k;
+                } else {
+                    CDC_GATHER_TIMEOUTS.fetch_add(1, Ordering::Relaxed);
+                    break;
+                }
+            }
+            if n >= CDC_XFER {
+                CDC_GATHER_FULL.fetch_add(1, Ordering::Relaxed);
+            }
+        }
         if !OPEN.load(Ordering::Relaxed) {
             CDC_OUT.clear(); // what came while it closed is not for the next one to open it
+            CDC_CLOSE_DROPS.fetch_add(n as u32, Ordering::Relaxed);
+            n = 0;
             continue;
         }
-        // An error = the host went away; a timeout = it does not read (then the pipe fills and
-        // the RX task drops what does not fit). A shorter wait is no better: the host takes bulk
-        // packets frame by frame (1 ms), so a 1 ms timeout dropped most of a steady stream.
-        match with_timeout(CDC_WAIT, cdc.write_packet(&pkt[..n])).await {
-            Ok(Ok(())) => {}
-            Ok(Err(_)) => {
+        // No timeout, as the C firmware: while the port is open the write waits for the host
+        // (back-pressure) — a host that pauses reading for a while (a script decoding) loses
+        // nothing as long as `CDC_OUT` has room, and the RX task drops only at the full pipe.
+        // A host that keeps the port open but never reads again blocks only the write: nothing
+        // else waits for it, the RX side just drops at the full pipe. The wait ends when the
+        // port closes (`CDC_CLOSED`); the dropped write future makes the driver abort the
+        // transfer and flush the endpoint's FIFO.
+        CDC_XFERS.fetch_add(1, Ordering::Relaxed);
+        CDC_XFER_BYTES.fetch_add(n as u32, Ordering::Relaxed);
+        let (res, nb) = cdc_flight(&mut cdc, &front[..n], &mut back[..]).await;
+        match res {
+            Flight::Done => {}
+            Flight::Failed => {
                 CDC_ERRS.fetch_add(1, Ordering::Relaxed);
-                CDC_DROPS.fetch_add(n as u32, Ordering::Relaxed);
+                CDC_CLOSE_DROPS.fetch_add(n as u32, Ordering::Relaxed);
             }
-            Err(_) => {
-                CDC_DROPS.fetch_add(n as u32, Ordering::Relaxed);
+            Flight::Closed => {
+                CDC_OUT.clear();
+                CDC_CLOSE_DROPS.fetch_add((n + nb) as u32, Ordering::Relaxed);
+                n = 0;
+                continue;
             }
         }
+        // The buffer filled meanwhile is the next write (empty: back to idle on that one).
+        a_front = !a_front;
+        n = nb;
     }
 }
-
-/// How long a CDC packet may wait for the host (C: a 20 ms flush): the CDC task must not wait for
-/// good — a host that closed the port or stopped reading while a packet waited left the old RX
-/// task (which wrote the port itself) dead until a restart.
-const CDC_WAIT: Duration = Duration::from_millis(20);
 
 /// The baud divider `sclk / baud` in 1/16 steps, as esp-hal / ESP-IDF compute it: its integral
 /// part has 12 bits, so slow rates (9600 Bd from 80 MHz = 8333) also need the clock pre-divider
@@ -666,8 +889,8 @@ fn rx_dma_stopped() -> bool {
 /// Cancels the transfer, resets UHCI's RX side and the UART RX FIFO, and starts receiving again.
 /// A bare cancel + read did not receive anything afterwards (found on HW).
 fn restart_rx(
-    transfer: UhciDmaRxTransfer<'static, Async, DmaRxStreamBuf>,
-) -> UhciDmaRxTransfer<'static, Async, DmaRxStreamBuf> {
+    transfer: UhciDmaRxTransfer<'static, Async, CircRxBuf>,
+) -> UhciDmaRxTransfer<'static, Async, CircRxBuf> {
     let (rx, ring) = transfer.cancel();
     esp_hal::peripherals::DMA::regs()
         .ch(0)
@@ -695,8 +918,8 @@ fn restart_rx(
 
 fn start_rx(
     rx: UhciRx<'static, Async>,
-    ring: DmaRxStreamBuf,
-) -> UhciDmaRxTransfer<'static, Async, DmaRxStreamBuf> {
+    ring: CircRxBuf,
+) -> UhciDmaRxTransfer<'static, Async, CircRxBuf> {
     match rx.read(ring) {
         Ok(t) => t,
         // Only a misconfigured channel fails here; nothing can receive without it.
@@ -732,7 +955,14 @@ async fn host_task(mut rx: Receiver<'static, UsbDriver>, control: ControlChanged
             Either::First(()) => {
                 let dtr = control.dtr();
                 let coding = rx.line_coding().data_rate();
-                OPEN.store(dtr, Ordering::Relaxed);
+                if dtr {
+                    // A close from before must not abort the first write of this session.
+                    CDC_CLOSED.reset();
+                    OPEN.store(true, Ordering::Relaxed);
+                } else {
+                    OPEN.store(false, Ordering::Relaxed);
+                    CDC_CLOSED.signal(());
+                }
                 touch.line_coding(coding);
                 if touch.line_state(dtr) {
                     REBOOT.signal(());

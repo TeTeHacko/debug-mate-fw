@@ -32,7 +32,9 @@ The crates.io 0.4.0 release (the version esp-hal 1.2.3, the latest, depends on) 
   up (TXFE), as 0.5.0's `write_transfer` — with 0.5.0's `InXferGuard`, which stops the endpoint and
   flushes its FIFO when such a write is dropped (a timeout) half way. 0.4.0 sent one packet per
   transfer; behind a USB 2.0 hub the host then often took the next one only in the next frame
-  (~64 KB/s for the UART bridge's 5 Mbaud stream; now ~250 KB/s, C's TinyUSB ~290+).
+  (~64 KB/s for the UART bridge's 5 Mbaud stream). With the bridge's two-buffer CDC pipeline
+  (`crates/dm-fw/src/bridge.rs`: up to 2 KB per transfer, the next one queued while one is in
+  flight) the stream goes at ~490 KiB/s, as C's TinyUSB.
 
 Background (found on HW, 2026-12-08): when the host gives up on a control transfer — it timed out
 while the Mate had its interrupts off — 0.4.0's control pipe can wait for that transfer forever and

@@ -54,6 +54,8 @@ const EP_STREAM_IN: u8 = 0x84;
 const MPS: u16 = 64;
 /// The longest EP0 data stage: `SCREEN_READ` / `COREDUMP_READ` chunks of 4 KB (`CHART` 2.9 KB).
 const CONTROL_BUF: usize = 4096;
+/// Where the RX loss counters start in the `DIAG` reply: after the USB stall record.
+const RXD: usize = 44 + 4 * crate::usbwatch::RECORD_WORDS;
 
 /// The OTG driver type of the composite.
 pub type UsbDriver = Driver<'static>;
@@ -343,7 +345,12 @@ impl Handler for Remote {
                 // UART RX state: DMA ring restarts, RX task turns, CDC drops, bytes available.
                 let reason = esp_hal::rtc_cntl::reset_reason(esp_hal::system::Cpu::ProCpu)
                     .map_or(0, |r| r as u32);
-                let mut b = [0u8; 44 + 4 * crate::usbwatch::RECORD_WORDS];
+                // After the USB record (offset 44 + 4 * RECORD_WORDS) come the RX loss counters,
+                // all u32, cumulative since boot: magic 0x52584431 ("RXD1"), UART RX FIFO
+                // overflows, framing errors, parity errors, glitches, longest RX task turn (µs),
+                // longest `dispview::feed` (µs), bytes fed to the decoder, packets decoded,
+                // damaged packets, packets that did not fit, lost frames, frames shown, CDC bytes dropped on close.
+                let mut b = [0u8; RXD + 4 * (14 + 6 + 3)];
                 b[..4].copy_from_slice(&reason.to_le_bytes());
                 // then the last USB stall's record (crate::usbwatch)
                 for (o, x) in b[44..].chunks_exact_mut(4).zip(crate::usbwatch::record()) {
@@ -360,6 +367,39 @@ impl Handler for Remote {
                         .to_le_bytes(),
                 );
                 for (o, x) in b[20..40].chunks_exact_mut(4).zip(regs) {
+                    o.copy_from_slice(&x.to_le_bytes());
+                }
+                let [fed, packets, errors, bad, lost, frames, feed_us] = crate::dispview::diag();
+                let [ovf, frm, parity, glitch] = bridge::uart_events();
+                let words = [
+                    0x5258_4431,
+                    ovf,
+                    frm,
+                    parity,
+                    glitch,
+                    bridge::rx_turn_max_us(),
+                    feed_us,
+                    fed,
+                    packets,
+                    errors,
+                    bad,
+                    lost,
+                    frames,
+                    bridge::cdc_close_drops(),
+                ];
+                // Then the CDC task's transfer statistics from the magic 0x31434443 ("CDC1"):
+                // transfers, bytes in them, longest write_packet (µs), gathers ended by the
+                // timeout, gathers ended by a full buffer.
+                let [xf, xb, wmax, gt, gf] = bridge::cdc_diag();
+                let cdc = [0x3143_4443, xf, xb, wmax, gt, gf];
+                // Last, from the magic 0x31545348 ("HST1"): CDC pipe-full drop events and the
+                // largest pipe fill. (Earlier builds had a snapshot "OVF1" and histograms here.)
+                let [drops, fill] = bridge::cdc_pipe();
+                let hst = [0x3154_5348, drops, fill];
+                for (o, x) in b[RXD..]
+                    .chunks_exact_mut(4)
+                    .zip(words.into_iter().chain(cdc).chain(hst))
+                {
                     o.copy_from_slice(&x.to_le_bytes());
                 }
                 reply(buf, want, &b)

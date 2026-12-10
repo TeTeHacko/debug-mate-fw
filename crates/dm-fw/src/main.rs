@@ -22,6 +22,7 @@ mod ota;
 mod port;
 mod power;
 mod psram;
+mod rxring;
 mod settings;
 mod sniff;
 mod stream;

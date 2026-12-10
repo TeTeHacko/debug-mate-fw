@@ -9,7 +9,7 @@
 //! a whole frame ("hello"), at most once a second, as C does.
 
 use core::cell::UnsafeCell;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use dm_core::display::{Rx, RxEvent, Screen, Wheel};
 use dm_ui::fb::Canvas;
@@ -46,6 +46,33 @@ pub static NEW_FRAME: embassy_sync::signal::Signal<CriticalSectionRawMutex, ()> 
     embassy_sync::signal::Signal::new();
 /// The next `feed` starts the decoder afresh (nothing was fed while inactive).
 static RESET: AtomicBool = AtomicBool::new(false);
+
+/// Decoder counters since boot, for `DIAG` ([`diag`]): bytes fed, packets decoded, damaged packets
+/// (`Rx::errors`), packets that did not fit (`Screen::bad`), gaps in the frame numbers
+/// (`Screen::lost`), frames shown (`Screen::frames`), the longest `feed` call in µs.
+static FED: AtomicU32 = AtomicU32::new(0);
+static PACKETS: AtomicU32 = AtomicU32::new(0);
+static RX_ERRORS: AtomicU32 = AtomicU32::new(0);
+static BAD: AtomicU32 = AtomicU32::new(0);
+static LOST: AtomicU32 = AtomicU32::new(0);
+static FRAMES: AtomicU32 = AtomicU32::new(0);
+static FEED_MAX_US: AtomicU32 = AtomicU32::new(0);
+/// `Rx::errors` of decoders already replaced by a reset (keeps the counter cumulative).
+static RX_ERRORS_OLD: AtomicU32 = AtomicU32::new(0);
+
+/// The counters for `DIAG`, in order: bytes fed, packets decoded, damaged packets, packets that
+/// did not fit, lost frames, frames shown, the longest `feed` (µs).
+pub fn diag() -> [u32; 7] {
+    [
+        FED.load(Ordering::Relaxed),
+        PACKETS.load(Ordering::Relaxed),
+        RX_ERRORS.load(Ordering::Relaxed),
+        BAD.load(Ordering::Relaxed),
+        LOST.load(Ordering::Relaxed),
+        FRAMES.load(Ordering::Relaxed),
+        FEED_MAX_US.load(Ordering::Relaxed),
+    ]
+}
 
 /// The decompressor's state (~11 KB) for `inflate`.
 struct Inflater(UnsafeCell<Option<DecompressorOxide>>);
@@ -114,12 +141,15 @@ pub fn active() -> bool {
 pub async fn feed(data: &[u8]) {
     let mut g = STATE.lock().await;
     let Some(s) = g.as_mut() else { return };
+    let started = Instant::now();
     if RESET.swap(false, Ordering::Relaxed) {
+        RX_ERRORS_OLD.fetch_add(s.rx.errors, Ordering::Relaxed);
         s.rx = Rx::new();
     }
     let mut fresh = false;
     for &b in data {
         if let RxEvent::Packet { ty, payload } = s.rx.byte(b) {
+            PACKETS.fetch_add(1, Ordering::Relaxed);
             fresh |= s.screen.apply(ty, payload, true);
         }
     }
@@ -127,6 +157,15 @@ pub async fn feed(data: &[u8]) {
     if fresh {
         NEW_FRAME.signal(());
     }
+    FED.fetch_add(data.len() as u32, Ordering::Relaxed);
+    RX_ERRORS.store(
+        RX_ERRORS_OLD.load(Ordering::Relaxed) + s.rx.errors,
+        Ordering::Relaxed,
+    );
+    BAD.store(s.screen.bad, Ordering::Relaxed);
+    LOST.store(s.screen.lost, Ordering::Relaxed);
+    FRAMES.store(s.screen.frames, Ordering::Relaxed);
+    FEED_MAX_US.fetch_max(started.elapsed().as_micros() as u32, Ordering::Relaxed);
     let loss = s.rx.errors + s.screen.bad + s.screen.lost;
     let now = now_ms();
     if loss != s.loss_seen && now.wrapping_sub(s.last_hello_ms) >= 1000 {
