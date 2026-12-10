@@ -6,6 +6,7 @@ Run with the script's own pinned dependencies:
 
 from __future__ import annotations
 
+import argparse
 import importlib.util
 import os
 import re
@@ -860,6 +861,44 @@ class Helpers(unittest.TestCase):
             want,
             "run: tools/dmctl.py docs > docs/CLI.md",
         )
+
+    def test_completion_covers_the_parser(self) -> None:
+        """`dmctl completion` is generated from the parser: every command, option and choice is in
+        it, and bash completes the usual cases (bash runs the script itself)."""
+        ap = dmctl.build_parser()
+        script = dmctl.completion_script(ap, "bash")
+        sub = next(a for a in ap._actions if isinstance(a, argparse._SubParsersAction))
+        for name, p in [("", ap), *sub.choices.items()]:
+            for a in p._actions:
+                for o in a.option_strings:
+                    self.assertIn(o, script, f"{name} {o}")
+                for c in a.choices or ():
+                    if not isinstance(a, argparse._SubParsersAction):
+                        self.assertIn(str(c), script, f"{name} {a.dest} {c}")
+            self.assertIn(name, script)
+        self.assertTrue(
+            dmctl.completion_script(ap, "zsh").startswith("# dmctl tab completion")
+        )
+
+        def complete(*words: str) -> list[str]:
+            prog = (
+                script
+                + '\nCOMP_WORDS=("$@"); COMP_CWORD=$((${#COMP_WORDS[@]} - 1)); _dmctl\n'
+                + 'printf "%s\\n" "${COMPREPLY[@]}"\n'
+            )
+            r = subprocess.run(
+                ["bash", "-c", prog, "bash", "dmctl", *words],
+                capture_output=True, text=True, check=True, cwd=ROOT,
+            )  # fmt: skip
+            return r.stdout.split()
+
+        self.assertIn("view", complete(""))
+        self.assertEqual(complete("view", "st"), ["stats"])
+        self.assertEqual(complete("port", ""), ["uart", "i2c", "io"])
+        self.assertEqual(complete("port", "i2c", "--role", "s"), ["sniff"])
+        self.assertIn("tools/dmctl.py", complete("update", "tools/dmc"))
+        self.assertEqual(complete("press", "cw", "c"), ["cw", "ccw", "click"])
+        self.assertEqual(complete("--lock", "T", "vie"), ["view"])
 
     def test_help(self) -> None:
         sys.argv = ["dmctl", "--help"]

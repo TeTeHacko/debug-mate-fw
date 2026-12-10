@@ -46,7 +46,10 @@ int main()
         {DM_REQ_EMU, 0, DM_PCACT_BUS},             {DM_REQ_IO_OUT, 1, DM_PCACT_BUS},
         {DM_REQ_LA, 1, DM_PCACT_LA},               {DM_REQ_LA_READ, 0, DM_PCACT_LA},
         {DM_REQ_TARGET, 1, DM_PCACT_BOARD},        {DM_REQ_PINS, 0, DM_PCACT_BOARD},
-        {DM_REQ_OTA, 0, DM_PCACT_OTA},             {DM_REQ_COREDUMP, 0, DM_PCACT_CRASH},
+        // the summaries every status poll reads (the Web UI lit them for good)
+        {DM_REQ_TARGET, 0, DM_PCACT_POLL},         {DM_REQ_COREDUMP, 0, DM_PCACT_POLL},
+        {DM_REQ_COREDUMP, 1, DM_PCACT_CRASH},      {DM_REQ_COREDUMP, 2, DM_PCACT_CRASH},
+        {DM_REQ_OTA, 0, DM_PCACT_OTA},
         {DM_REQ_COREDUMP_READ, 0, DM_PCACT_CRASH}, {DM_REQ_STREAM, 1, DM_PCACT_NONE},
         {0xEE, 0, DM_PCACT_POLL},
     };

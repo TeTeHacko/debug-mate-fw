@@ -109,7 +109,8 @@ static void test_autobaud()
 {
     const uint32_t res = 40000000; // RMT RX at 40 MHz
     const char *line = "baud 115200 line 17 The quick brown fox jumps over the lazy dog\r\n";
-    const uint32_t rates[] = {1200, 2400, 9600, 19200, 57600, 115200, 230400, 460800, 921600, 1000000, 2000000};
+    const uint32_t rates[] = {1200,   2400,   9600,    19200,   57600,   115200,  230400,
+                              460800, 921600, 1000000, 2000000, 3000000, 4000000, 5000000};
     for (uint32_t r : rates) {
         for (int mode = 0; mode < 3; mode++) {
             auto p = uart_pulses(line, r, res, mode >= 1, mode == 2);

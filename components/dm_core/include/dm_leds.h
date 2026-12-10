@@ -6,6 +6,8 @@
  *   U2 Q0, Q1 (bits 8, 9)  = baud groups 7, 8 (460800, 921600)
  *   U2 Q7 (bit 15)         = backlight (14 LEDs through one MOSFET)
  * The other bits are not connected. The mapping matches stock DisplayContext::updateBaudLED().
+ * The rates above 921600 (the display protocol, fast consoles) have no LED of their own
+ * and light the last group ("921600 and up").
  */
 #pragma once
 
@@ -16,7 +18,8 @@
 extern "C" {
 #endif
 
-#define DM_BAUD_COUNT 9
+#define DM_BAUD_GROUPS 9 /* the baud LED groups (4800 … 921600) */
+#define DM_BAUD_COUNT 15 /* the rates the Mate's own BAUD page offers (up to the UART's 5 Mbaud) */
 #define DM_LEDS_BACKLIGHT ((uint16_t)0x8000)
 
 extern const uint32_t dm_baud_rates[DM_BAUD_COUNT];
@@ -27,7 +30,8 @@ int dm_baud_index(uint32_t baud);
 /* Frame bit for LED group 0..8 (0 for an invalid index). */
 uint16_t dm_leds_group_bit(int group);
 
-/* Stock baudrate indication: one group + optional backlight. idx < 0 = none. */
+/* Stock baudrate indication: one group + optional backlight. idx < 0 = none; a rate above 921600
+ * lights the last group. */
 uint16_t dm_leds_baud_frame(int idx, bool backlight);
 
 /* Bar graph: lights groups 0..level-1 (level 0..9, clamped). */

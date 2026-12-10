@@ -50,7 +50,7 @@ The guide to what each feature is for: [`USAGE.md`](USAGE.md).
 | [`tui`](#tui) | full-screen terminal UI (tools/dmtui.py) |
 | [`display`](#display) | the board's frames in the terminal, the PC's keys back (tools/dmdisplay.py, docs/DISPLAY.md) |
 | [`press`](#press) | remote wheel / button: cw ccw click long (several allowed) |
-| [`view`](#view) | show a Power page view, the board page or the menu |
+| [`view`](#view) | show a Power page view, a port page, the board page or the menu |
 | [`screenshot`](#screenshot) | save the display as PNG |
 | [`backlight`](#backlight) | display backlight in percent (saved in the Mate) |
 
@@ -76,6 +76,12 @@ The guide to what each feature is for: [`USAGE.md`](USAGE.md).
 |---|---|
 | [`pattern`](#pattern) | display calibration frame of a corner radius (0 = hide) |
 | [`corner`](#corner) | the display's rounded-corner mask radius (saved) |
+
+**Shell**
+
+| Command | What |
+|---|---|
+| [`completion`](#completion) | print the shell's tab completion for dmctl (tools/install-agent.sh installs it) |
 
 Global options: `--serial MAC` picks one Mate when several are connected.
 
@@ -406,11 +412,14 @@ options:
 ## view
 
 ```
-usage: dmctl view [-h] {u,low,stats,graph,board,pins,display,menu,splash} [timebase]
+usage: dmctl view [-h]
+                  {u,low,stats,graph,board,pins,display,port,log,logic,settings,menu,splash}
+                  [timebase]
 
 positional arguments:
-  {u,low,stats,graph,board,pins,display,menu,splash}
-  timebase              graph: 0=2.4 s 1=12 s 2=60 s 3=5 min
+  {u,low,stats,graph,board,pins,display,port,log,logic,settings,menu,splash}
+  timebase              graph: 0=2.4 s 1=12 s 2=60 s 3=5 min; settings: the selected row (0 =
+                        Port)
 
 options:
   -h, --help            show this help message and exit
@@ -532,6 +541,18 @@ usage: dmctl corner [-h] [radius]
 
 positional arguments:
   radius      no value = print the current one
+
+options:
+  -h, --help  show this help message and exit
+```
+
+## completion
+
+```
+usage: dmctl completion [-h] {bash,zsh}
+
+positional arguments:
+  {bash,zsh}
 
 options:
   -h, --help  show this help message and exit

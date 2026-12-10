@@ -71,7 +71,8 @@ bool dm_calib_valid(const dm_calib_t *c)
     return any_nonzero;
 }
 
-void dm_fmt_si(char *buf, size_t len, double value, const char *unit)
+void dm_fmt_si_parts(char *num, size_t nlen, char *prefix, size_t plen, char *unit, size_t ulen,
+                     double value, const char *suffix)
 {
     static const struct {
         double scale;
@@ -88,7 +89,16 @@ void dm_fmt_si(char *buf, size_t len, double value, const char *unit)
     double v = value / k[i].scale;
     double av = fabs(v);
     int decimals = av >= 99.995 ? 1 : av >= 9.9995 ? 2 : 3;
-    snprintf(buf, len, "%.*f %s%s", decimals, v, k[i].prefix, unit);
+    snprintf(num, nlen, "%.*f", decimals, v);
+    snprintf(prefix, plen, "%s", k[i].prefix);
+    snprintf(unit, ulen, "%s", suffix);
+}
+
+void dm_fmt_si(char *buf, size_t len, double value, const char *unit)
+{
+    char num[24], prefix[4], sym[8];
+    dm_fmt_si_parts(num, sizeof num, prefix, sizeof prefix, sym, sizeof sym, value, unit);
+    snprintf(buf, len, "%s %s%s", num, prefix, sym);
 }
 
 double dm_ema(double prev, double x, double alpha, bool *init)

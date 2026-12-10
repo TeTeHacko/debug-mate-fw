@@ -29,7 +29,7 @@ LVGL = ROOT / "managed_components/lvgl__lvgl"
 TTF = LVGL / "scripts/generators/built_in_font/Montserrat-Medium.ttf"
 OUT = ROOT / "main/fonts/dm_font_extra.c"
 SIZES = (14, 20, 28, 48)
-CHARS = "°±µ·"  # U+00B0 U+00B1 U+00B5 U+00B7
+CHARS = "°±µ·…←→"  # U+00B0 U+00B1 U+00B5 U+00B7 U+2026 U+2190 U+2192 (the I2C views)
 
 
 def glyph(font: ImageFont.FreeTypeFont, ch: str) -> dict:
