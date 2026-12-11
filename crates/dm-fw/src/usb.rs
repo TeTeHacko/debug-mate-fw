@@ -94,6 +94,10 @@ pub fn start(
         crate::bridge::CDC_FIFO_WORDS,
         core::sync::atomic::Ordering::Relaxed,
     );
+    // A clean disconnect / connect at every boot, even after a reset that skipped `restart` (a
+    // hardware watchdog): D+ stays off long enough for the host to see the old device go.
+    detach();
+    esp_hal::delay::Delay::new().delay_millis(DETACH_MS);
     let driver = Driver::new(
         usb,
         EP_OUT_BUF.init([0; 4 * MPS as usize]),
@@ -326,7 +330,7 @@ impl Handler for Remote {
                 if r.value == 1 {
                     crash::request_erase();
                 } else if r.value == 2 && r.index == 0xC0DE {
-                    panic!("crash test (dmctl coredump --crash-test)"); // the text as C's
+                    crash::request_crash_test(); // the panic comes from a task after the answer
                 }
                 let mut b = [0u8; 512];
                 let n = crash::summary(&mut b);
@@ -639,6 +643,30 @@ impl Handler for Remote {
     }
 }
 
+/// How long D+ stays off before a restart and at boot: more than a host's debounce (hubs take
+/// ~100 ms to notice a detach, the spec's minimum is 2.5 us, but 50+ ms is what hosts reliably
+/// treat as a disconnect).
+const DETACH_MS: u32 = 100;
+
+/// Soft disconnect: DCTL.SftDiscon takes the D+ pull-up off the bus. Register writes only, so it
+/// is safe anywhere (panic handler, interrupts off).
+pub fn detach() {
+    esp_hal::peripherals::USB_FS::regs()
+        .dctl()
+        .modify(|_, w| w.sftdiscon().set_bit());
+}
+
+/// The one way to restart the chip: detach from the USB, wait until the host has noticed, then a
+/// software reset. A reset with the pull-up still on leaves the host a device that stops answering
+/// and a "new" one with no disconnect in between (found on HW: "device not accepting address",
+/// the hub port wedged until the hub was replugged). Busy-waits, no allocation and no locks, so
+/// the panic path may use it.
+pub fn restart() -> ! {
+    detach();
+    esp_hal::delay::Delay::new().delay_millis(DETACH_MS);
+    esp_hal::system::software_reset()
+}
+
 /// A request for the ROM bootloader (1200 bps touch or `BOOTLOADER` on EP0).
 pub static REBOOT: Signal<CriticalSectionRawMutex, ()> = Signal::new();
 
@@ -668,7 +696,7 @@ async fn reboot_to_rom() -> ! {
         w.usb_pad_enable().clear_bit()
     });
     rtc.option1().write(|w| w.force_download_boot().set_bit());
-    esp_hal::system::software_reset()
+    restart()
 }
 
 static SERIAL_STR: core::sync::atomic::AtomicPtr<heapless_str::Str12> =

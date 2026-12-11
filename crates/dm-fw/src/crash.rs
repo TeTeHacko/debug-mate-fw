@@ -263,3 +263,19 @@ pub async fn task() -> ! {
         let _ = crate::flash::with(|f| with_region(f, |r| r.erase(0, 4096))).await;
     }
 }
+
+static CRASH_TEST: Signal<CriticalSectionRawMutex, ()> = Signal::new();
+
+/// `COREDUMP` wValue 2 / wIndex 0xC0DE: ask for a deliberate crash (`dmctl coredump --crash-test`).
+pub fn request_crash_test() {
+    CRASH_TEST.signal(());
+}
+
+/// Panics 200 ms after the request, from a task as C does: the answer gets out first, because a disconnect in
+/// the middle of a control transfer wedges the transaction translator of a USB 2.0 hub.
+#[embassy_executor::task]
+pub async fn crash_test_task() -> ! {
+    CRASH_TEST.wait().await;
+    embassy_time::Timer::after(embassy_time::Duration::from_millis(200)).await;
+    panic!("crash test (dmctl coredump --crash-test)"); // the text as C's
+}

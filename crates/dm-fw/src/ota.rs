@@ -296,7 +296,7 @@ pub async fn task(mut sha: esp_hal::sha::Sha<'static>) -> ! {
         }
         STATE.lock(|o| o.borrow_mut().done());
         Timer::after(Duration::from_secs(1)).await; // the host reads DONE first
-        esp_hal::system::software_reset();
+        crate::usb::restart();
     }
 }
 

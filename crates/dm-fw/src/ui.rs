@@ -249,7 +249,7 @@ struct Logic {
     /// When the last triggered capture was shown.
     edge_ms: u64,
     /// The shown window's bytes, copied out of the capture (the longest time base: 80 000 samples).
-    window: &'static mut [u8; LA_WINDOW],
+    window: &'static mut [u8],
 }
 
 /// Bytes of the longest logic-view window (20 ms at 4 MS/s, 4 samples per byte, one spare).
@@ -707,11 +707,9 @@ pub async fn task(
             shown_seq: u32::MAX,
             auto_shot: false,
             edge_ms: 0,
-            window: {
-                static W: static_cell::ConstStaticCell<[u8; LA_WINDOW]> =
-                    static_cell::ConstStaticCell::new([0; LA_WINDOW]);
-                W.take()
-            },
+            // PSRAM, like the capture it is copied from: 20 KB of CPU-only data kept out of the
+            // internal RAM the main stack lives in. Without PSRAM there is no analyzer (empty).
+            window: crate::psram::take(LA_WINDOW, 0u8).unwrap_or(&mut []),
         },
     };
 

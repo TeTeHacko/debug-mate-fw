@@ -7,6 +7,7 @@
 
 mod bridge;
 mod calib;
+mod cdcring;
 mod crash;
 mod dap;
 mod display;
@@ -83,6 +84,7 @@ async fn main(spawner: Spawner) -> ! {
     ota::load(&mut fs);
     flash::init(fs);
     spawner.spawn(crash::task().expect("spawned once"));
+    spawner.spawn(crash::crash_test_task().expect("spawned once"));
     let stored = flash::with(|f| settings::load(f)).await;
 
     let usb = esp_hal::usb::otg::Usb::new_fs(p.USB_FS, p.GPIO20, p.GPIO19);
@@ -224,6 +226,8 @@ async fn watchdog_task(mut wdt: Wdt<TIMG1<'static>>) -> ! {
 /// in the `coredump` partition (`dmctl coredump`) and resets the chip.
 #[panic_handler]
 fn panic(info: &core::panic::PanicInfo) -> ! {
+    // off the bus first: the flash write of the record then runs with the host already unattached
+    usb::detach();
     crash::record_panic(info, env!("DM_FW_VERSION"));
-    esp_hal::system::software_reset()
+    usb::restart()
 }

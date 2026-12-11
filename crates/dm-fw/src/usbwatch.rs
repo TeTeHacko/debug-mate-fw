@@ -118,6 +118,6 @@ pub async fn task() -> ! {
         }
         // SAFETY: the only writer; a software reset follows.
         unsafe { core::ptr::addr_of_mut!(RECORD).write_volatile(r) };
-        esp_hal::system::software_reset();
+        crate::usb::restart();
     }
 }

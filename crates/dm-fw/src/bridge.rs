@@ -20,8 +20,9 @@
 //!
 //! To the host, [`cdc_task`] sends [`CDC_OUT`] as a two-buffer pipeline of up to 2 KB transfers (one
 //! fills while the other is in flight; an idle pipe gathers for 2 ms first), the driver refilling
-//! the endpoint's FIFO during a transfer. [`try_write_all`] writes the pipe completely: embassy's
-//! `Pipe::try_write` stops at the end of its ring and drops the rest (found on HW). A closing port
+//! the endpoint's FIFO during a transfer. [`CDC_OUT`] is a byte ring in PSRAM (`cdcring.rs`); its
+//! write handles the wrap itself (embassy's `Pipe::try_write`, used for `TX`, stops at the end of
+//! its ring and drops the rest — found on HW, hence [`try_write_all`]). A closing port
 //! ends a write that waits for the host. Result: 245 / 392 / 489 KiB/s at 250 / 400 / 500 KB/s in,
 //! no decode errors, as the C firmware.
 //!
@@ -63,6 +64,7 @@ use esp_hal::uart::uhci::{Uhci, UhciDmaRxTransfer, UhciRx};
 use esp_hal::uart::{ClockSource, Config, Uart, UartTx};
 use static_cell::StaticCell;
 
+use crate::cdcring::CdcRing;
 use crate::rxring::CircRxBuf;
 use crate::usb::{REBOOT, UsbDriver};
 
@@ -162,7 +164,7 @@ static CDC_ERRS: AtomicU32 = AtomicU32::new(0);
 /// fit is dropped); the CDC task sends them: the DMA ring and the display view never wait for the
 /// host (writing the port itself, the RX task waited for it between packets and overran the ring
 /// at 5 Mbaud — found on HW).
-static CDC_OUT: Pipe<CriticalSectionRawMutex, CDC_PIPE> = Pipe::new();
+static CDC_OUT: CdcRing = CdcRing::new();
 /// The last RX stall ([`rx_stuck`]) for `DIAG`: stalls so far, then UART1 `STATUS`, `INT_RAW`,
 /// GDMA channel 0 `IN_STATE`, `INFIFO_STATUS` when it was found.
 static RX_STALL: Shared<[u32; 5]> = Mutex::new(RefCell::new([0; 5]));
@@ -203,6 +205,12 @@ pub fn grove() -> bool {
 pub fn set_baud(baud: u32) {
     if baud != 0 {
         BAUD.store(baud, Ordering::Relaxed);
+        // The divider is written here, now: found on HW, when rx_task wrote it on its next turn
+        // (longer since it drains everything), the first bytes to the target after a switch still
+        // went out at the old rate ("urst" instead of "burst"). One critical section keeps two
+        // callers (EP0, host task, auto-baud) from interleaving the register writes. The signal
+        // only tells rx_task to reset its sense window.
+        critical_section::with(|_| set_baud_regs(baud));
         BAUD_REQ.signal(baud);
     }
 }
@@ -439,6 +447,10 @@ pub fn start(
     if let Some(slots) = crate::psram::take(SB_LINES, Line::EMPTY) {
         LOG.lock(|l| l.borrow_mut().scrollback = Some(Scrollback::new(slots)));
     }
+    // The CDC queue is CPU-only traffic: PSRAM, not the internal RAM the main stack lives in.
+    if let Some(mem) = crate::psram::take(CDC_PIPE, 0u8) {
+        CDC_OUT.init(mem);
+    }
 
     // The RX pin feeds both the UART and the RMT (auto-baud) through the GPIO matrix.
     let rx_pin = RX_PIN.init(Input::new(
@@ -579,9 +591,8 @@ async fn rx_task(rx: UhciRx<'static, Async>, ring: CircRxBuf) -> ! {
     let mut fifo_turns = 0u32;
     loop {
         if let Some(baud) = BAUD_REQ.try_take() {
-            // Registers, not a transfer restart: a cancelled UHCI transfer did not receive again
-            // (found on HW).
-            set_baud_regs(baud);
+            // The divider is already written by `set_baud` (a transfer restart would not receive
+            // again — found on HW); here only the sense window follows the new rate.
             if baud != applied {
                 applied = baud;
                 sense.rate_changed(); // the window's bytes came at the old rate
@@ -643,7 +654,7 @@ async fn rx_task(rx: UhciRx<'static, Async>, ring: CircRxBuf) -> ! {
                 });
             }
             if OPEN.load(Ordering::Relaxed) {
-                let k = try_write_all(&CDC_OUT, data);
+                let k = CDC_OUT.try_write(data);
                 if k < n {
                     CDC_DROPS.fetch_add((n - k) as u32, Ordering::Relaxed);
                     CDC_DROP_EVENTS.fetch_add(1, Ordering::Relaxed);

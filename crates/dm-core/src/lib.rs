@@ -8,6 +8,7 @@
 
 pub mod appimage;
 pub mod bridge;
+pub mod bytering;
 pub mod chart;
 pub mod coredump;
 pub mod current;
