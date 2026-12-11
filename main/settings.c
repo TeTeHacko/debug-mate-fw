@@ -55,6 +55,8 @@ void settings_load(dm_settings_t *out)
     out->port_mode = (uint8_t)settings_get_i32("pmode", out->port_mode);
     out->i2c_role = (uint8_t)settings_get_i32("i2crole", out->i2c_role);
     out->pullups = settings_get_i32("pullup", out->pullups) != 0;
+    out->saver_min = (uint8_t)settings_get_i32("saver", out->saver_min);
+    out->back_leds = settings_get_i32("backleds", out->back_leds) != 0;
     if (dm_settings_sanitize(out)) {
         ESP_LOGW(TAG, "invalid stored settings replaced by defaults");
     }
@@ -71,7 +73,8 @@ void settings_save(const dm_settings_t *s)
     bool ok = nvs_set_i32(h, "grove", s->grove) == ESP_OK && nvs_set_i32(h, "baud", (int32_t)s->baud) == ESP_OK &&
               nvs_set_i32(h, "pview", s->power_view) == ESP_OK && nvs_set_i32(h, "bl", s->backlight) == ESP_OK &&
               nvs_set_i32(h, "pmode", s->port_mode) == ESP_OK && nvs_set_i32(h, "i2crole", s->i2c_role) == ESP_OK &&
-              nvs_set_i32(h, "pullup", s->pullups) == ESP_OK &&
+              nvs_set_i32(h, "pullup", s->pullups) == ESP_OK && nvs_set_i32(h, "saver", s->saver_min) == ESP_OK &&
+              nvs_set_i32(h, "backleds", s->back_leds) == ESP_OK &&
               nvs_commit(h) == ESP_OK;
     nvs_close(h);
     ESP_LOGI(TAG, "settings %s: %s, %lu Bd, view %u, backlight %u %%, port mode %u / role %u", ok ? "saved" : "NOT saved",

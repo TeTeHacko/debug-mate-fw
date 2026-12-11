@@ -73,6 +73,7 @@ static volatile uint32_t s_ab_baud, s_ab_raw[3]; /* low, high, edges of the last
 static dm_touch_t s_touch;
 static dm_hostbaud_t s_hostbaud;
 static volatile uint32_t s_baud, s_rx, s_tx;
+static volatile uint32_t s_measured; /* bridge_measured_baud() */
 static volatile bool s_connected, s_grove;
 static volatile bool s_ready; /* UART driver installed (bridge_start): until then nothing touches it */
 
@@ -241,6 +242,7 @@ void bridge_set_baud(uint32_t baud)
     }
     if (baud != s_baud) {
         s_rate_changed = true;
+        s_measured = 0;
     }
     s_baud = baud; /* before bridge_start() the persisted rate it starts with wins */
     if (s_ready) {
@@ -423,6 +425,7 @@ static void autobaud_task(void *arg)
         }
         if (baud) {
             bridge_set_baud(baud);
+            s_measured = baud;
             s_ab_state = BRIDGE_AB_OK;
         } else {
             s_ab_state = BRIDGE_AB_FAILED;
@@ -448,6 +451,9 @@ void bridge_attach(bool on)
                                        UART_PERIPH_SIGNAL(BRIDGE_UART, SOC_UART_PERIPH_SIGNAL_RX), false);
     }
     s_attached = on;
+    if (!on) {
+        s_measured = 0;
+    }
     ESP_LOGI(TAG, "UART %s the pins", on ? "on" : "off");
 }
 
@@ -466,6 +472,11 @@ void bridge_autobaud_start(void)
         s_ab_state = BRIDGE_AB_RUNNING;
         xTaskNotifyGive(s_ab_task);
     }
+}
+
+uint32_t bridge_measured_baud(void)
+{
+    return s_measured;
 }
 
 bridge_autobaud_state_t bridge_autobaud_state(uint32_t *measured, uint32_t raw[3])

@@ -6,6 +6,7 @@
 
 #include "board.h"
 #include "dark.h"
+#include "saver.h"
 #include "dm_input.h"
 #include "driver/gpio.h"
 #include "driver/pulse_cnt.h"
@@ -56,7 +57,11 @@ static void encoder_init(void)
 
 static void post(dm_ev_t ev)
 {
-    dark_local_input(); /* a person at the bench: LEDs and backlight back on */
+    bool swallow = saver_local_input(); /* restarts the idle timer; a dimmed screen only wakes */
+    dark_local_input();                 /* a person at the bench: LEDs and backlight back on */
+    if (swallow) {
+        return;
+    }
     if (xQueueSend(s_queue, &ev, 0) != pdTRUE) {
         ESP_LOGW(TAG, "queue full, event %d dropped", ev);
     }

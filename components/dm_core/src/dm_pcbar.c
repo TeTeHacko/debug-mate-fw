@@ -31,6 +31,8 @@ dm_pcact_kind_t dm_pcact_classify(uint8_t request, uint16_t w_value)
     case DM_REQ_PORT:
     case DM_REQ_PULLUP:
         return w_value == 0xFFFF ? DM_PCACT_POLL : DM_PCACT_SET;
+    case DM_REQ_PREFS:
+        return w_value == 0xFFFF ? DM_PCACT_POLL : DM_PCACT_SET;
     case DM_REQ_BACKLIGHT:
         return w_value == 0 ? DM_PCACT_POLL : DM_PCACT_SET;
     case DM_REQ_AUTOBAUD:

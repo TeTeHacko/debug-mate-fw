@@ -14,6 +14,7 @@ lv_display_t *display_init(void);
 /* Backlight PWM (LEDC): on = the brightness set by display_set_brightness(), off = dark. */
 void display_backlight(bool on);
 void display_set_dark(bool dark); /* DM_REQ_DARK: PWM duty 0 while set, the display keeps running */
+void display_set_dimmed(bool dimmed); /* the screen saver: the backlight at DM_BACKLIGHT_MIN, the saved % stays; DARK wins */
 void display_set_brightness(unsigned percent); /* DM_BACKLIGHT_MIN..MAX %, perceptual scale */
 unsigned display_get_brightness(void);
 /* Cumulative LVGL flush calls and flushed pixels since boot (for `dmctl status`). */

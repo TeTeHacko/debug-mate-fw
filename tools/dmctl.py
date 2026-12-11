@@ -117,6 +117,11 @@ SCREENSHOT, SCREEN_READ, INPUT, BACKLIGHT, CHART, STATS = (
     0x1D,
 )
 DARK, DARK_QUERY, DARK_LEDS, DARK_BACKLIGHT = 0x2F, 0xFFFF, 1, 2
+PREFS, PREFS_KEEP = (
+    0x30,
+    0xFF,
+)  # screen saver minutes + back LEDs (wValue low / high byte), wake (wIndex 1)
+SAVER_MINUTES = (0, 1, 5, 10, 30)  # 0 = never
 UART_TX, UART_TX_MAX, TARGET_INFO, PINS, PORT = 0x1E, 256, 0x1F, 0x20, 0x21
 PORT_LIVE, I2C, I2C_RESULT, I2C_MAX, IO_OUT, DIAG, EMU = (
     0x22,
@@ -239,6 +244,7 @@ VIEWS = {
     "log": 0xFA,  # … its log
     "logic": 0xFA,  # … the logic analyzer
     "settings": 0xF9,  # the port's settings (the number: the selected row, from 0)
+    "prefs": 0xF8,  # the Mate's own settings page (screen saver, back LEDs)
     "menu": 0xFF,
     "splash": 0xFE,
 }
@@ -1189,6 +1195,42 @@ def dark(dev: Any, value: int) -> int:
         )
 
 
+def prefs(
+    dev: Any,
+    saver: int | None = None,
+    back_leds: bool | None = None,
+    wake: bool = False,
+) -> dict:
+    """DM_REQ_PREFS: sets what is given (None = keep) and returns what is in effect now:
+    {"saver": minutes (0 = never), "back_leds": bool, "dimmed": bool}."""
+    value = (PREFS_KEEP if back_leds is None else int(back_leds)) << 8 | (
+        PREFS_KEEP if saver is None else saver
+    )
+    try:
+        r = bytes(dev.ctrl_transfer(REQ_IN, PREFS, value, int(wake), 3))
+    except usb.core.USBError:
+        sys.exit(
+            "ERROR: this firmware has no screen saver / back-LED setting: a newer firmware is needed "
+            "(dmctl update)"
+        )
+    return {"saver": r[0], "back_leds": bool(r[1]), "dimmed": bool(r[2])}
+
+
+def prefs_status(dev: Any) -> dict:
+    """The same for the status JSON; empty on a firmware without it."""
+    try:
+        r = bytes(dev.ctrl_transfer(REQ_IN, PREFS, 0xFFFF, 0, 3))
+    except usb.core.USBError:
+        return {}
+    return {"saver": r[0], "back_leds": bool(r[1]), "dimmed": bool(r[2])}
+
+
+def saver_text(p: dict) -> str:
+    return ("off" if p["saver"] == 0 else f"{p['saver']} min") + (
+        " (dimmed)" if p["dimmed"] else ""
+    )
+
+
 def ota_send(
     call: Callable[[Callable[[Any], Any]], Any],
     img: bytes,
@@ -1493,7 +1535,9 @@ def lock_read_only(cmd: str, args: argparse.Namespace) -> bool:
         "coredump": not get("erase") and not get("crash_test"),
         "update": bool(get("check")),
         "backlight": get("percent") is None,
-        "leds": get("state") is None,
+        "leds": get("state") is None
+        or (get("state") == "back" and get("value") is None),
+        "saver": get("minutes") is None,
         "corner": get("radius") is None,
         "display": bool(get("demo") or get("port")),  # not through the Mate
     }.get(cmd, False)
@@ -1880,6 +1924,7 @@ def web_status(dev: usb.core.Device) -> dict:
         ),
         "coredump": coredump_info(dev).get("state", ""),
         "backlight": bytes(dev.ctrl_transfer(REQ_IN, BACKLIGHT, 0, 0, 1))[0],
+        **prefs_status(dev),
         "corner_r": int.from_bytes(
             bytes(dev.ctrl_transfer(REQ_IN, GET_CORNER, 0, 0, 2)), "little"
         ),
@@ -2440,6 +2485,9 @@ def make_web_server(
             choice(q, "out", ("0", "1"))
             choice(q, "pullups", ("0", "1"))
             choice(q, "comp", ("raw", "stock"))
+            choice(q, "saver", ("off", *(str(m) for m in SAVER_MINUTES if m)))
+            choice(q, "backleds", ("0", "1"))
+            choice(q, "wake", ("1",))
             eol = EOL[choice(q, "eol", tuple(EOL)) or "lf"]
             baud = (
                 None
@@ -2484,6 +2532,15 @@ def make_web_server(
                     dev.ctrl_transfer(REQ_OUT, COMP, int(q["comp"] == "raw"), 0)
                 if backlight is not None:
                     dev.ctrl_transfer(REQ_IN, BACKLIGHT, backlight, 0, 1)
+                if "saver" in q or "backleds" in q or "wake" in q:
+                    prefs(
+                        dev,
+                        saver=(0 if q["saver"] == "off" else int(q["saver"]))
+                        if "saver" in q
+                        else None,
+                        back_leds=q["backleds"] == "1" if "backleds" in q else None,
+                        wake="wake" in q,
+                    )
             self.reply(b"OK\n", "text/plain")
 
     return WebServer((bind, port), Handler)
@@ -2774,9 +2831,29 @@ def build_parser() -> argparse.ArgumentParser:
     )
     ld = sub.add_parser(
         "leds",
-        help="switch all LEDs off or on (not saved; a wheel turn or click lights them again)",
+        help="switch all LEDs off or on (not saved; a wheel turn or click lights them again); "
+        "`leds back on|off` = the LEDs on the back for good (saved)",
     )
-    ld.add_argument("state", nargs="?", choices=("on", "off"), help="no value = print")
+    ld.add_argument(
+        "state", nargs="?", choices=("on", "off", "back"), help="no value = print"
+    )
+    ld.add_argument(
+        "value", nargs="?", choices=("on", "off"), help="back: on / off (none = print)"
+    )
+    sv = sub.add_parser(
+        "saver",
+        help="screen saver: the backlight dims after N idle minutes (saved); the first touch only wakes it",
+    )
+    sv.add_argument(
+        "minutes",
+        nargs="?",
+        choices=("off", *(str(m) for m in SAVER_MINUTES if m)),
+        help="idle minutes, or off = never dim; no value = print",
+    )
+    sub.add_parser(
+        "wake",
+        help="restart the screen saver's idle timer and brighten the display (remote requests alone never do)",
+    )
     vw = sub.add_parser(
         "view", help="show a Power page view, a port page, the board page or the menu"
     )
@@ -2824,6 +2901,8 @@ def cli_markdown(ap: argparse.ArgumentParser) -> str:
             "screenshot",
             "backlight",
             "leds",
+            "saver",
+            "wake",
         ],
         "Sharing the Mate between sessions": ["lock"],
         "Firmware, crashes, recovery": [
@@ -3204,7 +3283,25 @@ def main() -> int:
             print(f"{bytes(v)[0]} %")  # a set also brings the backlight back
             if args.percent is None and dark(dev, DARK_QUERY) & DARK_BACKLIGHT:
                 print("(switched off: dmctl backlight N brings it back)")
+    elif cmd == "saver":
+        if args.minutes is None:
+            print(saver_text(prefs(dev)))
+        else:
+            print(
+                saver_text(
+                    prefs(dev, saver=0 if args.minutes == "off" else int(args.minutes))
+                )
+            )
+    elif cmd == "wake":
+        was_dimmed = prefs(dev)["dimmed"]
+        prefs(dev, wake=True)
+        print("awake" + (" (was dimmed)" if was_dimmed else ""))
+    elif cmd == "leds" and args.state == "back":
+        p = prefs(dev, back_leds=None if args.value is None else args.value == "on")
+        print("on" if p["back_leds"] else "off")
     elif cmd == "leds":
+        if args.value is not None:
+            sys.exit("ERROR: leds on|off, or leds back on|off")
         if args.state is None:
             print("off" if dark(dev, DARK_QUERY) & DARK_LEDS else "on")
         else:

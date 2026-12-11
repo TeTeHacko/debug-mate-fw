@@ -96,6 +96,10 @@ input[type=range]{accent-color:var(--power);flex:1;min-width:120px}
   <section id="s-settings">
     <h2>Settings</h2>
     <div class="row"><label for="bl">Backlight</label><input type="range" id="bl" min="5" max="100"><span id="blv"></span></div>
+    <div class="row"><label for="saver">Screen saver</label>
+      <select id="saver" title="dim the backlight after this long without a touch on the Mate (remote requests do not count)"><option value="off">never</option><option>1</option><option>5</option><option>10</option><option>30</option></select><span class="dim">min</span>
+      <span id="dimmed" class="dim" hidden>dimmed</span><button id="wake" title="restart the idle timer and brighten the display">Wake</button></div>
+    <div class="row"><label for="backleds">Back LEDs</label><input type="checkbox" id="backleds" title="the baud scale and the line on the back of the Mate (the set rate, the rate the board sends, UART activity)"></div>
     <div class="row"><label>Current conversion</label>
       <button data-c="stock">stock compensation</button><button data-c="raw">raw INA228</button></div>
     <div class="row"><label>Firmware</label><span id="fwv">…</span><button id="fwup" hidden></button><button id="fwcheck" title="ask GitHub for the latest release">Check</button></div>
@@ -389,6 +393,12 @@ function renderStatus(s) {
   $("abres").textContent = u.autobaud === 1 ? "measuring…" : u.autobaud === 2 ? `measured ~${u.autobaud_measured} Bd` : u.autobaud === 3 ? "no rate found (traffic?)" : "";
   const bl = $("bl");
   if (document.activeElement !== bl) { bl.value = s.backlight; $("blv").textContent = s.backlight + " %"; }
+  for (const id of ["saver", "backleds", "wake"]) $(id).closest(".row").hidden = s.saver === undefined; /* an older firmware */
+  if (s.saver !== undefined) {
+    if (document.activeElement !== $("saver")) $("saver").value = s.saver ? String(s.saver) : "off";
+    if (document.activeElement !== $("backleds")) $("backleds").checked = s.back_leds;
+    $("dimmed").hidden = !s.dimmed;
+  }
   document.querySelectorAll("button[data-c]").forEach(e => e.classList.toggle("sel", (e.dataset.c === "raw") === s.raw));
   $("dev").textContent = `served over USB by dmctl web · free internal RAM ${Math.round(s.heap_internal / 1024)} KB · last reset: ${s.last_reset}${s.coredump === "ok" || s.coredump === "corrupt" ? " · a crash core dump is stored: dmctl coredump" : ""}`;
 }
@@ -795,6 +805,9 @@ document.querySelectorAll("button[data-c]").forEach(e => e.onclick = () => set({
 $("reset").onclick = () => set({reset: 1});
 $("bl").oninput = e => $("blv").textContent = e.target.value + " %";
 $("bl").onchange = e => set({backlight: e.target.value});
+$("saver").onchange = e => set({saver: e.target.value});
+$("backleds").onchange = e => set({backleds: e.target.checked ? 1 : 0});
+$("wake").onclick = () => set({wake: 1});
 $("tbs").replaceChildren(...TBS.map(([t, k]) => {
   const b = Object.assign(document.createElement("button"), {textContent: t});
   b.onclick = () => { tb = k; document.querySelectorAll("#tbs button").forEach((x, j) => x.classList.toggle("sel", j === k)); pollChart(); };

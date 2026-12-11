@@ -3,6 +3,8 @@
 #include "dm_settings.h"
 #include "dm_ui.h"
 
+#include <initializer_list>
+
 static void test_defaults_sanitize()
 {
     dm_settings_t s;
@@ -10,15 +12,38 @@ static void test_defaults_sanitize()
     CHECK(s.grove && s.baud == 9600 && s.power_view == 0 && s.backlight == 100, "defaults Grove/9600/0/100 %%");
     CHECK(!dm_settings_sanitize(&s), "defaults are valid");
 
-    dm_settings_t bad = {false, 0, 200, 50, 0, 0, false};
+    dm_settings_t bad = {false, 0, 200, 50, 0, 0, false, 10, true};
     CHECK(dm_settings_sanitize(&bad), "fixed something");
     CHECK(bad.baud == 9600 && bad.power_view == 0 && !bad.grove, "bad fields reset, valid kept: %u %u", bad.baud,
           bad.power_view);
     CHECK(bad.backlight == 50, "valid backlight kept");
-    dm_settings_t custom = {true, 250000, DM_POWER_VIEWS - 1, 5, 0, 0, false};
+    dm_settings_t custom = {true, 250000, DM_POWER_VIEWS - 1, 5, 0, 0, false, 10, true};
     CHECK(!dm_settings_sanitize(&custom) && custom.baud == 250000, "host-set non-preset baud is kept");
-    dm_settings_t huge = {true, 6000000, 0, 100, 0, 0, false};
+    dm_settings_t huge = {true, 6000000, 0, 100, 0, 0, false, 10, true};
     CHECK(dm_settings_sanitize(&huge) && huge.baud == 9600, "> 5 MBd rejected");
+}
+
+static void test_prefs_fields()
+{
+    dm_settings_t s;
+    dm_settings_defaults(&s);
+    CHECK(s.saver_min == 10 && s.back_leds, "defaults: saver 10 min, back LEDs on (an old NVS without the keys)");
+    for (unsigned m : {0u, 1u, 5u, 10u, 30u}) {
+        s.saver_min = (uint8_t)m;
+        CHECK(!dm_settings_sanitize(&s) && s.saver_min == m, "saver %u is valid", m);
+    }
+    for (unsigned m : {2u, 7u, 15u, 60u, 255u}) {
+        s.saver_min = (uint8_t)m;
+        CHECK(dm_settings_sanitize(&s) && s.saver_min == 10, "saver %u → the default", m);
+    }
+    dm_settings_t a, b;
+    dm_settings_defaults(&a);
+    b = a;
+    b.back_leds = false;
+    CHECK(!dm_settings_equal(&a, &b), "back LEDs are part of equality (saved)");
+    b = a;
+    b.saver_min = 0;
+    CHECK(!dm_settings_equal(&a, &b), "saver minutes are part of equality (saved)");
 }
 
 static void test_port_mode()
@@ -50,7 +75,7 @@ static void test_port_mode()
 
 static void test_backlight()
 {
-    dm_settings_t s = {true, 9600, 0, 4, 0, 0, false};
+    dm_settings_t s = {true, 9600, 0, 4, 0, 0, false, 10, true};
     CHECK(dm_settings_sanitize(&s) && s.backlight == 100, "4 %% → default");
     s.backlight = 101;
     CHECK(dm_settings_sanitize(&s) && s.backlight == 100, "101 %% → default");
@@ -123,6 +148,7 @@ static void test_saver()
 int main()
 {
     test_defaults_sanitize();
+    test_prefs_fields();
     test_port_mode();
     test_backlight();
     test_saver();

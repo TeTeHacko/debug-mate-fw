@@ -33,6 +33,8 @@
 #include "port.h"
 #include "power.h"
 #include "settings.h"
+#include "dm_saver.h"
+#include "saver.h"
 #include "dap_usb.h"
 #include "stream.h"
 #include "remote.h"
@@ -50,7 +52,6 @@ static const char *TAG = "ui";
 #define COL_WARN 0xE6A82F
 #define UI_TICK_MS 100
 #define SPLASH_MS 1200 /* the trace draws itself in the first 60 %; `dmctl pattern` = calibration frame */
-#define BAUD_BLINK_MS 1000
 #define POWER_REFRESH_MS 500
 #define MONITOR_H 132 /* UART monitor box height */
 #define PINS_REFRESH_MS 1000 /* pin state re-read while the pins view is shown */
@@ -236,7 +237,9 @@ static const cols_t k_cols_tile = {{-4, 69}, 69};       /* the menu tile (110 px
 #define TILE_ROWS 3
 
 static struct {
-    lv_obj_t *menu, *uart, *baud, *power, *board;
+    lv_obj_t *menu, *uart, *baud, *power, *board, *settings;
+    lv_obj_t *set_title, *set_hint, *set_row[DM_SET_ROWS], *set_label[DM_SET_ROWS], *set_value[DM_SET_ROWS];
+    lv_obj_t *menu_settings; /* the Settings pill under the board bubble */
     /* menu */
     lv_obj_t *menu_icons; /* who uses the Mate from the PC (update_menu_icons) */
     lv_obj_t *tile_uart, *tile_port_title, *tile_power, *menu_uart_info, *menu_power_info, *board_box, *menu_board, *menu_fw, *menu_mem;
@@ -389,7 +392,7 @@ static const char *target_name(void)
 static lv_obj_t *make_tile(lv_obj_t *parent, int x, const char *title, uint32_t color, lv_obj_t **info,
                            lv_obj_t **title_out)
 {
-    lv_obj_t *t = make_box(parent, x, 16, 132, 124);
+    lv_obj_t *t = make_box(parent, x, 14, 132, 116);
     lv_obj_set_style_radius(t, 36, 0);
     lv_obj_t *l = make_label(t, &s_font28, color, title);
     if (title_out) {
@@ -418,15 +421,25 @@ static void build_menu(void)
     /* The board in the XIAO socket (target.c) in a full-width bubble under the tiles: the chip,
      * then the firmware and the memories (the firmware scrolling when wider than the bubble). Its corners stay
      * inside the rounded cut-out. */
-    lv_obj_t *b = s_w.board_box = make_box(s_w.menu, 24, 148, 248, 72);
+    lv_obj_t *b = s_w.board_box = make_box(s_w.menu, 24, 136, 248, 72);
     lv_obj_set_style_radius(b, 28, 0);
     lv_obj_set_style_pad_all(b, 4, 0);
     s_w.menu_board = make_label(b, &s_font20, COL_FG, "");
     lv_obj_align(s_w.menu_board, LV_ALIGN_TOP_MID, 0, 0);
-    /* PC clients under the board bubble (only the active ones are shown) */
+    /* Settings: a small pill under the board bubble (the fourth menu item) */
+    lv_obj_t *sp = s_w.menu_settings = make_box(s_w.menu, 106, 212, 84, 24);
+    lv_obj_set_style_radius(sp, 12, 0);
+    lv_obj_set_style_border_width(sp, 2, 0);
+    lv_obj_set_style_pad_all(sp, 0, 0);
+    lv_obj_t *spl = make_label(sp, &s_font14, COL_FG, "Settings");
+    lv_obj_align(spl, LV_ALIGN_CENTER, 0, 0);
+    /* PC clients right of it (only the active ones are shown; what does not fit is cut) */
     s_w.menu_icons = make_label(s_w.menu, &s_font14, COL_DIM, "");
     lv_label_set_recolor(s_w.menu_icons, true);
-    lv_obj_align(s_w.menu_icons, LV_ALIGN_BOTTOM_MID, 0, -2);
+    lv_label_set_long_mode(s_w.menu_icons, LV_LABEL_LONG_MODE_CLIP);
+    lv_obj_set_width(s_w.menu_icons, 56);
+    lv_obj_set_height(s_w.menu_icons, lv_font_get_line_height(&s_font14));
+    lv_obj_set_pos(s_w.menu_icons, 194, 216);
     lv_obj_t **lines[2] = {&s_w.menu_fw, &s_w.menu_mem};
     for (int i = 0; i < 2; i++) {
         lv_obj_t *l = *lines[i] = make_label(b, &s_font14, COL_DIM, "");
@@ -808,6 +821,51 @@ static void build_baud(void)
     lv_obj_align(s_w.lbl_baud_next, LV_ALIGN_CENTER, 0, 52);
     lv_obj_t *h = make_label(s_w.baud, &s_font14, COL_DIM, "click = apply, hold = cancel");
     lv_obj_align(h, LV_ALIGN_BOTTOM_MID, 0, -8);
+}
+
+/* Settings: the screen saver and the back LEDs; a row's value is edited with the wheel after a click. */
+static const char *const k_saver_text[] = {"never", "1 min", "5 min", "10 min", "30 min"};
+
+static void build_settings(void)
+{
+    s_w.settings = make_screen();
+    s_w.set_title = make_label(s_w.settings, &s_font28, COL_ACCENT, "SETTINGS");
+    lv_obj_align(s_w.set_title, LV_ALIGN_TOP_MID, 0, 10);
+    static const char *const names[DM_SET_ROWS] = {"Screen saver", "Back LEDs"};
+    for (int i = 0; i < DM_SET_ROWS; i++) {
+        lv_obj_t *r = s_w.set_row[i] = make_box(s_w.settings, 20, 64 + 48 * i, 256, 40);
+        lv_obj_set_style_pad_ver(r, 0, 0);
+        lv_obj_set_style_pad_hor(r, 6, 0);
+        lv_obj_set_style_radius(r, 14, 0);
+        s_w.set_label[i] = make_label(r, &s_font20, COL_DIM, names[i]);
+        lv_obj_align(s_w.set_label[i], LV_ALIGN_LEFT_MID, 0, 0);
+        s_w.set_value[i] = make_label(r, &s_font20, COL_FG, "");
+        lv_obj_align(s_w.set_value[i], LV_ALIGN_RIGHT_MID, 0, 0);
+    }
+    s_w.set_hint = make_label(s_w.settings, &s_font14, COL_DIM, "");
+    lv_obj_set_style_text_align(s_w.set_hint, LV_TEXT_ALIGN_CENTER, 0);
+    lv_obj_align(s_w.set_hint, LV_ALIGN_BOTTOM_MID, 0, -10);
+}
+
+static void update_settings(void)
+{
+    int saver = 0;
+    for (int i = 0; i < DM_SAVER_CHOICES; i++) {
+        if (dm_saver_choices[i] == s_ui.saver_min) {
+            saver = i;
+        }
+    }
+    for (int i = 0; i < DM_SET_ROWS; i++) {
+        bool sel = s_ui.set_row == i;
+        bool edit = sel && s_ui.set_edit;
+        char v[24];
+        const char *txt = i == DM_SET_SAVER ? k_saver_text[saver] : s_ui.back_leds ? "on" : "off";
+        snprintf(v, sizeof v, edit ? "< %s >" : "%s", txt);
+        lv_label_set_text(s_w.set_value[i], v);
+        lv_obj_set_style_text_color(s_w.set_value[i], lv_color_hex(edit ? COL_ACCENT : COL_FG), 0);
+        set_selected(s_w.set_row[i], sel, edit ? COL_ACCENT : COL_FG);
+    }
+    lv_label_set_text(s_w.set_hint, s_ui.set_edit ? "wheel = change, click = done" : "click = change, hold = back");
 }
 
 /* Board summary (dm_target_rows): label / value rows between the title and the status line, all
@@ -1472,6 +1530,7 @@ static void render_page(void)
         set_selected(s_w.tile_uart, s_ui.menu_sel == DM_MENU_PORT, COL_UART);
         set_selected(s_w.tile_power, s_ui.menu_sel == DM_MENU_POWER, COL_POWER);
         set_selected(s_w.board_box, s_ui.menu_sel == DM_MENU_BOARD, COL_ACCENT);
+        set_selected(s_w.menu_settings, s_ui.menu_sel == DM_MENU_SETTINGS, COL_FG);
         update_menu_uart(true);
         lv_screen_load(s_w.menu);
         break;
@@ -1567,28 +1626,47 @@ static void render_page(void)
         update_board();
         lv_screen_load(s_w.board);
         break;
+    case DM_PAGE_SETTINGS:
+        update_settings();
+        lv_screen_load(s_w.settings);
+        break;
     }
 }
 
-/* Stock: outside BAUD the active baud group + backlight are lit; in BAUD the cursor and backlight blink at 1 Hz. */
+/* The back LEDs (dm_leds_frame): the set rate's group steady, the rate the board really sends blinking when it
+ * differs, the line = UART activity; Power: the bar graph; BAUD: the cursor. The persisted back_leds setting
+ * off = nothing lit. */
 static void update_leds(void)
 {
     static int bar;
+    static dm_leds_activity_t act;
+    uint32_t now = (uint32_t)(esp_timer_get_time() / 1000);
+    bridge_stats_t st;
+    bridge_get_stats(&st);
+    dm_leds_activity_update(&act, st.rx_bytes + st.tx_bytes, now);
+
+    dm_leds_scene_t sc = {
+        .page = DM_LEDS_PAGE_OTHER,
+        .back_leds = saver_back_leds(),
+        .set_group = dm_leds_rate_group(bridge_get_baud()),
+        .measured_group = dm_leds_rate_group(bridge_measured_baud()),
+        .cursor_idx = s_ui.baud_cursor,
+        .active_until_ms = act.until_ms,
+    };
     if (s_ui.page == DM_PAGE_POWER) {
         /* log current bar graph (1 µA … 0.5 A over the 9 LED groups) from the peak of the last
          * tick, falling back by one group per tick so short spikes stay visible. */
         int level = dm_chart_led_level(power_take_peak());
         bar = level >= bar ? level : bar - 1;
-        leds_write(dm_leds_bar_frame(bar, true));
-        return;
-    }
-    bar = 0;
-    if (s_ui.page == DM_PAGE_BAUD) {
-        bool bg = ((esp_timer_get_time() / 1000) / BAUD_BLINK_MS) % 2 == 0;
-        leds_write(dm_leds_baud_frame(s_ui.baud_cursor, bg));
+        sc.page = DM_LEDS_PAGE_POWER;
+        sc.bar = bar;
     } else {
-        leds_write(dm_leds_baud_frame(s_ui.baud_idx, true));
+        bar = 0;
+        if (s_ui.page == DM_PAGE_BAUD) {
+            sc.page = DM_LEDS_PAGE_BAUD;
+        }
     }
+    leds_write(dm_leds_frame(&sc, now));
 }
 
 static void apply_action(dm_ui_act_t act)
@@ -1626,6 +1704,10 @@ static void apply_action(dm_ui_act_t act)
         break;
     case DM_ACT_DISP_CLICK:
         dispview_click(); /* Enter + Ctrl: select in a menu, fire in Doom */
+        break;
+    case DM_ACT_PREFS_CHANGED:
+        saver_set_minutes(s_ui.saver_min);
+        saver_set_back_leds(s_ui.back_leds);
         break;
     case DM_ACT_NONE:
         break;
@@ -1690,6 +1772,7 @@ static void ui_task(void *arg)
     build_baud();
     build_power();
     build_board();
+    build_settings();
     render();
     lv_obj_delete(splash); /* no longer the active screen */
     lvgl_port_unlock();
@@ -1764,6 +1847,10 @@ static void ui_task(void *arg)
                     int n = dm_ui_port_rows(&s_ui, rows);
                     s_ui.port_sel = arg >= 0 && arg < n ? arg : 0;
                 }
+            } else if (v == UI_VIEW_PREFS) { /* dmctl view prefs */
+                s_ui.page = DM_PAGE_SETTINGS;
+                s_ui.set_row = 0;
+                s_ui.set_edit = false;
             } else if (v == UI_VIEW_BOARD || v == UI_VIEW_PINS) {
                 s_ui.page = DM_PAGE_BOARD;
                 s_ui.board_view = v == UI_VIEW_PINS ? DM_BOARD_VIEW_PINS : 0;
@@ -1828,11 +1915,17 @@ static void ui_task(void *arg)
             s_ui.i2c_role = role;
             changed = true;
         }
+        if (saver_minutes() != s_ui.saver_min || saver_back_leds() != s_ui.back_leds) { /* dmctl / the Web UI */
+            s_ui.saver_min = saver_minutes();
+            s_ui.back_leds = saver_back_leds();
+            changed = true;
+        }
         if (changed) {
             lvgl_port_lock(0);
             render();
             lvgl_port_unlock();
         }
+        saver_tick();
         persist_settings();
         lvgl_port_lock(0);
         update_power(false);
@@ -1881,6 +1974,8 @@ static void current_settings(dm_settings_t *s)
     s->port_mode = (uint8_t)s_ui.port_mode;
     s->i2c_role = (uint8_t)s_ui.i2c_role;
     s->pullups = s_ui.pullups;
+    s->saver_min = saver_minutes();
+    s->back_leds = saver_back_leds();
     dm_settings_sanitize(s); /* only the passive form is stored (no device role, IO = levels) */
 }
 
@@ -1929,14 +2024,18 @@ void ui_start(QueueHandle_t events)
         s_ui.baud_idx = s_ui.baud_cursor = idx;
     }
     display_set_brightness(st.backlight);
+    saver_init(st.saver_min, st.back_leds);
+    s_ui.saver_min = st.saver_min;
+    s_ui.back_leds = st.back_leds;
     bridge_start(st.baud, st.grove);
     if (st.port_mode != DM_PORT_UART) { /* the last passive port mode (dm_settings_sanitize) */
         port_set_pullups(st.pullups); /* before the mode: its pins come up with them */
         port_set(st.grove, (dm_port_mode_t)st.port_mode, DM_IO_LEVELS, (dm_i2c_role_t)st.i2c_role);
         s_ui.pullups = st.pullups;
     }
-    ESP_LOGI(TAG, "settings: %s, %lu Bd, power view %u, backlight %u %%", st.grove ? "Grove" : "XIAO",
-             (unsigned long)st.baud, st.power_view, st.backlight);
+    ESP_LOGI(TAG, "settings: %s, %lu Bd, power view %u, backlight %u %%, saver %u min, back LEDs %s",
+             st.grove ? "Grove" : "XIAO", (unsigned long)st.baud, st.power_view, st.backlight, st.saver_min,
+             st.back_leds ? "on" : "off");
     update_leds();
     /* Core 0 with LVGL: unpinned, the UI's per-tick work (menu strings, snapshots, label updates) also ran in
      * core 1's idle gaps, next to the INA228 sampler, which has only ~35 % of that core to spare. */

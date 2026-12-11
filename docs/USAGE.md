@@ -30,12 +30,35 @@ One grammar on every page:
 
 The pages:
 
-- **Menu:** the port tile (its title is the port's mode), POWER, and the board in the XIAO socket.
+- **Menu:** the port tile (its title is the port's mode), POWER, the board in the XIAO socket and a small
+  **Settings** pill under it (wheel order: Port, Power, Board, Settings).
 - **Port:** the live view of the port's mode; a click opens its settings — port (XIAO / Grove), mode
   (UART / I2C / IO), what the mode needs (baud, I2C role and device, IO type) and **View**: the
   mode's own view, the raw **log**, or **logic** (both pins live with the newest transactions).
 - **Power:** U / I / P, low power, statistics, graph.
 - **Board:** chip, firmware, bootloader; the wheel switches to the **pins** view.
+- **Settings:** the Mate's own settings. The wheel browses the rows, a click enters a row's value, the wheel
+  changes it (applied at once, saved after 2 s), a click or a long press leaves it:
+  **Screen saver** (never / 1 / 5 / 10 / 30 min) and **Back LEDs** (on / off).
+
+### Screen saver and the LEDs on the back
+
+After the set time (default 10 min) without a wheel turn, click or long press on the Mate the backlight dims to
+its minimum (5 %, not off: a dim picture shows it is alive; the saved brightness is not changed). The first touch
+only wakes it and does nothing else. Remote requests (`dmctl`, the Web UI, the TUI, `dmctl press`) do not keep it
+awake, so a polling Web UI does not hold it lit; `dmctl wake` (or the Web UI's Wake) does. A dark Mate
+(`dmctl backlight 0`) stays dark whether it is dimmed or not, and screenshots work while dimmed.
+
+The LEDs on the back (seen from behind: the 22 indicator LEDs in nine groups under the printed baud numbers, and
+the 14 LEDs of the line under the scale) show, outside the Power and BAUD pages:
+
+- the **set rate**: its group lights steadily (every rate above 921600 lights the last group);
+- the **rate the board really sends**, when it is known (measured by the auto-baud) and falls in another group:
+  that group **blinks** (250 ms on / off). It is forgotten when the set rate changes or the port leaves UART mode;
+- **UART activity** on the line: lit for ~60 ms after a byte moved in either direction, off without traffic.
+
+On the Power page the scale is the current's bar graph (the line stays lit), on the BAUD page the cursor and the
+line blink at 1 Hz, as before. **Back LEDs off** (saved) turns all of them off on every page.
 
 ### What the pictograms at the bottom of the menu mean
 
@@ -74,6 +97,7 @@ From the PC everything works without touching the Mate:
 | `dmctl status [--json]` | one line of everything; `--json` is what the Web UI gets |
 | `dmctl press cw\|ccw\|click\|long`, `view …`, `screenshot F.png` | the wheel, the pages and the screen remotely |
 | `dmctl leds on\|off`, `dmctl backlight 0\|5-100` | the LEDs (all 16 outputs: the ones under the board and the baud / bar-graph groups) and the display backlight, off or on |
+| `dmctl saver [off\|1\|5\|10\|30]`, `dmctl leds back [on\|off]`, `dmctl wake` | the screen saver's idle minutes and the back LEDs (both saved; no value = print), and a remote wake (restarts the idle timer, brightens the display) |
 
 A dark Mate (`dmctl leds off`, `dmctl backlight 0`) is for a camera or a dark room: the display keeps
 running and `screenshot` still works. Nothing of it is saved (a restart starts lit); a wheel turn,

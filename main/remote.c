@@ -21,6 +21,7 @@
 #include "port.h"
 #include "target.h"
 #include "dark.h"
+#include "saver.h"
 #include "display.h"
 #include "ui.h"
 #include "usb.h"
@@ -407,6 +408,11 @@ bool tud_vendor_control_xfer_cb(uint8_t rhport, uint8_t stage, tusb_control_requ
     case DM_REQ_DARK: {
         uint8_t flags = dark_request(req->wValue);
         return reply(rhport, req, &flags, 1);
+    }
+    case DM_REQ_PREFS: {
+        uint8_t v[3];
+        saver_prefs_request(req->wValue, req->wIndex, v);
+        return reply(rhport, req, v, sizeof v);
     }
     case DM_REQ_LOOPBACK:
         bridge_set_loopback(req->wValue != 0);

@@ -53,6 +53,8 @@ class FakeMate:
         self.i2c_out: list[bytes] = []  # DM_REQ_I2C payloads
         self.i2c_seq = 7
         self.dark = 0  # DM_REQ_DARK flags
+        self.prefs = [10, 1, 0]  # DM_REQ_PREFS: saver minutes, back LEDs, dimmed
+        self.prefs_req: list[tuple[int, int]] = []  # (wValue, wIndex)
 
     def ctrl_transfer(
         self, req_type: int, req: int, w_value: int = 0, w_index: int = 0, data=None
@@ -69,6 +71,16 @@ class FakeMate:
         if req_type == d.REQ_OUT:
             self.out.append((req, w_value, w_index))
             return b""
+        if req == d.PREFS:
+            self.prefs_req.append((w_value, w_index))
+            if w_value & 0xFF != 0xFF and w_value & 0xFF in d.SAVER_MINUTES:
+                self.prefs[0] = w_value & 0xFF
+                self.prefs[2] = 0  # a change wakes
+            if w_value >> 8 in (0, 1):
+                self.prefs[1] = w_value >> 8
+            if w_index == 1:
+                self.prefs[2] = 0
+            return bytes(self.prefs)
         if req == d.DARK:
             if w_value != 0xFFFF:
                 self.dark = w_value & 3
@@ -521,6 +533,8 @@ class Update(unittest.TestCase):
             ["update", "--check"],
             ["backlight"],
             ["leds"],
+            ["leds", "back"],
+            ["saver"],
         ):
             self.assertTrue(ro(*argv), argv)
         for argv in (
@@ -531,6 +545,9 @@ class Update(unittest.TestCase):
             ["backlight", "50"],
             ["backlight", "0"],
             ["leds", "off"],
+            ["leds", "back", "off"],
+            ["saver", "5"],
+            ["wake"],
             ["send", "x"],
             ["pins"],
             ["i2c", "scan"],
@@ -996,6 +1013,88 @@ class Dark(unittest.TestCase):
         with self.assertRaises(SystemExit) as e:
             self.run_cmd(Old(), "leds", "off")
         self.assertIn("a newer firmware", str(e.exception))
+
+
+class Prefs(unittest.TestCase):
+    """dmctl saver / leds back / wake: DM_REQ_PREFS (screen saver minutes, back LEDs, wake)."""
+
+    run_cmd = Dark.run_cmd
+
+    def test_saver(self) -> None:
+        m = FakeMate()
+        self.assertEqual(self.run_cmd(m, "saver"), "10 min")
+        self.assertEqual(self.run_cmd(m, "saver", "5"), "5 min")
+        self.assertEqual(m.prefs[0], 5)
+        self.assertEqual(m.prefs_req[-1], (0xFF05, 0), "LEDs byte = keep")
+        self.assertEqual(self.run_cmd(m, "saver", "off"), "off")
+        self.assertEqual(m.prefs[0], 0)
+        self.assertEqual(self.run_cmd(m, "saver"), "off")
+        self.assertEqual(m.prefs_req[-1], (0xFFFF, 0), "no value = query only")
+
+    def test_saver_shows_dimmed(self) -> None:
+        m = FakeMate()
+        m.prefs[2] = 1
+        self.assertEqual(self.run_cmd(m, "saver"), "10 min (dimmed)")
+
+    def test_bad_saver(self) -> None:
+        for bad in ("7", "60", "-1", "never"):
+            with self.assertRaises(SystemExit):
+                self.run_cmd(FakeMate(), "saver", bad)
+
+    def test_leds_back(self) -> None:
+        m = FakeMate()
+        self.assertEqual(self.run_cmd(m, "leds", "back"), "on")
+        self.assertEqual(m.prefs_req[-1], (0xFFFF, 0))
+        self.assertEqual(self.run_cmd(m, "leds", "back", "off"), "off")
+        self.assertEqual(m.prefs[1], 0)
+        self.assertEqual(m.prefs_req[-1], (0x00FF, 0), "saver byte = keep")
+        self.assertEqual(self.run_cmd(m, "leds", "back", "on"), "on")
+        self.assertEqual(m.dark, 0, "the DARK flags are not touched")
+
+    def test_leds_dark_unchanged(self) -> None:
+        m = FakeMate()
+        self.assertEqual(self.run_cmd(m, "leds", "off"), "off")
+        self.assertEqual(m.dark, 1)
+        self.assertEqual(m.prefs_req, [], "DARK does not touch the saved setting")
+        with self.assertRaises(SystemExit):
+            self.run_cmd(m, "leds", "on", "off")
+
+    def test_wake(self) -> None:
+        m = FakeMate()
+        m.prefs[2] = 1
+        self.assertEqual(self.run_cmd(m, "wake"), "awake (was dimmed)")
+        self.assertEqual(m.prefs_req[-1], (0xFFFF, 1))
+        self.assertEqual(m.prefs[2], 0)
+        self.assertEqual(self.run_cmd(m, "wake"), "awake")
+
+    def test_read_only_and_locks(self) -> None:
+        ns = argparse.Namespace
+        self.assertTrue(dmctl.lock_read_only("saver", ns(minutes=None)))
+        self.assertFalse(dmctl.lock_read_only("saver", ns(minutes="5")))
+        self.assertTrue(dmctl.lock_read_only("leds", ns(state="back", value=None)))
+        self.assertFalse(dmctl.lock_read_only("leds", ns(state="back", value="off")))
+        self.assertFalse(dmctl.lock_read_only("wake", ns()))
+
+    def test_old_firmware_stalls(self) -> None:
+        class Old(FakeMate):
+            def ctrl_transfer(self, req_type, req, *a, **kw):
+                if req == dmctl.PREFS:
+                    raise usb.core.USBError("STALL")
+                return super().ctrl_transfer(req_type, req, *a, **kw)
+
+        for argv in (("saver", "5"), ("wake",), ("leds", "back", "off")):
+            with self.assertRaises(SystemExit) as e:
+                self.run_cmd(Old(), *argv)
+            self.assertIn("a newer firmware", str(e.exception))
+        self.assertEqual(
+            dmctl.prefs_status(Old()), {}, "the status JSON just omits them"
+        )
+
+    def test_status_json_has_them(self) -> None:
+        self.assertEqual(
+            dmctl.prefs_status(FakeMate()),
+            {"saver": 10, "back_leds": True, "dimmed": False},
+        )
 
 
 if __name__ == "__main__":

@@ -2,6 +2,7 @@
 
 #include "dm_i2cemu.h"
 #include "dm_leds.h"
+#include "dm_saver.h"
 
 /*
  * One grammar on every page (dm_ui.h): the wheel browses at the current level and never leaves
@@ -19,6 +20,8 @@ void dm_ui_init(dm_ui_t *ui)
         .io_out = true, /* default Grove (stock: XIAO; a target XIAO often uses D6/D7 for I2C) */
         .baud_idx = 1,      /* 9600 like stock */
         .baud_cursor = 1,
+        .saver_min = DM_SAVER_DEFAULT_MIN,
+        .back_leds = true,
     };
 }
 
@@ -34,6 +37,10 @@ static dm_ui_act_t handle_menu(dm_ui_t *ui, dm_ev_t ev)
     case DM_EV_CLICK:
         if (ui->menu_sel == DM_MENU_BOARD) {
             ui->page = DM_PAGE_BOARD;
+        } else if (ui->menu_sel == DM_MENU_SETTINGS) {
+            ui->page = DM_PAGE_SETTINGS;
+            ui->set_row = 0;
+            ui->set_edit = false;
         } else if (ui->menu_sel == DM_MENU_PORT) {
             ui->page = DM_PAGE_PORT; /* the live view (monitor) following the newest line */
             ui->port_live = true;
@@ -359,6 +366,58 @@ static dm_ui_act_t handle_board(dm_ui_t *ui, dm_ev_t ev)
     return DM_ACT_NONE;
 }
 
+static int saver_choice(const dm_ui_t *ui)
+{
+    for (int i = 0; i < DM_SAVER_CHOICES; i++) {
+        if (dm_saver_choices[i] == ui->saver_min) {
+            return i;
+        }
+    }
+    return 0;
+}
+
+/* Settings: the wheel browses the rows; a click enters the row's value, where the wheel changes it
+ * (CW = more minutes / on, clamped); a click or a long press leaves the value. */
+static dm_ui_act_t handle_settings(dm_ui_t *ui, dm_ev_t ev)
+{
+    if (!ui->set_edit) {
+        switch (ev) {
+        case DM_EV_CW:
+            ui->set_row = (ui->set_row + 1) % DM_SET_ROWS;
+            break;
+        case DM_EV_CCW:
+            ui->set_row = (ui->set_row + DM_SET_ROWS - 1) % DM_SET_ROWS;
+            break;
+        case DM_EV_CLICK:
+            ui->set_edit = true;
+            break;
+        case DM_EV_LONG:
+            ui->page = DM_PAGE_MENU;
+            break;
+        }
+        return DM_ACT_NONE;
+    }
+    if (ev == DM_EV_CLICK || ev == DM_EV_LONG) {
+        ui->set_edit = false;
+        return DM_ACT_NONE;
+    }
+    int dir = ev == DM_EV_CW ? 1 : -1;
+    if (ui->set_row == DM_SET_SAVER) {
+        int i = saver_choice(ui) + dir;
+        if (i < 0 || i >= DM_SAVER_CHOICES) {
+            return DM_ACT_NONE;
+        }
+        ui->saver_min = dm_saver_choices[i];
+        return DM_ACT_PREFS_CHANGED;
+    }
+    bool on = dir > 0;
+    if (on == ui->back_leds) {
+        return DM_ACT_NONE;
+    }
+    ui->back_leds = on;
+    return DM_ACT_PREFS_CHANGED;
+}
+
 dm_ui_act_t dm_ui_handle(dm_ui_t *ui, dm_ev_t ev)
 {
     switch (ui->page) {
@@ -372,6 +431,8 @@ dm_ui_act_t dm_ui_handle(dm_ui_t *ui, dm_ev_t ev)
         return handle_power(ui, ev);
     case DM_PAGE_BOARD:
         return handle_board(ui, ev);
+    case DM_PAGE_SETTINGS:
+        return handle_settings(ui, ev);
     }
     return DM_ACT_NONE;
 }

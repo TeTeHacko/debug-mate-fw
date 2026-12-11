@@ -57,14 +57,15 @@ static const lcd_cmd_t k_panel_regs[] = {
 #define BL_BITS LEDC_TIMER_10_BIT
 #define BL_MAX_DUTY ((1u << 10) - 1)
 static unsigned s_bl_pct = DM_BACKLIGHT_MAX;
-static bool s_bl_on, s_bl_ready, s_bl_dark;
+static bool s_bl_on, s_bl_ready, s_bl_dark, s_bl_dimmed;
 
 static void bl_apply(void)
 {
     if (!s_bl_ready) {
         return;
     }
-    ledc_set_duty(BL_MODE, BL_CHANNEL, s_bl_on && !s_bl_dark ? dm_backlight_duty(s_bl_pct, BL_MAX_DUTY) : 0);
+    unsigned pct = s_bl_dimmed ? DM_BACKLIGHT_MIN : s_bl_pct; /* the screen saver: dim, the saved % stays */
+    ledc_set_duty(BL_MODE, BL_CHANNEL, s_bl_on && !s_bl_dark ? dm_backlight_duty(pct, BL_MAX_DUTY) : 0);
     ledc_update_duty(BL_MODE, BL_CHANNEL);
 }
 
@@ -77,6 +78,12 @@ void display_backlight(bool on)
 void display_set_dark(bool dark)
 {
     s_bl_dark = dark;
+    bl_apply();
+}
+
+void display_set_dimmed(bool dimmed)
+{
+    s_bl_dimmed = dimmed;
     bl_apply();
 }
 

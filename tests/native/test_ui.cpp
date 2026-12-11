@@ -329,14 +329,18 @@ static void test_ui_board()
 {
     dm_ui_t ui;
     dm_ui_init(&ui);
-    // Three menu items: CW UART → POWER → BOARD → UART, CCW the other way.
+    // Four menu items: CW UART → POWER → BOARD → SETTINGS → UART, CCW the other way.
     dm_ui_handle(&ui, DM_EV_CW);
     dm_ui_handle(&ui, DM_EV_CW);
     CHECK(ui.menu_sel == DM_MENU_BOARD, "cw twice → board");
     dm_ui_handle(&ui, DM_EV_CW);
+    CHECK(ui.menu_sel == DM_MENU_SETTINGS, "cw → settings");
+    dm_ui_handle(&ui, DM_EV_CW);
     CHECK(ui.menu_sel == DM_MENU_PORT, "cw wraps to uart");
     dm_ui_handle(&ui, DM_EV_CCW);
-    CHECK(ui.menu_sel == DM_MENU_BOARD, "ccw wraps to board");
+    CHECK(ui.menu_sel == DM_MENU_SETTINGS, "ccw wraps to settings");
+    dm_ui_handle(&ui, DM_EV_CCW);
+    CHECK(ui.menu_sel == DM_MENU_BOARD, "ccw → board");
     CHECK(dm_ui_handle(&ui, DM_EV_CLICK) == DM_ACT_NONE && ui.page == DM_PAGE_BOARD, "enter board");
     CHECK(dm_ui_handle(&ui, DM_EV_CLICK) == DM_ACT_TARGET_PROBE && ui.page == DM_PAGE_BOARD, "click = probe again");
     CHECK(dm_ui_handle(&ui, DM_EV_CW) == DM_ACT_PINS_READ && ui.page == DM_PAGE_BOARD &&
@@ -349,6 +353,54 @@ static void test_ui_board()
     CHECK(ui.page == DM_PAGE_BOARD, "wheel never leaves the page");
     CHECK(dm_ui_handle(&ui, DM_EV_LONG) == DM_ACT_NONE && ui.page == DM_PAGE_MENU && ui.menu_sel == DM_MENU_BOARD,
           "long = back, board stays selected");
+}
+
+static void test_ui_settings()
+{
+    dm_ui_t ui;
+    dm_ui_init(&ui);
+    CHECK(ui.saver_min == 10 && ui.back_leds, "defaults: saver 10 min, back LEDs on");
+    ui.menu_sel = DM_MENU_SETTINGS;
+    CHECK(dm_ui_handle(&ui, DM_EV_CLICK) == DM_ACT_NONE && ui.page == DM_PAGE_SETTINGS && ui.set_row == DM_SET_SAVER &&
+              !ui.set_edit,
+          "enter the page on the first row");
+    // the wheel browses the rows and wraps, never leaves the page
+    dm_ui_handle(&ui, DM_EV_CW);
+    CHECK(ui.set_row == DM_SET_BACK_LEDS, "cw → back LEDs");
+    dm_ui_handle(&ui, DM_EV_CW);
+    CHECK(ui.set_row == DM_SET_SAVER && ui.page == DM_PAGE_SETTINGS, "wraps");
+    dm_ui_handle(&ui, DM_EV_CCW);
+    CHECK(ui.set_row == DM_SET_BACK_LEDS, "ccw wraps back");
+    dm_ui_handle(&ui, DM_EV_CCW);
+
+    // screen saver value: click enters, the wheel steps through never / 1 / 5 / 10 / 30 and clamps
+    dm_ui_handle(&ui, DM_EV_CLICK);
+    CHECK(ui.set_edit, "click enters the value");
+    CHECK(dm_ui_handle(&ui, DM_EV_CW) == DM_ACT_PREFS_CHANGED && ui.saver_min == 30, "10 → 30");
+    CHECK(dm_ui_handle(&ui, DM_EV_CW) == DM_ACT_NONE && ui.saver_min == 30, "clamped at 30");
+    CHECK(dm_ui_handle(&ui, DM_EV_CCW) == DM_ACT_PREFS_CHANGED && ui.saver_min == 10, "30 → 10");
+    dm_ui_handle(&ui, DM_EV_CCW);
+    CHECK(ui.saver_min == 5, "→ 5");
+    dm_ui_handle(&ui, DM_EV_CCW);
+    CHECK(ui.saver_min == 1, "→ 1");
+    dm_ui_handle(&ui, DM_EV_CCW);
+    CHECK(ui.saver_min == 0, "→ never");
+    CHECK(dm_ui_handle(&ui, DM_EV_CCW) == DM_ACT_NONE && ui.saver_min == 0, "clamped at never");
+    CHECK(ui.page == DM_PAGE_SETTINGS && ui.set_edit && ui.set_row == DM_SET_SAVER, "the wheel stayed in the value");
+    CHECK(dm_ui_handle(&ui, DM_EV_CLICK) == DM_ACT_NONE && !ui.set_edit, "click leaves the value");
+
+    // back LEDs: CW = on, CCW = off; a long press leaves the value, the next one the page
+    dm_ui_handle(&ui, DM_EV_CW);
+    dm_ui_handle(&ui, DM_EV_CLICK);
+    CHECK(dm_ui_handle(&ui, DM_EV_CCW) == DM_ACT_PREFS_CHANGED && !ui.back_leds, "ccw = off");
+    CHECK(dm_ui_handle(&ui, DM_EV_CCW) == DM_ACT_NONE && !ui.back_leds, "already off");
+    CHECK(dm_ui_handle(&ui, DM_EV_CW) == DM_ACT_PREFS_CHANGED && ui.back_leds, "cw = on");
+    dm_ui_handle(&ui, DM_EV_LONG);
+    CHECK(ui.page == DM_PAGE_SETTINGS && !ui.set_edit, "long leaves the value only");
+    CHECK(dm_ui_handle(&ui, DM_EV_LONG) == DM_ACT_NONE && ui.page == DM_PAGE_MENU && ui.menu_sel == DM_MENU_SETTINGS,
+          "long on the rows → the menu, Settings stays selected");
+    dm_ui_handle(&ui, DM_EV_CLICK);
+    CHECK(ui.set_row == DM_SET_SAVER && !ui.set_edit, "re-entering starts on the first row, edit off");
 }
 
 static void test_ui_nav()
@@ -452,6 +504,7 @@ int main()
     test_encoder();
     test_ui_nav();
     test_ui_board();
+    test_ui_settings();
     test_port_modes();
     test_port_views();
     return check_summary();

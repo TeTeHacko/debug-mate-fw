@@ -53,7 +53,9 @@ The guide to what each feature is for: [`USAGE.md`](USAGE.md).
 | [`view`](#view) | show a Power page view, a port page, the board page or the menu |
 | [`screenshot`](#screenshot) | save the display as PNG |
 | [`backlight`](#backlight) | display backlight in percent (saved in the Mate) |
-| [`leds`](#leds) | switch all LEDs off or on (not saved; a wheel turn or click lights them again) |
+| [`leds`](#leds) | switch all LEDs off or on (not saved; a wheel turn or click lights them again); `leds back on|off` = the LEDs on the back for good (saved) |
+| [`saver`](#saver) | screen saver: the backlight dims after N idle minutes (saved); the first touch only wakes it |
+| [`wake`](#wake) | restart the screen saver's idle timer and brighten the display (remote requests alone never do) |
 
 **Sharing the Mate between sessions**
 
@@ -417,11 +419,11 @@ options:
 
 ```
 usage: dmctl view [-h]
-                  {u,low,stats,graph,board,pins,display,port,log,logic,settings,menu,splash}
+                  {u,low,stats,graph,board,pins,display,port,log,logic,settings,prefs,menu,splash}
                   [timebase]
 
 positional arguments:
-  {u,low,stats,graph,board,pins,display,port,log,logic,settings,menu,splash}
+  {u,low,stats,graph,board,pins,display,port,log,logic,settings,prefs,menu,splash}
   timebase              graph: 0=2.4 s 1=12 s 2=60 s 3=5 min; settings: the selected row (0 =
                         Port)
 
@@ -457,10 +459,32 @@ options:
 ## leds
 
 ```
-usage: dmctl leds [-h] [{on,off}]
+usage: dmctl leds [-h] [{on,off,back}] [{on,off}]
 
 positional arguments:
-  {on,off}    no value = print
+  {on,off,back}  no value = print
+  {on,off}       back: on / off (none = print)
+
+options:
+  -h, --help     show this help message and exit
+```
+
+## saver
+
+```
+usage: dmctl saver [-h] [{off,1,5,10,30}]
+
+positional arguments:
+  {off,1,5,10,30}  idle minutes, or off = never dim; no value = print
+
+options:
+  -h, --help       show this help message and exit
+```
+
+## wake
+
+```
+usage: dmctl wake [-h]
 
 options:
   -h, --help  show this help message and exit

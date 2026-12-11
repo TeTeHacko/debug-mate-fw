@@ -37,6 +37,9 @@ void bridge_log_text(const char *line); /* a whole line into the scrollback (the
 typedef enum { BRIDGE_AB_IDLE = 0, BRIDGE_AB_RUNNING, BRIDGE_AB_OK, BRIDGE_AB_FAILED } bridge_autobaud_state_t;
 void bridge_autobaud_start(void);
 /* raw: shortest pulse [25 ns ticks], bit time [1/16 ticks], pulses captured in the last run (diagnostics). */
+/* The rate the board really sends: the last auto-baud's result (0 = unknown). Forgotten when the set rate
+ * changes by other means or the pins leave UART mode. */
+uint32_t bridge_measured_baud(void);
 bridge_autobaud_state_t bridge_autobaud_state(uint32_t *measured, uint32_t raw[3]);
 
 /* What the board started to send (dm_rxsense): DM_SENSE_DISPLAY, DM_SENSE_TEXT, or

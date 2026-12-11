@@ -6,7 +6,7 @@
  *   click       acts on what is shown or goes one level deeper (enter, edit, confirm, probe)
  *   long press  goes one level up (back / cancel)
  *
- *   MENU   wheel: Port → Power → Board (wraps), click: enter; long press: corner calibration (ui.c)
+ *   MENU   wheel: Port → Power → Board → Settings (wraps), click: enter; long press: corner calibration (ui.c)
  *   PORT   the bridge pins (XIAO D6/D7 or Grove) in a mode: UART, I2C (Grove only) or IO.
  *          live view: UART monitor (wheel scrolls the history, CCW = older) / I2C devices / IO
  *          values (IO output: the wheel sets pin 1, CW = high, CCW = low); click: settings,
@@ -16,12 +16,16 @@
  *   BAUD   wheel moves the cursor (CW = right turn = the higher rate), click: apply, long: cancel
  *   POWER  wheel: view 0..3, click: the view's action (graph: time base, others: reset the
  *          statistics), long: MENU; entering and leaving reset the statistics
+ *   SETTINGS  wheel moves over the rows (screen saver, back LEDs), click enters the row's value, the wheel
+ *          changes it (applied at once, CW = more / on), click or long press leaves the value; long press
+ *          on the rows: MENU
  *   BOARD  wheel: summary ↔ pins (nRF52840 over SWD); click: probe again / read the pins again;
  *          long: MENU
  */
 #pragma once
 
 #include <stdbool.h>
+#include <stdint.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -32,10 +36,12 @@ extern "C" {
 #define DM_CHART_TIMEBASES 4 /* graph time bases, see ui.c */
 #define DM_BOARD_VIEWS 2
 #define DM_BOARD_VIEW_PINS 1
+#define DM_SET_ROWS 2 /* the Settings page: screen saver, back LEDs */
+typedef enum { DM_SET_SAVER, DM_SET_BACK_LEDS } dm_set_row_t;
 
-typedef enum { DM_PAGE_MENU, DM_PAGE_PORT, DM_PAGE_BAUD, DM_PAGE_POWER, DM_PAGE_BOARD } dm_page_t;
+typedef enum { DM_PAGE_MENU, DM_PAGE_PORT, DM_PAGE_BAUD, DM_PAGE_POWER, DM_PAGE_BOARD, DM_PAGE_SETTINGS } dm_page_t;
 typedef enum { DM_EV_CW, DM_EV_CCW, DM_EV_CLICK, DM_EV_LONG } dm_ev_t;
-typedef enum { DM_MENU_PORT = 0, DM_MENU_POWER = 1, DM_MENU_BOARD = 2, DM_MENU_ITEMS } dm_menu_item_t;
+typedef enum { DM_MENU_PORT = 0, DM_MENU_POWER = 1, DM_MENU_BOARD = 2, DM_MENU_SETTINGS = 3, DM_MENU_ITEMS } dm_menu_item_t;
 
 /* What the bridge pins do. On the XIAO port (a foreign board's D6/D7) UART, passive IO levels and
  * I2C sniffing — plus, as explicit choices, the I2C master (the board in the socket as an I2C
@@ -106,6 +112,7 @@ typedef enum {
     DM_ACT_DISP_LEFT,      /* display view: a wheel detent → Left held (dm_disp_wheel) */
     DM_ACT_DISP_RIGHT,     /* … Right held */
     DM_ACT_DISP_CLICK,     /* display view: a click → the board's action key (Enter + Ctrl) */
+    DM_ACT_PREFS_CHANGED,  /* Settings: new saver_min / back_leds */
 } dm_ui_act_t;
 
 typedef struct dm_ui {
@@ -130,6 +137,10 @@ typedef struct dm_ui {
     int power_view;
     int chart_tb; /* graph time base 0..DM_CHART_TIMEBASES-1 */
     int board_view; /* 0 summary, DM_BOARD_VIEW_PINS */
+    int set_row;     /* Settings: the row (dm_set_row_t) */
+    bool set_edit;   /* Settings: the wheel changes the row's value */
+    uint8_t saver_min; /* screen saver minutes (dm_saver_choices), mirrors the persisted setting */
+    bool back_leds;    /* the back LEDs on */
 } dm_ui_t;
 
 void dm_ui_init(dm_ui_t *ui);

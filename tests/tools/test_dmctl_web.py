@@ -96,6 +96,10 @@ class WebServer(unittest.TestCase):
             "comp=maybe",
             "eol=crcr",
             "pullups=2",
+            "saver=7",
+            "saver=0",
+            "backleds=2",
+            "wake=0",
         ):
             self.assertEqual(self.get("/api/set?" + query, data=b"")[0], 400, query)
         self.assertEqual(self.get("/api/uart?eol=nope", data=b"x")[0], 400)
@@ -120,6 +124,20 @@ class WebServer(unittest.TestCase):
                 (d.RESET_STATS, 0, 0),
                 (d.COMP, 1, 0),
             ],
+        )
+
+    def test_prefs(self) -> None:
+        mate = FakeMate()
+        self.devices = [mate]
+        self.assertEqual(self.get("/api/set?saver=30", data=b"")[0], 200)
+        self.assertEqual(mate.prefs_req[-1], (0xFF1E, 0))
+        self.assertEqual(self.get("/api/set?saver=off&backleds=0", data=b"")[0], 200)
+        self.assertEqual(mate.prefs_req[-1], (0x0000, 0))
+        self.assertEqual(self.get("/api/set?wake=1", data=b"")[0], 200)
+        self.assertEqual(mate.prefs_req[-1], (0xFFFF, 1))
+        st = json.loads(self.get("/api/status")[1])
+        self.assertEqual(
+            (st["saver"], st["back_leds"], st["dimmed"]), (0, False, False)
         )
 
     def test_body_too_large(self) -> None:

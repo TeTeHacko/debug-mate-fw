@@ -29,6 +29,8 @@ typedef struct {
     uint8_t port_mode;   /* dm_port_mode_t — only its passive form is kept (see sanitize) */
     uint8_t i2c_role;    /* dm_i2c_role_t: master / sniff; an emulated device comes back as sniff */
     bool pullups;        /* XIAO port, I2C / IO: the internal pull-ups on D6 / D7 */
+    uint8_t saver_min;   /* idle minutes before the backlight dims: 0 (never), 1, 5, 10, 30 (dm_saver.h) */
+    bool back_leds;      /* the LEDs on the back (scale + line) on; off = all 16 outputs 0 */
 } dm_settings_t;
 
 /* Defaults: Grove (a target XIAO often uses D6/D7 for I2C), 9600 Bd (stock), view 0, backlight 100 %. */
