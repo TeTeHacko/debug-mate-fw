@@ -31,6 +31,9 @@ typedef struct {
     bool pullups;        /* XIAO port, I2C / IO: the internal pull-ups on D6 / D7 */
     uint8_t saver_min;   /* idle minutes before the backlight dims: 0 (never), 1, 5, 10, 30 (dm_saver.h) */
     bool back_leds;      /* the LEDs on the back (scale + line) on; off = all 16 outputs 0 */
+    uint8_t rotation;    /* the display: 0 = normal, 1 = turned 180 degrees (NVS key "rot") */
+    uint8_t boot_screen; /* after a start: 0 menu, 1 power, 2 port, 3 the last page (NVS key "boot") */
+    uint8_t last_page;   /* the page shown when this was saved: 0 menu, 1 power, 2 port, 3 board (NVS key "lastpg") */
 } dm_settings_t;
 
 /* Defaults: Grove (a target XIAO often uses D6/D7 for I2C), 9600 Bd (stock), view 0, backlight 100 %. */
@@ -57,6 +60,10 @@ void dm_settings_saver_init(dm_settings_saver_t *sv, const dm_settings_t *loaded
  * (the caller then stores it and calls dm_settings_saver_saved()). */
 bool dm_settings_saver_update(dm_settings_saver_t *sv, const dm_settings_t *current, uint32_t now_ms);
 void dm_settings_saver_saved(dm_settings_saver_t *sv);
+
+/* The window's gap in a controller RAM axis of `ram` pixels of which `visible` show at offset `gap`: unchanged
+ * normally, moved to the other end of the RAM when the picture is turned 180 degrees. */
+int dm_panel_gap(int ram, int visible, int gap, bool flip);
 
 /* Backlight PWM duty for `percent` with perceptual (≈ gamma 2) scaling, clamped to
  * DM_BACKLIGHT_MIN..MAX; never 0 so the minimum stays visible. */

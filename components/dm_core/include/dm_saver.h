@@ -39,9 +39,14 @@ bool dm_saver_set_minutes(dm_saver_t *s, unsigned minutes, uint32_t now_ms);
 
 #define DM_PREFS_SAVER_CHANGED 1u
 #define DM_PREFS_LEDS_CHANGED 2u
-/* DM_REQ_PREFS wValue: low byte = saver minutes (0xFF = keep), high byte = back LEDs 0 / 1 (0xFF = keep); an
- * invalid value is kept. Returns DM_PREFS_* for what changed. */
-unsigned dm_prefs_request(uint8_t *minutes, bool *back_leds, uint16_t wValue);
+#define DM_PREFS_ROT_CHANGED 4u
+#define DM_PREFS_BOOT_CHANGED 8u
+/* DM_REQ_PREFS wValue: low byte = saver minutes (0xFF = keep), high byte = back LEDs 0 / 1 (0xFF = keep);
+ * wIndex bits 8..9 = rotation: 0 keep, 1 = 0 degrees, 2 = 180 degrees (3 is invalid). An invalid value is
+ * wIndex bits 12..14 = boot screen: 0 keep, 1 menu, 2 power, 3 port, 4 last (5..7 ignored); *boot is
+ * dm_boot_t (0 menu .. 3 last). An invalid value is kept. Returns DM_PREFS_* for what changed. */
+unsigned dm_prefs_request(uint8_t *minutes, bool *back_leds, uint8_t *rotation, uint8_t *boot, uint16_t wValue,
+                          uint16_t wIndex);
 
 #ifdef __cplusplus
 }

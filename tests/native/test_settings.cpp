@@ -12,14 +12,14 @@ static void test_defaults_sanitize()
     CHECK(s.grove && s.baud == 9600 && s.power_view == 0 && s.backlight == 100, "defaults Grove/9600/0/100 %%");
     CHECK(!dm_settings_sanitize(&s), "defaults are valid");
 
-    dm_settings_t bad = {false, 0, 200, 50, 0, 0, false, 10, true};
+    dm_settings_t bad = {false, 0, 200, 50, 0, 0, false, 10, true, 0, 0, 0};
     CHECK(dm_settings_sanitize(&bad), "fixed something");
     CHECK(bad.baud == 9600 && bad.power_view == 0 && !bad.grove, "bad fields reset, valid kept: %u %u", bad.baud,
           bad.power_view);
     CHECK(bad.backlight == 50, "valid backlight kept");
-    dm_settings_t custom = {true, 250000, DM_POWER_VIEWS - 1, 5, 0, 0, false, 10, true};
+    dm_settings_t custom = {true, 250000, DM_POWER_VIEWS - 1, 5, 0, 0, false, 10, true, 0, 0, 0};
     CHECK(!dm_settings_sanitize(&custom) && custom.baud == 250000, "host-set non-preset baud is kept");
-    dm_settings_t huge = {true, 6000000, 0, 100, 0, 0, false, 10, true};
+    dm_settings_t huge = {true, 6000000, 0, 100, 0, 0, false, 10, true, 0, 0, 0};
     CHECK(dm_settings_sanitize(&huge) && huge.baud == 9600, "> 5 MBd rejected");
 }
 
@@ -44,6 +44,46 @@ static void test_prefs_fields()
     b = a;
     b.saver_min = 0;
     CHECK(!dm_settings_equal(&a, &b), "saver minutes are part of equality (saved)");
+    b = a;
+    b.rotation = 1;
+    CHECK(!dm_settings_equal(&a, &b), "rotation is part of equality (saved)");
+
+    dm_settings_defaults(&s);
+    CHECK(s.rotation == 0, "default rotation: normal");
+    s.rotation = 1;
+    CHECK(!dm_settings_sanitize(&s) && s.rotation == 1, "180 degrees is valid");
+    s.rotation = 2;
+    CHECK(dm_settings_sanitize(&s) && s.rotation == 0, "an invalid rotation -> normal");
+
+    dm_settings_defaults(&s);
+    CHECK(s.boot_screen == 0 && s.last_page == 0, "defaults: boot to the menu (an old NVS without the keys)");
+    for (unsigned v = 0; v <= 3; v++) {
+        s.boot_screen = (uint8_t)v;
+        s.last_page = (uint8_t)v;
+        CHECK(!dm_settings_sanitize(&s) && s.boot_screen == v && s.last_page == v, "boot / last page %u valid", v);
+    }
+    s.boot_screen = 4;
+    CHECK(dm_settings_sanitize(&s) && s.boot_screen == 0 && s.last_page == 3, "an invalid boot screen -> menu");
+    s.last_page = 9;
+    CHECK(dm_settings_sanitize(&s) && s.last_page == 0, "an invalid last page -> menu");
+    dm_settings_defaults(&a);
+    b = a;
+    b.boot_screen = 2;
+    CHECK(!dm_settings_equal(&a, &b), "the boot screen is part of equality (saved)");
+    b = a;
+    b.last_page = 1;
+    CHECK(!dm_settings_equal(&a, &b), "the last page is part of equality (saved)");
+}
+
+// The visible window of the 320 x 240 RAM (296 x 240 shown, x gap 12): turned 180 degrees it must stay on
+// the glass, so the gap moves to the other end of the RAM axis.
+static void test_panel_gap()
+{
+    CHECK(dm_panel_gap(320, 296, 12, false) == 12, "normal: the gap as it is");
+    CHECK(dm_panel_gap(320, 296, 12, true) == 12, "turned: 320 - 296 - 12 = 12 (symmetric here)");
+    CHECK(dm_panel_gap(320, 296, 20, true) == 4, "turned: the other side of the RAM");
+    CHECK(dm_panel_gap(240, 240, 0, true) == 0, "a fully visible axis stays at 0");
+    CHECK(dm_panel_gap(320, 296, 0, true) == 24 && dm_panel_gap(320, 296, 24, true) == 0, "mirrored pair");
 }
 
 static void test_port_mode()
@@ -75,7 +115,7 @@ static void test_port_mode()
 
 static void test_backlight()
 {
-    dm_settings_t s = {true, 9600, 0, 4, 0, 0, false, 10, true};
+    dm_settings_t s = {true, 9600, 0, 4, 0, 0, false, 10, true, 0, 0, 0};
     CHECK(dm_settings_sanitize(&s) && s.backlight == 100, "4 %% → default");
     s.backlight = 101;
     CHECK(dm_settings_sanitize(&s) && s.backlight == 100, "101 %% → default");
@@ -148,6 +188,7 @@ static void test_saver()
 int main()
 {
     test_defaults_sanitize();
+    test_panel_gap();
     test_prefs_fields();
     test_port_mode();
     test_backlight();

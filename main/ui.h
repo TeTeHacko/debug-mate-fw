@@ -20,8 +20,8 @@ int ui_get_corner_radius(void);
 #define UI_VIEW_PINS 0xFC   /* ui_request_view(): the board page, pins view */
 #define UI_VIEW_DISPLAY 0xFB /* ui_request_view(): the port's display view (UART: the board's picture) */
 #define UI_VIEW_PORT 0xFA    /* ui_request_view(): the port's live view; arg = dm_port_view_t (-1: as it is) */
-#define UI_VIEW_PREFS 0xF8   /* ui_request_view(): the Settings page (screen saver, back LEDs) */
-#define UI_VIEW_SETTINGS 0xF9 /* ui_request_view(): the port's settings; arg = the selected row (-1: the first) */
+#define UI_VIEW_PREFS 0xF8   /* ui_request_view(): the Settings page on its first row */
+#define UI_VIEW_SETTINGS 0xF9 /* ui_request_view(): the Settings page; arg = the selected one of the port's rows, after the common ones (-1: the first) */
 void ui_request_view(int view, int tb);
 
 /* Screenshot over USB: request (async, UI task), poll ready, read RGB565 little-endian bytes. */

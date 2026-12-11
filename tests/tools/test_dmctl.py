@@ -53,7 +53,14 @@ class FakeMate:
         self.i2c_out: list[bytes] = []  # DM_REQ_I2C payloads
         self.i2c_seq = 7
         self.dark = 0  # DM_REQ_DARK flags
-        self.prefs = [10, 1, 0]  # DM_REQ_PREFS: saver minutes, back LEDs, dimmed
+        self.prefs = [
+            10,
+            1,
+            0,
+            0,
+            0,
+        ]  # DM_REQ_PREFS: saver minutes, back LEDs, dimmed, rotation (0 / 1), boot screen
+        self.prefs_len = 5  # an older firmware answers three or four bytes
         self.prefs_req: list[tuple[int, int]] = []  # (wValue, wIndex)
 
     def ctrl_transfer(
@@ -78,9 +85,13 @@ class FakeMate:
                 self.prefs[2] = 0  # a change wakes
             if w_value >> 8 in (0, 1):
                 self.prefs[1] = w_value >> 8
-            if w_index == 1:
+            if w_index & 1:
                 self.prefs[2] = 0
-            return bytes(self.prefs)
+            if (w_index >> 8) & 3 in (1, 2):
+                self.prefs[3] = ((w_index >> 8) & 3) - 1
+            if 1 <= (w_index >> 12) & 7 <= 4:
+                self.prefs[4] = ((w_index >> 12) & 7) - 1
+            return bytes(self.prefs[: min(self.prefs_len, data)])
         if req == d.DARK:
             if w_value != 0xFFFF:
                 self.dark = w_value & 3
@@ -1074,6 +1085,66 @@ class Prefs(unittest.TestCase):
         self.assertTrue(dmctl.lock_read_only("leds", ns(state="back", value=None)))
         self.assertFalse(dmctl.lock_read_only("leds", ns(state="back", value="off")))
         self.assertFalse(dmctl.lock_read_only("wake", ns()))
+        self.assertTrue(dmctl.lock_read_only("boot", ns(screen=None)))
+        self.assertFalse(dmctl.lock_read_only("boot", ns(screen="last")))
+        self.assertTrue(dmctl.lock_read_only("rotate", ns(degrees=None)))
+        self.assertFalse(dmctl.lock_read_only("rotate", ns(degrees="180")))
+
+    def test_rotate(self) -> None:
+        m = FakeMate()
+        self.assertEqual(self.run_cmd(m, "rotate"), "0 degrees")
+        self.assertEqual(m.prefs_req[-1], (0xFFFF, 0), "no value = query only")
+        self.assertEqual(self.run_cmd(m, "rotate", "180"), "180 degrees")
+        self.assertEqual(
+            m.prefs_req[-1], (0xFFFF, 0x0200), "wIndex bits 8..9 = 2: 180 degrees"
+        )
+        self.assertEqual(m.prefs[3], 1)
+        self.assertEqual(self.run_cmd(m, "rotate", "0"), "0 degrees")
+        self.assertEqual(m.prefs_req[-1], (0xFFFF, 0x0100), "1 = 0 degrees")
+        self.assertEqual(m.prefs[3], 0)
+        self.assertEqual(self.run_cmd(m, "saver", "5"), "5 min")
+        self.assertEqual(m.prefs_req[-1], (0xFF05, 0), "no rotation bits = keep")
+        self.assertEqual(self.run_cmd(m, "wake"), "awake")
+        self.assertEqual(m.prefs_req[-1], (0xFFFF, 1), "wake only")
+        with self.assertRaises(SystemExit):
+            self.run_cmd(m, "rotate", "90")
+
+    def test_rotate_old_firmware(self) -> None:
+        m = FakeMate()
+        m.prefs_len = 3  # the three-byte reply: no rotation
+        with self.assertRaises(SystemExit) as e:
+            self.run_cmd(m, "rotate", "180")
+        self.assertIn("a newer firmware", str(e.exception))
+        self.assertEqual(
+            dmctl.prefs_status(m), {"saver": 10, "back_leds": True, "dimmed": False}
+        )
+
+    def test_boot(self) -> None:
+        m = FakeMate()
+        self.assertEqual(self.run_cmd(m, "boot"), "menu")
+        self.assertEqual(m.prefs_req[-1], (0xFFFF, 0), "no value = query only")
+        self.assertEqual(self.run_cmd(m, "boot", "port"), "port")
+        self.assertEqual(m.prefs_req[-1], (0xFFFF, 0x3000), "bits 12..14 = 3: port")
+        self.assertEqual(self.run_cmd(m, "boot", "last"), "last")
+        self.assertEqual(m.prefs_req[-1], (0xFFFF, 0x4000))
+        self.assertEqual(self.run_cmd(m, "boot", "menu"), "menu")
+        self.assertEqual(m.prefs_req[-1], (0xFFFF, 0x1000))
+        self.assertEqual(self.run_cmd(m, "boot", "power"), "power")
+        self.assertEqual(m.prefs_req[-1], (0xFFFF, 0x2000))
+        self.assertEqual(self.run_cmd(m, "rotate", "180"), "180 degrees")
+        self.assertEqual(m.prefs_req[-1], (0xFFFF, 0x0200), "no boot bits = keep")
+        self.assertEqual(m.prefs[4], 1)
+        with self.assertRaises(SystemExit):
+            self.run_cmd(m, "boot", "never")
+
+    def test_boot_old_firmware(self) -> None:
+        m = FakeMate()
+        m.prefs_len = 4  # rotation but no boot screen
+        with self.assertRaises(SystemExit) as e:
+            self.run_cmd(m, "boot", "last")
+        self.assertIn("a newer firmware", str(e.exception))
+        self.assertEqual(self.run_cmd(m, "rotate"), "0 degrees")
+        self.assertNotIn("boot", dmctl.prefs_status(m))
 
     def test_old_firmware_stalls(self) -> None:
         class Old(FakeMate):
@@ -1093,7 +1164,13 @@ class Prefs(unittest.TestCase):
     def test_status_json_has_them(self) -> None:
         self.assertEqual(
             dmctl.prefs_status(FakeMate()),
-            {"saver": 10, "back_leds": True, "dimmed": False},
+            {
+                "saver": 10,
+                "back_leds": True,
+                "dimmed": False,
+                "rotation": 0,
+                "boot": "menu",
+            },
         )
 
 

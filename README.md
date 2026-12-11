@@ -26,7 +26,7 @@ sniff, test or simulate sensors, a logic analyzer, and updates over USB.
 | read levels, a DHT, an ultrasonic ranger | Port → IO | `dmctl io …` | [IO](docs/USAGE.md#the-two-ports-and-their-modes) |
 | know what is in the socket | BOARD: chip, firmware, bootloader, pins | `dmctl board`, `pins` | [the board](docs/USAGE.md#the-board-in-the-xiao-socket) |
 | show the board's own picture, play with the PC's keys | Port → View → display | `dmctl display`, Web UI ([protocol](docs/DISPLAY.md): COBS frames over the UART) | [display](docs/USAGE.md#the-boards-own-picture-dmctl-display) |
-| leave it on a desk | Settings: screen saver (dims when idle), back LEDs (the set and the measured baud rate, UART activity; switchable off) | `dmctl saver`, `leds back`, `wake`, Web UI | [screen saver and LEDs](docs/USAGE.md#screen-saver-and-the-leds-on-the-back) |
+| leave it on a desk, or upside down | Settings: screen saver (dims when idle), back LEDs (the set and the measured baud rate, UART activity; switchable off), display rotation 180°, corner radius, boot screen | `dmctl saver`, `leds back`, `rotate`, `boot`, `wake`, Web UI | [screen saver and LEDs](docs/USAGE.md#screen-saver-and-the-leds-on-the-back) |
 | use it from a browser / terminal | — | `dmctl web` (localhost:8080), `dmctl tui` | [getting around](docs/USAGE.md#getting-around) |
 | update it, inspect a crash | — | `dmctl update`, `dmctl coredump` | [updates, crashes](docs/USAGE.md#updates-crashes-and-troubleshooting) |
 | share it between agents / scripts | — | `dmctl lock take --who …`, `--lock T`, `lock release` | [sharing](docs/USAGE.md#sharing-the-mate-between-sessions) |
@@ -46,7 +46,7 @@ The wheel browses at the current level, a click acts or goes deeper, a long pres
 </tr>
 <tr>
 <td width="296" valign="top"><img src="https://git.rfa.cz/tth-pub/debug-mate-fw/releases/download/latest/screen-port-uart.png" alt="UART live view" width="296"><br>Port, UART: the target's log</td>
-<td width="296" valign="top"><img src="https://git.rfa.cz/tth-pub/debug-mate-fw/releases/download/latest/screen-port-uart-settings.png" alt="UART settings" width="296"><br>Port settings (click; rows follow the mode)</td>
+<td width="296" valign="top"><img src="https://git.rfa.cz/tth-pub/debug-mate-fw/releases/download/latest/screen-port-uart-settings.png" alt="UART settings" width="296"><br>Settings (click in the port's live view; the port's rows follow the mode)</td>
 </tr>
 <tr>
 <td width="296" valign="top"><img src="https://git.rfa.cz/tth-pub/debug-mate-fw/releases/download/latest/screen-port-i2c-device.png" alt="I2C" width="296"><br>I2C sniff / device: one line per transaction</td>

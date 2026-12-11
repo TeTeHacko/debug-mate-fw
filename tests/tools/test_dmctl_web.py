@@ -99,6 +99,8 @@ class WebServer(unittest.TestCase):
             "saver=7",
             "saver=0",
             "backleds=2",
+            "rotation=90",
+            "boot=never",
             "wake=0",
         ):
             self.assertEqual(self.get("/api/set?" + query, data=b"")[0], 400, query)
@@ -135,9 +137,14 @@ class WebServer(unittest.TestCase):
         self.assertEqual(mate.prefs_req[-1], (0x0000, 0))
         self.assertEqual(self.get("/api/set?wake=1", data=b"")[0], 200)
         self.assertEqual(mate.prefs_req[-1], (0xFFFF, 1))
+        self.assertEqual(self.get("/api/set?rotation=180", data=b"")[0], 200)
+        self.assertEqual(mate.prefs_req[-1], (0xFFFF, 0x0200))
+        self.assertEqual(self.get("/api/set?boot=last", data=b"")[0], 200)
+        self.assertEqual(mate.prefs_req[-1], (0xFFFF, 0x4000))
         st = json.loads(self.get("/api/status")[1])
         self.assertEqual(
-            (st["saver"], st["back_leds"], st["dimmed"]), (0, False, False)
+            (st["saver"], st["back_leds"], st["dimmed"], st["rotation"], st["boot"]),
+            (0, False, False, 180, "last"),
         )
 
     def test_body_too_large(self) -> None:

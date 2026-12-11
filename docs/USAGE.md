@@ -26,20 +26,27 @@ One grammar on every page:
 |---|---|
 | wheel | browse at the current level: pages, views, history, rows, values (right = next / down / higher) — never leaves the page |
 | click | act on what is shown or go one level deeper: enter, change, confirm, probe again |
-| long press | one level up: back / cancel (in the menu: calibrate the display's rounded corners) |
+| long press | one level up: back / cancel (in the menu: nothing) |
 
 The pages:
 
-- **Menu:** the port tile (its title is the port's mode), POWER, the board in the XIAO socket and a small
-  **Settings** pill under it (wheel order: Port, Power, Board, Settings).
-- **Port:** the live view of the port's mode; a click opens its settings — port (XIAO / Grove), mode
-  (UART / I2C / IO), what the mode needs (baud, I2C role and device, IO type) and **View**: the
-  mode's own view, the raw **log**, or **logic** (both pins live with the newest transactions).
+- **Menu:** the port tile (its title is the port's mode), POWER and the board in the XIAO socket (wheel
+  order: Port, Power, Board).
+- **Port:** the live view of the port's mode; a click opens **Settings** (below); a long press there goes back
+  to the live view, another one to the menu.
 - **Power:** U / I / P, low power, statistics, graph.
 - **Board:** chip, firmware, bootloader; the wheel switches to the **pins** view.
-- **Settings:** the Mate's own settings. The wheel browses the rows, a click enters a row's value, the wheel
-  changes it (applied at once, saved after 2 s), a click or a long press leaves it:
-  **Screen saver** (never / 1 / 5 / 10 / 30 min) and **Back LEDs** (on / off).
+- **Settings** (from the port's live view, `dmctl view prefs`): one list for everything adjustable on the Mate.
+  Every row works the same: the wheel moves over the rows, a click enters the row's value (shown as
+  `< value >`), the wheel changes it, a click confirms and leaves it, a long press leaves it too. The list scrolls
+  when it is longer than the screen; the title and the hint stay. First the common rows, which apply while the
+  wheel turns (saved after 2 s): **Backlight** (5 … 100 %), **Screen saver** (never / 1 / 5 / 10 / 30 min),
+  **Back LEDs** (on / off), **Rotation** (0° / 180°), **Corner radius** (2 … 120 px, see below) and **Boot screen**
+  (Menu / Power / Port / Last); then the port's own: port (XIAO / Grove), mode (UART / I2C / IO), what the mode needs
+  (**Baud**, I2C role and device, IO type) and **View**: the mode's own view, the raw **log**, or **logic** (both
+  pins live with the newest transactions). The port's rows apply on the click, so a passing value never drives the
+  target's pins; a long press while editing one cancels it. While the baud rate is edited the back LEDs show the
+  cursor.
 
 ### Screen saver and the LEDs on the back
 
@@ -50,15 +57,33 @@ awake, so a polling Web UI does not hold it lit; `dmctl wake` (or the Web UI's W
 (`dmctl backlight 0`) stays dark whether it is dimmed or not, and screenshots work while dimmed.
 
 The LEDs on the back (seen from behind: the 22 indicator LEDs in nine groups under the printed baud numbers, and
-the 14 LEDs of the line under the scale) show, outside the Power and BAUD pages:
+the 14 LEDs of the line under the scale) show, outside the Power page and the baud edit:
 
 - the **set rate**: its group lights steadily (every rate above 921600 lights the last group);
 - the **rate the board really sends**, when it is known (measured by the auto-baud) and falls in another group:
   that group **blinks** (250 ms on / off). It is forgotten when the set rate changes or the port leaves UART mode;
 - **UART activity** on the line: lit for ~60 ms after a byte moved in either direction, off without traffic.
 
-On the Power page the scale is the current's bar graph (the line stays lit), on the BAUD page the cursor and the
-line blink at 1 Hz, as before. **Back LEDs off** (saved) turns all of them off on every page.
+On the Power page the scale is the current's bar graph (the line stays lit), while the baud rate is edited in
+Settings the cursor and the line blink at 1 Hz. **Back LEDs off** (saved) turns all of them off on every page.
+
+### Corner radius and the boot screen
+
+**Corner radius** is the radius of the rounded-corner mask, the same value as `dmctl corner`. While its value is
+edited the red calibration frame is drawn over the page: turn the wheel until the frame follows the visible edge
+of the glass or the enclosure's cut-out (the frame is also what `dmctl pattern <radius>` shows). The radius is
+stored when the edit ends. A long press in the menu no longer starts a calibration.
+
+**Boot screen** is the page shown after the boot splash: **Menu** (the default), **Power**, **Port** (its live
+view) or **Last**, the page the Mate was on when the settings were last saved (Menu, Power, Port or Board; the
+Settings page counts as Port). `dmctl boot [menu|power|port|last]` sets or prints it.
+
+### Display rotation
+
+**Rotation** 180° (Settings, `dmctl rotate 180`, the Web UI; saved) turns the picture for a Mate mounted upside
+down. The display controller does it (its scan direction and the window position), so nothing else changes:
+screenshots, the corner calibration and `dmctl press` stay as they are, and the wheel still turns clockwise =
+the next value. It applies at once and also to the boot splash after the next restart.
 
 ### What the pictograms at the bottom of the menu mean
 
@@ -97,7 +122,7 @@ From the PC everything works without touching the Mate:
 | `dmctl status [--json]` | one line of everything; `--json` is what the Web UI gets |
 | `dmctl press cw\|ccw\|click\|long`, `view …`, `screenshot F.png` | the wheel, the pages and the screen remotely |
 | `dmctl leds on\|off`, `dmctl backlight 0\|5-100` | the LEDs (all 16 outputs: the ones under the board and the baud / bar-graph groups) and the display backlight, off or on |
-| `dmctl saver [off\|1\|5\|10\|30]`, `dmctl leds back [on\|off]`, `dmctl wake` | the screen saver's idle minutes and the back LEDs (both saved; no value = print), and a remote wake (restarts the idle timer, brightens the display) |
+| `dmctl saver [off\|1\|5\|10\|30]`, `dmctl leds back [on\|off]`, `dmctl rotate [0\|180]`, `dmctl boot [menu\|power\|port\|last]`, `dmctl wake` | the screen saver's idle minutes, the back LEDs, the display rotation and the boot screen (all saved; no value = print), and a remote wake (restarts the idle timer, brightens the display) |
 
 A dark Mate (`dmctl leds off`, `dmctl backlight 0`) is for a camera or a dark room: the display keeps
 running and `screenshot` still works. Nothing of it is saved (a restart starts lit); a wheel turn,

@@ -118,6 +118,7 @@ static void persist_settings(void);
 static int s_corner_r = DISP_CORNER_R;
 static lv_obj_t *s_corner_mask, *s_pattern;
 static int s_pat_r, s_pat_inset; /* active calibration pattern (s_pattern != NULL) */
+static bool s_edit_pat; /* the pattern belongs to the Settings' Corner radius row: only the frame, over the page */
 #define CORNER_STEP 2
 #define CORNER_MAX 120
 static volatile int s_req_pattern_r = -1, s_req_pattern_inset, s_req_corner_r = -1;
@@ -237,20 +238,17 @@ static const cols_t k_cols_tile = {{-4, 69}, 69};       /* the menu tile (110 px
 #define TILE_ROWS 3
 
 static struct {
-    lv_obj_t *menu, *uart, *baud, *power, *board, *settings;
-    lv_obj_t *set_title, *set_hint, *set_row[DM_SET_ROWS], *set_label[DM_SET_ROWS], *set_value[DM_SET_ROWS];
-    lv_obj_t *menu_settings; /* the Settings pill under the board bubble */
+    lv_obj_t *menu, *uart, *power, *board, *settings;
+    lv_obj_t *set_title, *set_hint, *set_row[DM_SET_ROWS_MAX], *set_label[DM_SET_ROWS_MAX], *set_value[DM_SET_ROWS_MAX];
     /* menu */
     lv_obj_t *menu_icons; /* who uses the Mate from the PC (update_menu_icons) */
     lv_obj_t *tile_uart, *tile_port_title, *tile_power, *menu_uart_info, *menu_power_info, *board_box, *menu_board, *menu_fw, *menu_mem;
     readout_t tile_power_vals[TILE_ROWS]; /* U / I / P in the POWER tile */
     /* uart */
-    lv_obj_t *lbl_uart_title, *prow[DM_PORT_ROWS_MAX], *prow_label[DM_PORT_ROWS_MAX], *prow_value[DM_PORT_ROWS_MAX],
-        *lbl_uart_info, *monitor, *port_live;
+    lv_obj_t *lbl_uart_title, *lbl_uart_info, *monitor, *port_live;
     lv_obj_t *la_cv, *la_text, *la_names[2]; /* the port's logic view */
     lv_obj_t *disp_cv, *disp_text;           /* the port's display view */
     /* baud */
-    lv_obj_t *lbl_baud_prev, *lbl_baud_cur, *lbl_baud_next;
     /* power */
     lv_obj_t *lbl_power_view, *lbl_power_err, *lbl_power_status;
     readout_t pro[POWER_ROWS]; /* voltage, current, … of the current view */
@@ -392,7 +390,7 @@ static const char *target_name(void)
 static lv_obj_t *make_tile(lv_obj_t *parent, int x, const char *title, uint32_t color, lv_obj_t **info,
                            lv_obj_t **title_out)
 {
-    lv_obj_t *t = make_box(parent, x, 14, 132, 116);
+    lv_obj_t *t = make_box(parent, x, 16, 132, 124);
     lv_obj_set_style_radius(t, 36, 0);
     lv_obj_t *l = make_label(t, &s_font28, color, title);
     if (title_out) {
@@ -421,25 +419,15 @@ static void build_menu(void)
     /* The board in the XIAO socket (target.c) in a full-width bubble under the tiles: the chip,
      * then the firmware and the memories (the firmware scrolling when wider than the bubble). Its corners stay
      * inside the rounded cut-out. */
-    lv_obj_t *b = s_w.board_box = make_box(s_w.menu, 24, 136, 248, 72);
+    lv_obj_t *b = s_w.board_box = make_box(s_w.menu, 24, 148, 248, 72);
     lv_obj_set_style_radius(b, 28, 0);
     lv_obj_set_style_pad_all(b, 4, 0);
     s_w.menu_board = make_label(b, &s_font20, COL_FG, "");
     lv_obj_align(s_w.menu_board, LV_ALIGN_TOP_MID, 0, 0);
-    /* Settings: a small pill under the board bubble (the fourth menu item) */
-    lv_obj_t *sp = s_w.menu_settings = make_box(s_w.menu, 106, 212, 84, 24);
-    lv_obj_set_style_radius(sp, 12, 0);
-    lv_obj_set_style_border_width(sp, 2, 0);
-    lv_obj_set_style_pad_all(sp, 0, 0);
-    lv_obj_t *spl = make_label(sp, &s_font14, COL_FG, "Settings");
-    lv_obj_align(spl, LV_ALIGN_CENTER, 0, 0);
-    /* PC clients right of it (only the active ones are shown; what does not fit is cut) */
+    /* PC clients under the board bubble (only the active ones are shown) */
     s_w.menu_icons = make_label(s_w.menu, &s_font14, COL_DIM, "");
     lv_label_set_recolor(s_w.menu_icons, true);
-    lv_label_set_long_mode(s_w.menu_icons, LV_LABEL_LONG_MODE_CLIP);
-    lv_obj_set_width(s_w.menu_icons, 56);
-    lv_obj_set_height(s_w.menu_icons, lv_font_get_line_height(&s_font14));
-    lv_obj_set_pos(s_w.menu_icons, 194, 216);
+    lv_obj_align(s_w.menu_icons, LV_ALIGN_BOTTOM_MID, 0, -2);
     lv_obj_t **lines[2] = {&s_w.menu_fw, &s_w.menu_mem};
     for (int i = 0; i < 2; i++) {
         lv_obj_t *l = *lines[i] = make_label(b, &s_font14, COL_DIM, "");
@@ -458,18 +446,6 @@ static void build_uart(void)
     s_w.uart = make_screen();
     lv_obj_t *t = s_w.lbl_uart_title = make_label(s_w.uart, &s_font28, COL_UART, "UART");
     lv_obj_align(t, LV_ALIGN_TOP_MID, 0, 10);
-
-    /* Settings: up to DM_PORT_ROWS_MAX rows (dm_ui_port_rows), label left, value right. Pitch 34 px:
-     * with five rows the last ends at 210, clear of the hint line at the bottom (36 px overlapped it). */
-    for (int i = 0; i < DM_PORT_ROWS_MAX; i++) {
-        lv_obj_t *r = s_w.prow[i] = make_box(s_w.uart, 30, 42 + 34 * i, 236, 32);
-        lv_obj_set_style_pad_ver(r, 0, 0);
-        lv_obj_set_overflow_visible(r, true); /* the 28 px value is taller than the row's inside */
-        s_w.prow_label[i] = make_label(r, &s_font20, COL_DIM, "");
-        lv_obj_align(s_w.prow_label[i], LV_ALIGN_LEFT_MID, 0, 0);
-        s_w.prow_value[i] = make_label(r, &s_font28, COL_FG, "");
-        lv_obj_align(s_w.prow_value[i], LV_ALIGN_RIGHT_MID, 0, 0);
-    }
 
     /* Logic view: both pins drawn from the analyzer's capture (update_logic). */
     s_la_buf = heap_caps_malloc(LA_W * LA_H * sizeof(uint16_t), MALLOC_CAP_SPIRAM);
@@ -665,7 +641,7 @@ static void update_uart_monitor(void)
         }
         show_monitor_lines();
     } else {
-        snprintf(info, sizeof info, "click = change, hold = back");
+        info[0] = '\0'; /* the Settings list is its own screen */
     }
     lv_label_set_text(s_w.lbl_uart_info, info);
 }
@@ -808,36 +784,29 @@ static void update_logic(char *info, size_t cap)
     snprintf(info, cap, "%s  %s", k_la_span_name[s_ui.la_zoom], host ? "PC capture" : "wheel = time");
 }
 
-static void build_baud(void)
-{
-    s_w.baud = make_screen();
-    lv_obj_t *t = make_label(s_w.baud, &s_font20, COL_DIM, "Baud rate");
-    lv_obj_align(t, LV_ALIGN_TOP_MID, 0, 16);
-    s_w.lbl_baud_cur = make_label(s_w.baud, &s_font48, COL_ACCENT, "");
-    lv_obj_align(s_w.lbl_baud_cur, LV_ALIGN_CENTER, 0, 0);
-    s_w.lbl_baud_prev = make_label(s_w.baud, &s_font20, COL_DIM, "");
-    lv_obj_align(s_w.lbl_baud_prev, LV_ALIGN_CENTER, 0, -52);
-    s_w.lbl_baud_next = make_label(s_w.baud, &s_font20, COL_DIM, "");
-    lv_obj_align(s_w.lbl_baud_next, LV_ALIGN_CENTER, 0, 52);
-    lv_obj_t *h = make_label(s_w.baud, &s_font14, COL_DIM, "click = apply, hold = cancel");
-    lv_obj_align(h, LV_ALIGN_BOTTOM_MID, 0, -8);
-}
-
-/* Settings: the screen saver and the back LEDs; a row's value is edited with the wheel after a click. */
+/* Settings: one list, the common rows (screen saver, back LEDs, rotation) and then the port's own
+ * (dm_ui_set_rows). Three rows fit between the title and the hint line; the list scrolls so that the selected
+ * row is in the middle where it can be (dm_ui_set_top). A click enters a row's value (`< value >`, the wheel
+ * changes it), a click confirms, a long press leaves it. */
+#define SET_ROW_Y 64
+#define SET_ROW_PITCH 48
 static const char *const k_saver_text[] = {"never", "1 min", "5 min", "10 min", "30 min"};
+static const char *const k_row_label[] = {"Port", "Mode", "Baud", "Timestamps", "Type", "Role", "Device", "View", "Fit",
+                                          "Screen saver", "Back LEDs", "Rotation", "Backlight", "Corner radius",
+                                          "Boot screen"};
+static const char *const k_boot_text[] = {"Menu", "Power", "Port", "Last"};
 
 static void build_settings(void)
 {
     s_w.settings = make_screen();
     s_w.set_title = make_label(s_w.settings, &s_font28, COL_ACCENT, "SETTINGS");
     lv_obj_align(s_w.set_title, LV_ALIGN_TOP_MID, 0, 10);
-    static const char *const names[DM_SET_ROWS] = {"Screen saver", "Back LEDs"};
-    for (int i = 0; i < DM_SET_ROWS; i++) {
-        lv_obj_t *r = s_w.set_row[i] = make_box(s_w.settings, 20, 64 + 48 * i, 256, 40);
+    for (int i = 0; i < DM_SET_ROWS_MAX; i++) {
+        lv_obj_t *r = s_w.set_row[i] = make_box(s_w.settings, 20, SET_ROW_Y, 256, 40);
         lv_obj_set_style_pad_ver(r, 0, 0);
         lv_obj_set_style_pad_hor(r, 6, 0);
         lv_obj_set_style_radius(r, 14, 0);
-        s_w.set_label[i] = make_label(r, &s_font20, COL_DIM, names[i]);
+        s_w.set_label[i] = make_label(r, &s_font20, COL_DIM, "");
         lv_obj_align(s_w.set_label[i], LV_ALIGN_LEFT_MID, 0, 0);
         s_w.set_value[i] = make_label(r, &s_font20, COL_FG, "");
         lv_obj_align(s_w.set_value[i], LV_ALIGN_RIGHT_MID, 0, 0);
@@ -847,25 +816,79 @@ static void build_settings(void)
     lv_obj_align(s_w.set_hint, LV_ALIGN_BOTTOM_MID, 0, -10);
 }
 
+/* The text of a row's value v (0..dm_ui_row_count-1); the baud rate and the like come from tables. */
+static const char *row_value_text(const dm_ui_t *ui, dm_port_row_t row, int v, char *buf, size_t cap)
+{
+    switch (row) {
+    case DM_ROW_PORT:
+        return v == 2 ? "Grove" : v == 1 ? "XIAO+PU" : "XIAO";
+    case DM_ROW_MODE:
+        return dm_port_mode_name[v];
+    case DM_ROW_BAUD:
+        snprintf(buf, cap, "%lu", (unsigned long)dm_baud_rates[v]);
+        return buf;
+    case DM_ROW_TIME:
+    case DM_ROW_BACK_LEDS:
+        return v ? "on" : "off";
+    case DM_ROW_IO_TYPE:
+        return dm_io_type_name[v];
+    case DM_ROW_I2C_ROLE:
+        return dm_i2c_role_name[v];
+    case DM_ROW_VIEW:
+        return dm_ui_view_value_name(ui, (dm_port_view_t)v);
+    case DM_ROW_DISP_FIT:
+        return v ? "inside" : "fill";
+    case DM_ROW_I2C_EMU:
+        return dm_emu_name[v];
+    case DM_ROW_SAVER:
+        return k_saver_text[v];
+    case DM_ROW_ROTATION:
+        return v ? "180\xC2\xB0" : "0\xC2\xB0";
+    case DM_ROW_BACKLIGHT:
+        snprintf(buf, cap, "%d %%", (v + 1) * DM_BACKLIGHT_STEP);
+        return buf;
+    case DM_ROW_CORNER:
+        snprintf(buf, cap, "%d px", DM_CORNER_MIN + v * DM_CORNER_STEP);
+        return buf;
+    case DM_ROW_BOOT:
+        return k_boot_text[v];
+    }
+    return "";
+}
+
 static void update_settings(void)
 {
-    int saver = 0;
-    for (int i = 0; i < DM_SAVER_CHOICES; i++) {
-        if (dm_saver_choices[i] == s_ui.saver_min) {
-            saver = i;
+    dm_port_row_t rows[DM_SET_ROWS_MAX];
+    int n = dm_ui_set_rows(&s_ui, rows);
+    int sel = s_ui.port_sel >= 0 && s_ui.port_sel < n ? s_ui.port_sel : 0;
+    int top = dm_ui_set_top(sel, n);
+    for (int i = 0; i < DM_SET_ROWS_MAX; i++) {
+        bool on = i < n && i >= top && i < top + DM_SET_VISIBLE;
+        lv_obj_set_hidden(s_w.set_row[i], !on);
+        if (!on) {
+            continue;
         }
-    }
-    for (int i = 0; i < DM_SET_ROWS; i++) {
-        bool sel = s_ui.set_row == i;
-        bool edit = sel && s_ui.set_edit;
-        char v[24];
-        const char *txt = i == DM_SET_SAVER ? k_saver_text[saver] : s_ui.back_leds ? "on" : "off";
+        bool is_sel = sel == i;
+        bool edit = is_sel && s_ui.set_edit;
+        char num[16], v[40];
+        const char *txt;
+        if (edit) {
+            txt = row_value_text(&s_ui, rows[i], s_ui.set_val, num, sizeof num);
+        } else if (rows[i] == DM_ROW_BAUD) {
+            snprintf(num, sizeof num, "%lu", (unsigned long)current_baud()); /* also a non-preset rate */
+            txt = num;
+        } else {
+            txt = row_value_text(&s_ui, rows[i], dm_ui_row_cur(&s_ui, rows[i]), num, sizeof num);
+        }
         snprintf(v, sizeof v, edit ? "< %s >" : "%s", txt);
+        lv_obj_set_pos(s_w.set_row[i], 20, SET_ROW_Y + SET_ROW_PITCH * (i - top));
+        lv_label_set_text(s_w.set_label[i], k_row_label[rows[i]]);
         lv_label_set_text(s_w.set_value[i], v);
         lv_obj_set_style_text_color(s_w.set_value[i], lv_color_hex(edit ? COL_ACCENT : COL_FG), 0);
-        set_selected(s_w.set_row[i], sel, edit ? COL_ACCENT : COL_FG);
+        set_selected(s_w.set_row[i], is_sel, edit ? COL_ACCENT : COL_FG);
     }
-    lv_label_set_text(s_w.set_hint, s_ui.set_edit ? "wheel = change, click = done" : "click = change, hold = back");
+    lv_label_set_text(s_w.set_hint, s_ui.set_edit ? "wheel = change, click = done, hold = cancel"
+                                                  : "click = change, hold = back");
 }
 
 /* Board summary (dm_target_rows): label / value rows between the title and the status line, all
@@ -1298,6 +1321,7 @@ static void show_pattern(int r, int inset)
     lv_obj_set_pos(p, 0, 0);
     lv_obj_set_size(p, DISP_HRES, DISP_VRES);
     lv_obj_set_style_bg_color(p, lv_color_hex(COL_BG), 0);
+    lv_obj_set_style_bg_opa(p, s_edit_pat ? LV_OPA_TRANSP : LV_OPA_COVER, 0);
     lv_obj_set_style_border_width(p, 0, 0);
     lv_obj_set_style_radius(p, 0, 0);
     lv_obj_set_style_pad_all(p, 0, 0);
@@ -1320,6 +1344,9 @@ static void show_pattern(int r, int inset)
         lv_obj_set_style_border_width(c, 0, 0);
         lv_obj_set_style_radius(c, 0, 0);
         lv_obj_set_pos(c, (i & 1) ? DISP_HRES - d - 8 : d, (i & 2) ? DISP_VRES - d - 8 : d);
+    }
+    if (s_edit_pat) {
+        return;
     }
     char buf[48];
     snprintf(buf, sizeof buf, "R=%d inset=%d", r, inset);
@@ -1510,9 +1537,28 @@ static lv_obj_t *s_preview; /* splash shown by `dmctl view splash`, replaced by 
 
 static void render_page(void);
 
+/* The Corner radius row: the mask follows the value at once and the frame is shown while it is edited. */
+static void sync_corner(void)
+{
+    if (s_corner_r != s_ui.corner_r) {
+        s_corner_r = s_ui.corner_r;
+        build_corner_mask();
+    }
+    if (dm_ui_editing_corner(&s_ui)) {
+        if (!s_pattern || !s_edit_pat || s_pat_r != s_corner_r) {
+            s_edit_pat = true;
+            show_pattern(s_corner_r, 0);
+        }
+    } else if (s_edit_pat) {
+        show_pattern(0, 0);
+        s_edit_pat = false;
+    }
+}
+
 static void render(void)
 {
     render_page();
+    sync_corner();
     if (s_corner_mask) { /* the display view passes the board's picture through as it is, corners too */
         lv_obj_set_hidden(s_corner_mask, display_view());
     }
@@ -1524,61 +1570,16 @@ static void render(void)
 
 static void render_page(void)
 {
-    char buf[64];
     switch (s_ui.page) {
     case DM_PAGE_MENU:
         set_selected(s_w.tile_uart, s_ui.menu_sel == DM_MENU_PORT, COL_UART);
         set_selected(s_w.tile_power, s_ui.menu_sel == DM_MENU_POWER, COL_POWER);
         set_selected(s_w.board_box, s_ui.menu_sel == DM_MENU_BOARD, COL_ACCENT);
-        set_selected(s_w.menu_settings, s_ui.menu_sel == DM_MENU_SETTINGS, COL_FG);
         update_menu_uart(true);
         lv_screen_load(s_w.menu);
         break;
     case DM_PAGE_PORT:
     {
-        dm_port_row_t rows[DM_PORT_ROWS_MAX];
-        int n = dm_ui_port_rows(&s_ui, rows);
-        static const char *const label[] = {"Port", "Mode", "Baud", "Timestamps", "Type", "Role", "Device", "View", "Fit"};
-        for (int i = 0; i < DM_PORT_ROWS_MAX; i++) {
-            bool on = !s_ui.port_live && i < n;
-            lv_obj_set_hidden(s_w.prow[i], !on);
-            if (!on) {
-                continue;
-            }
-            set_selected(s_w.prow[i], s_ui.port_sel == i, COL_ACCENT);
-            const char *v = buf;
-            switch (rows[i]) {
-            case DM_ROW_PORT:
-                v = target_name();
-                break;
-            case DM_ROW_MODE:
-                v = dm_port_mode_name[s_ui.port_mode];
-                break;
-            case DM_ROW_BAUD:
-                snprintf(buf, sizeof buf, "%lu", (unsigned long)current_baud());
-                break;
-            case DM_ROW_TIME:
-                v = s_ui.uart_ts ? "on" : "off";
-                break;
-            case DM_ROW_IO_TYPE:
-                v = dm_io_type_name[s_ui.io_type];
-                break;
-            case DM_ROW_I2C_ROLE:
-                v = dm_i2c_role_name[s_ui.i2c_role];
-                break;
-            case DM_ROW_VIEW:
-                v = dm_ui_view_name(&s_ui);
-                break;
-            case DM_ROW_DISP_FIT:
-                v = s_ui.disp_inside ? "inside" : "fill";
-                break;
-            case DM_ROW_I2C_EMU:
-                v = dm_emu_name[s_ui.i2c_emu];
-                break;
-            }
-            lv_label_set_text(s_w.prow_label[i], label[rows[i]]);
-            lv_label_set_text(s_w.prow_value[i], v);
-        }
         bool uart = port_shows_log(); /* the UART log, the raw I2C transactions: the scrollback */
         bool logic = s_ui.port_view == DM_VIEW_LOGIC;
         bool disp = display_view();
@@ -1592,31 +1593,16 @@ static void render_page(void)
         lv_obj_set_hidden(s_w.la_text, !(s_ui.port_live && logic));
         lv_obj_set_hidden(s_w.la_names[0], !(s_ui.port_live && logic));
         lv_obj_set_hidden(s_w.la_names[1], !(s_ui.port_live && logic));
-        snprintf(buf, sizeof buf, "%s%s", dm_port_mode_name[s_ui.port_mode], s_ui.port_live ? "" : " settings");
-        lv_label_set_text(s_w.lbl_uart_title, buf);
+        lv_label_set_text(s_w.lbl_uart_title, dm_port_mode_name[s_ui.port_mode]);
     }
-        update_uart_monitor();
-        lv_screen_load(s_w.uart);
-        break;
-    case DM_PAGE_BAUD: {
-        int c = s_ui.baud_cursor;
-        snprintf(buf, sizeof buf, "%lu", (unsigned long)dm_baud_rates[c]);
-        lv_label_set_text(s_w.lbl_baud_cur, buf);
-        if (c > 0) {
-            snprintf(buf, sizeof buf, "%lu", (unsigned long)dm_baud_rates[c - 1]);
+        if (s_ui.port_live) {
+            update_uart_monitor();
+            lv_screen_load(s_w.uart);
         } else {
-            buf[0] = '\0';
+            update_settings();
+            lv_screen_load(s_w.settings);
         }
-        lv_label_set_text(s_w.lbl_baud_prev, buf);
-        if (c < DM_BAUD_COUNT - 1) {
-            snprintf(buf, sizeof buf, "%lu", (unsigned long)dm_baud_rates[c + 1]);
-        } else {
-            buf[0] = '\0';
-        }
-        lv_label_set_text(s_w.lbl_baud_next, buf);
-        lv_screen_load(s_w.baud);
         break;
-    }
     case DM_PAGE_POWER:
         lv_label_set_text(s_w.lbl_power_view, k_power_views[s_ui.power_view]);
         lv_obj_align(s_w.lbl_power_view, LV_ALIGN_TOP_MID, 0, 8);
@@ -1625,10 +1611,6 @@ static void render_page(void)
     case DM_PAGE_BOARD:
         update_board();
         lv_screen_load(s_w.board);
-        break;
-    case DM_PAGE_SETTINGS:
-        update_settings();
-        lv_screen_load(s_w.settings);
         break;
     }
 }
@@ -1650,7 +1632,7 @@ static void update_leds(void)
         .back_leds = saver_back_leds(),
         .set_group = dm_leds_rate_group(bridge_get_baud()),
         .measured_group = dm_leds_rate_group(bridge_measured_baud()),
-        .cursor_idx = s_ui.baud_cursor,
+        .cursor_idx = s_ui.set_val,
         .active_until_ms = act.until_ms,
     };
     if (s_ui.page == DM_PAGE_POWER) {
@@ -1662,7 +1644,7 @@ static void update_leds(void)
         sc.bar = bar;
     } else {
         bar = 0;
-        if (s_ui.page == DM_PAGE_BAUD) {
+        if (dm_ui_editing_baud(&s_ui)) {
             sc.page = DM_LEDS_PAGE_BAUD;
         }
     }
@@ -1708,6 +1690,9 @@ static void apply_action(dm_ui_act_t act)
     case DM_ACT_PREFS_CHANGED:
         saver_set_minutes(s_ui.saver_min);
         saver_set_back_leds(s_ui.back_leds);
+        saver_set_rotation(s_ui.rotation);
+        saver_set_boot(s_ui.boot_screen);
+        display_set_brightness(s_ui.backlight); /* the corner radius follows in render() */
         break;
     case DM_ACT_NONE:
         break;
@@ -1715,19 +1700,13 @@ static void apply_action(dm_ui_act_t act)
 }
 
 /*
- * Corner-rounding calibration with the wheel (pattern is visible): wheel ±2 px, click = save to NVS
- * and use for the mask, long press = cancel. A long press in MENU starts the calibration.
+ * Corner-rounding calibration with the wheel while `dmctl pattern` shows the frame: wheel ±2 px, click = save
+ * to NVS and use for the mask, long press = cancel. (The Settings page's Corner radius row does it by itself.)
  * Returns true if it consumed the event.
  */
 static bool handle_calibration(dm_ev_t ev)
 {
-    if (!s_pattern) {
-        if (ev == DM_EV_LONG && s_ui.page == DM_PAGE_MENU) {
-            lvgl_port_lock(0);
-            show_pattern(s_corner_r, 0);
-            lvgl_port_unlock();
-            return true;
-        }
+    if (!s_pattern || s_edit_pat) {
         return false;
     }
     lvgl_port_lock(0);
@@ -1739,7 +1718,7 @@ static bool handle_calibration(dm_ev_t ev)
         show_pattern(s_pat_r - CORNER_STEP < CORNER_STEP ? CORNER_STEP : s_pat_r - CORNER_STEP, s_pat_inset);
         break;
     case DM_EV_CLICK:
-        s_corner_r = s_pat_r;
+        s_corner_r = s_ui.corner_r = (uint8_t)s_pat_r;
         settings_set_i32("corner_r", s_corner_r);
         build_corner_mask();
         show_pattern(0, 0);
@@ -1769,7 +1748,6 @@ static void ui_task(void *arg)
     lvgl_port_lock(0);
     build_menu();
     build_uart();
-    build_baud();
     build_power();
     build_board();
     build_settings();
@@ -1798,7 +1776,7 @@ static void ui_task(void *arg)
         if (s_req_pattern_r >= 0 || s_req_corner_r >= 0) {
             lvgl_port_lock(0);
             if (s_req_corner_r >= 0) {
-                s_corner_r = s_req_corner_r;
+                s_corner_r = s_ui.corner_r = (uint8_t)s_req_corner_r;
                 s_req_corner_r = -1;
                 build_corner_mask();
             }
@@ -1842,14 +1820,16 @@ static void ui_task(void *arg)
                     dm_ui_view_allowed(&s_ui, (dm_port_view_t)arg)) {
                     s_ui.port_view = (dm_port_view_t)arg;
                 }
-                if (v == UI_VIEW_SETTINGS) {
+                s_ui.set_edit = false;
+                if (v == UI_VIEW_SETTINGS) { /* the port's rows, after the common ones */
                     dm_port_row_t rows[DM_PORT_ROWS_MAX];
                     int n = dm_ui_port_rows(&s_ui, rows);
-                    s_ui.port_sel = arg >= 0 && arg < n ? arg : 0;
+                    s_ui.port_sel = DM_SET_COMMON + (arg >= 0 && arg < n ? arg : 0);
                 }
-            } else if (v == UI_VIEW_PREFS) { /* dmctl view prefs */
-                s_ui.page = DM_PAGE_SETTINGS;
-                s_ui.set_row = 0;
+            } else if (v == UI_VIEW_PREFS) { /* dmctl view prefs: Settings on its first row */
+                s_ui.page = DM_PAGE_PORT;
+                s_ui.port_live = false;
+                s_ui.port_sel = 0;
                 s_ui.set_edit = false;
             } else if (v == UI_VIEW_BOARD || v == UI_VIEW_PINS) {
                 s_ui.page = DM_PAGE_BOARD;
@@ -1894,9 +1874,8 @@ static void ui_task(void *arg)
         int host_idx = dm_baud_index(baud_now);
         bool changed = baud_now != shown_baud; /* also non-preset rates (auto-baud, host, dmctl) */
         shown_baud = baud_now;
-        if (host_idx >= 0 && host_idx != s_ui.baud_idx && s_ui.page != DM_PAGE_BAUD) {
+        if (host_idx >= 0 && host_idx != s_ui.baud_idx && !dm_ui_editing_baud(&s_ui)) {
             s_ui.baud_idx = host_idx;
-            s_ui.baud_cursor = host_idx;
             changed = true;
         }
         bool grove;
@@ -1915,9 +1894,14 @@ static void ui_task(void *arg)
             s_ui.i2c_role = role;
             changed = true;
         }
-        if (saver_minutes() != s_ui.saver_min || saver_back_leds() != s_ui.back_leds) { /* dmctl / the Web UI */
+        if (saver_minutes() != s_ui.saver_min || saver_back_leds() != s_ui.back_leds ||
+            saver_rotation() != s_ui.rotation || saver_boot() != s_ui.boot_screen ||
+            display_get_brightness() != s_ui.backlight) { /* dmctl / the Web UI */
+            s_ui.boot_screen = saver_boot();
+            s_ui.backlight = (uint8_t)display_get_brightness();
             s_ui.saver_min = saver_minutes();
             s_ui.back_leds = saver_back_leds();
+            s_ui.rotation = saver_rotation();
             changed = true;
         }
         if (changed) {
@@ -1926,6 +1910,14 @@ static void ui_task(void *arg)
             lvgl_port_unlock();
         }
         saver_tick();
+        static int saved_corner = -1; /* the radius is stored once its edit is over (dmctl corner too) */
+        if (saved_corner < 0) {
+            saved_corner = s_corner_r;
+        }
+        if (s_corner_r != saved_corner && !dm_ui_editing_corner(&s_ui) && !s_pattern) {
+            saved_corner = s_corner_r;
+            settings_set_i32("corner_r", s_corner_r);
+        }
         persist_settings();
         lvgl_port_lock(0);
         update_power(false);
@@ -1976,6 +1968,10 @@ static void current_settings(dm_settings_t *s)
     s->pullups = s_ui.pullups;
     s->saver_min = saver_minutes();
     s->back_leds = saver_back_leds();
+    s->rotation = saver_rotation();
+    s->boot_screen = saver_boot();
+    /* Only tracked while the boot screen is "last": otherwise every page change would be a flash write. */
+    s->last_page = s->boot_screen == DM_BOOT_LAST ? dm_ui_last_page(&s_ui) : s_saver.saved.last_page;
     dm_settings_sanitize(s); /* only the passive form is stored (no device role, IO = levels) */
 }
 
@@ -2021,12 +2017,17 @@ void ui_start(QueueHandle_t events)
     s_ui.power_view = st.power_view;
     int idx = dm_baud_index(st.baud);
     if (idx >= 0) {
-        s_ui.baud_idx = s_ui.baud_cursor = idx;
+        s_ui.baud_idx = idx;
     }
     display_set_brightness(st.backlight);
-    saver_init(st.saver_min, st.back_leds);
+    saver_init(st.saver_min, st.back_leds, st.rotation, st.boot_screen);
     s_ui.saver_min = st.saver_min;
     s_ui.back_leds = st.back_leds;
+    s_ui.rotation = st.rotation;
+    s_ui.boot_screen = st.boot_screen;
+    s_ui.backlight = st.backlight;
+    s_ui.corner_r = (uint8_t)s_corner_r;
+    dm_ui_boot(&s_ui, st.boot_screen, st.last_page); /* applied once the splash is over */
     bridge_start(st.baud, st.grove);
     if (st.port_mode != DM_PORT_UART) { /* the last passive port mode (dm_settings_sanitize) */
         port_set_pullups(st.pullups); /* before the mode: its pins come up with them */

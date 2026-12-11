@@ -56,7 +56,8 @@ bool dm_saver_set_minutes(dm_saver_t *s, unsigned minutes, uint32_t now_ms)
     return true;
 }
 
-unsigned dm_prefs_request(uint8_t *minutes, bool *back_leds, uint16_t wValue)
+unsigned dm_prefs_request(uint8_t *minutes, bool *back_leds, uint8_t *rotation, uint8_t *boot, uint16_t wValue,
+                          uint16_t wIndex)
 {
     unsigned changed = 0;
     unsigned m = wValue & 0xFF;
@@ -68,6 +69,22 @@ unsigned dm_prefs_request(uint8_t *minutes, bool *back_leds, uint16_t wValue)
     if (b <= 1 && (b != 0) != *back_leds) {
         *back_leds = b != 0;
         changed |= DM_PREFS_LEDS_CHANGED;
+    }
+    unsigned r = (wIndex >> 8) & 3u;
+    if (r == 1 || r == 2) {
+        uint8_t rot = (uint8_t)(r - 1);
+        if (rot != *rotation) {
+            *rotation = rot;
+            changed |= DM_PREFS_ROT_CHANGED;
+        }
+    }
+    unsigned bsel = (wIndex >> 12) & 7u;
+    if (bsel >= 1 && bsel <= 4) {
+        uint8_t bs = (uint8_t)(bsel - 1);
+        if (bs != *boot) {
+            *boot = bs;
+            changed |= DM_PREFS_BOOT_CHANGED;
+        }
     }
     return changed;
 }

@@ -12,7 +12,7 @@ udev rule of OpenOCD (product "*CMSIS-DAP*" → uaccess).
     tools/dmctl.py status --watch 1    # repeatedly every 1 s
     tools/dmctl.py target grove|xiao
     tools/dmctl.py baud 115200         # or: baud auto (measure the target's rate, needs traffic)
-    tools/dmctl.py press ccw click     # remote wheel / button (cw ccw click long; long in MENU = corner calibration!)
+    tools/dmctl.py press ccw click     # remote wheel / button (cw ccw click long)
     tools/dmctl.py screenshot [out.png] # the display as PNG (screen + corner mask)
     tools/dmctl.py comp raw|stock      # current without / with the stock compensation
     tools/dmctl.py log [-n 50] [--ts] [-f]   # UART scrollback from the Mate (timestamps as local time)
@@ -41,6 +41,8 @@ udev rule of OpenOCD (product "*CMSIS-DAP*" → uaccess).
     tools/dmctl.py tui                 # full-screen terminal UI: power, graph, UART log + console
     tools/dmctl.py web [--port 8080]  # the Web UI on http://localhost:8080, served over USB
     tools/dmctl.py backlight [0|5-100] # display backlight in % (saved); 0 = off (not saved), no value prints it
+    tools/dmctl.py boot [menu|power|port|last]  # the page shown after a start (saved); no value = print
+    tools/dmctl.py rotate [0|180]      # turn the display 180 degrees (saved); no value = print
     tools/dmctl.py leds [on|off]       # all LEDs under the board / on the baud groups off or on (not saved)
     tools/dmctl.py update [--check] [FILE.zip|FILE.bin]   # firmware update over USB (latest release)
     tools/dmctl.py coredump [-o core.bin] [--elf F] [--erase]  # the last crash: backtrace (+ the dump)
@@ -120,8 +122,9 @@ DARK, DARK_QUERY, DARK_LEDS, DARK_BACKLIGHT = 0x2F, 0xFFFF, 1, 2
 PREFS, PREFS_KEEP = (
     0x30,
     0xFF,
-)  # screen saver minutes + back LEDs (wValue low / high byte), wake (wIndex 1)
+)  # screen saver minutes + back LEDs (wValue low / high byte), wake (wIndex bit 0), rotation (bits 8..9), boot screen (bits 12..14)
 SAVER_MINUTES = (0, 1, 5, 10, 30)  # 0 = never
+BOOT_SCREENS = ("menu", "power", "port", "last")  # DM_REQ_PREFS boot screen, 0..3
 UART_TX, UART_TX_MAX, TARGET_INFO, PINS, PORT = 0x1E, 256, 0x1F, 0x20, 0x21
 PORT_LIVE, I2C, I2C_RESULT, I2C_MAX, IO_OUT, DIAG, EMU = (
     0x22,
@@ -243,8 +246,8 @@ VIEWS = {
     "port": 0xFA,  # the port's live view: the mode's own one
     "log": 0xFA,  # … its log
     "logic": 0xFA,  # … the logic analyzer
-    "settings": 0xF9,  # the port's settings (the number: the selected row, from 0)
-    "prefs": 0xF8,  # the Mate's own settings page (screen saver, back LEDs)
+    "settings": 0xF9,  # the Settings page (the number: the selected one of the port's rows, from 0)
+    "prefs": 0xF8,  # the Settings page on its first row (screen saver, back LEDs, rotation, then the port's)
     "menu": 0xFF,
     "splash": 0xFE,
 }
@@ -1195,34 +1198,51 @@ def dark(dev: Any, value: int) -> int:
         )
 
 
+def prefs_dict(r: bytes) -> dict:
+    """The "<BBBB" reply of DM_REQ_PREFS: saver minutes, back LEDs, dimmed, rotation (0 / 180 degrees;
+    absent in the older three-byte reply)."""
+    d: dict[str, Any] = {"saver": r[0], "back_leds": bool(r[1]), "dimmed": bool(r[2])}
+    if len(r) > 3:
+        d["rotation"] = 180 if r[3] else 0
+    if len(r) > 4:
+        d["boot"] = BOOT_SCREENS[r[4]] if r[4] < len(BOOT_SCREENS) else "menu"
+    return d
+
+
 def prefs(
     dev: Any,
     saver: int | None = None,
     back_leds: bool | None = None,
     wake: bool = False,
+    rotation: int | None = None,
+    boot: str | None = None,
 ) -> dict:
     """DM_REQ_PREFS: sets what is given (None = keep) and returns what is in effect now:
-    {"saver": minutes (0 = never), "back_leds": bool, "dimmed": bool}."""
+    {"saver": minutes (0 = never), "back_leds": bool, "dimmed": bool, "rotation": 0 | 180,
+    "boot": menu | power | port | last}; the last two are absent on an older firmware."""
     value = (PREFS_KEEP if back_leds is None else int(back_leds)) << 8 | (
         PREFS_KEEP if saver is None else saver
     )
+    index = int(wake) | (0 if rotation is None else (2 if rotation == 180 else 1) << 8)
+    if boot is not None:
+        index |= (BOOT_SCREENS.index(boot) + 1) << 12
     try:
-        r = bytes(dev.ctrl_transfer(REQ_IN, PREFS, value, int(wake), 3))
+        r = bytes(dev.ctrl_transfer(REQ_IN, PREFS, value, index, 5))
     except usb.core.USBError:
         sys.exit(
             "ERROR: this firmware has no screen saver / back-LED setting: a newer firmware is needed "
             "(dmctl update)"
         )
-    return {"saver": r[0], "back_leds": bool(r[1]), "dimmed": bool(r[2])}
+    return prefs_dict(r)
 
 
 def prefs_status(dev: Any) -> dict:
     """The same for the status JSON; empty on a firmware without it."""
     try:
-        r = bytes(dev.ctrl_transfer(REQ_IN, PREFS, 0xFFFF, 0, 3))
+        r = bytes(dev.ctrl_transfer(REQ_IN, PREFS, 0xFFFF, 0, 5))
     except usb.core.USBError:
         return {}
-    return {"saver": r[0], "back_leds": bool(r[1]), "dimmed": bool(r[2])}
+    return prefs_dict(r)
 
 
 def saver_text(p: dict) -> str:
@@ -1538,6 +1558,8 @@ def lock_read_only(cmd: str, args: argparse.Namespace) -> bool:
         "leds": get("state") is None
         or (get("state") == "back" and get("value") is None),
         "saver": get("minutes") is None,
+        "rotate": get("degrees") is None,
+        "boot": get("screen") is None,
         "corner": get("radius") is None,
         "display": bool(get("demo") or get("port")),  # not through the Mate
     }.get(cmd, False)
@@ -2487,6 +2509,8 @@ def make_web_server(
             choice(q, "comp", ("raw", "stock"))
             choice(q, "saver", ("off", *(str(m) for m in SAVER_MINUTES if m)))
             choice(q, "backleds", ("0", "1"))
+            choice(q, "rotation", ("0", "180"))
+            choice(q, "boot", BOOT_SCREENS)
             choice(q, "wake", ("1",))
             eol = EOL[choice(q, "eol", tuple(EOL)) or "lf"]
             baud = (
@@ -2532,7 +2556,13 @@ def make_web_server(
                     dev.ctrl_transfer(REQ_OUT, COMP, int(q["comp"] == "raw"), 0)
                 if backlight is not None:
                     dev.ctrl_transfer(REQ_IN, BACKLIGHT, backlight, 0, 1)
-                if "saver" in q or "backleds" in q or "wake" in q:
+                if (
+                    "saver" in q
+                    or "backleds" in q
+                    or "wake" in q
+                    or "rotation" in q
+                    or "boot" in q
+                ):
                     prefs(
                         dev,
                         saver=(0 if q["saver"] == "off" else int(q["saver"]))
@@ -2540,6 +2570,8 @@ def make_web_server(
                         else None,
                         back_leds=q["backleds"] == "1" if "backleds" in q else None,
                         wake="wake" in q,
+                        rotation=int(q["rotation"]) if "rotation" in q else None,
+                        boot=q.get("boot"),
                     )
             self.reply(b"OK\n", "text/plain")
 
@@ -2850,6 +2882,16 @@ def build_parser() -> argparse.ArgumentParser:
         choices=("off", *(str(m) for m in SAVER_MINUTES if m)),
         help="idle minutes, or off = never dim; no value = print",
     )
+    rt = sub.add_parser(
+        "rotate",
+        help="turn the display 180 degrees in the controller (saved; the screenshots and the UI are unchanged)",
+    )
+    rt.add_argument("degrees", nargs="?", choices=("0", "180"), help="no value = print")
+    bt = sub.add_parser(
+        "boot",
+        help="the page the Mate shows after a start: menu, power, port or last (the page it was on; saved)",
+    )
+    bt.add_argument("screen", nargs="?", choices=BOOT_SCREENS, help="no value = print")
     sub.add_parser(
         "wake",
         help="restart the screen saver's idle timer and brighten the display (remote requests alone never do)",
@@ -2902,6 +2944,8 @@ def cli_markdown(ap: argparse.ArgumentParser) -> str:
             "backlight",
             "leds",
             "saver",
+            "rotate",
+            "boot",
             "wake",
         ],
         "Sharing the Mate between sessions": ["lock"],
@@ -3292,6 +3336,20 @@ def main() -> int:
                     prefs(dev, saver=0 if args.minutes == "off" else int(args.minutes))
                 )
             )
+    elif cmd == "rotate":
+        p = prefs(dev, rotation=None if args.degrees is None else int(args.degrees))
+        if "rotation" not in p:
+            sys.exit(
+                "ERROR: this firmware cannot rotate the display: a newer firmware is needed (dmctl update)"
+            )
+        print(f"{p['rotation']} degrees")
+    elif cmd == "boot":
+        p = prefs(dev, boot=args.screen)
+        if "boot" not in p:
+            sys.exit(
+                "ERROR: this firmware has no boot screen setting: a newer firmware is needed (dmctl update)"
+            )
+        print(p["boot"])
     elif cmd == "wake":
         was_dimmed = prefs(dev)["dimmed"]
         prefs(dev, wake=True)

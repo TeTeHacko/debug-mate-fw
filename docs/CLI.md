@@ -55,6 +55,8 @@ The guide to what each feature is for: [`USAGE.md`](USAGE.md).
 | [`backlight`](#backlight) | display backlight in percent (saved in the Mate) |
 | [`leds`](#leds) | switch all LEDs off or on (not saved; a wheel turn or click lights them again); `leds back on|off` = the LEDs on the back for good (saved) |
 | [`saver`](#saver) | screen saver: the backlight dims after N idle minutes (saved); the first touch only wakes it |
+| [`rotate`](#rotate) | turn the display 180 degrees in the controller (saved; the screenshots and the UI are unchanged) |
+| [`boot`](#boot) | the page the Mate shows after a start: menu, power, port or last (the page it was on; saved) |
 | [`wake`](#wake) | restart the screen saver's idle timer and brighten the display (remote requests alone never do) |
 
 **Sharing the Mate between sessions**
@@ -479,6 +481,31 @@ positional arguments:
 
 options:
   -h, --help       show this help message and exit
+```
+
+## rotate
+
+```
+usage: dmctl rotate [-h] [{0,180}]
+
+positional arguments:
+  {0,180}     no value = print
+
+options:
+  -h, --help  show this help message and exit
+```
+
+## boot
+
+```
+usage: dmctl boot [-h] [{menu,power,port,last}]
+
+positional arguments:
+  {menu,power,port,last}
+                        no value = print
+
+options:
+  -h, --help            show this help message and exit
 ```
 
 ## wake

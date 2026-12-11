@@ -6,19 +6,21 @@
  *   click       acts on what is shown or goes one level deeper (enter, edit, confirm, probe)
  *   long press  goes one level up (back / cancel)
  *
- *   MENU   wheel: Port → Power → Board → Settings (wraps), click: enter; long press: corner calibration (ui.c)
+ *   MENU   wheel: Port → Power → Board (wraps), click: enter; long press: nothing
  *   PORT   the bridge pins (XIAO D6/D7 or Grove) in a mode: UART, I2C (Grove only) or IO.
  *          live view: UART monitor (wheel scrolls the history, CCW = older) / I2C devices / IO
- *          values (IO output: the wheel sets pin 1, CW = high, CCW = low); click: settings,
+ *          values (IO output: the wheel sets pin 1, CW = high, CCW = low); click: Settings,
  *          long: MENU.
- *          settings: rows from dm_ui_port_rows() (port, mode, baud + timestamps or IO type); wheel
- *          moves over them, click changes the row (baud opens BAUD), long: back to the live view
- *   BAUD   wheel moves the cursor (CW = right turn = the higher rate), click: apply, long: cancel
+ *          SETTINGS: one list, the common rows first (backlight, screen saver, back LEDs, rotation, corner
+ *          radius with the calibration frame, boot screen), then
+ *          dm_ui_port_rows() (port, mode, baud, timestamps / IO type / I2C role ...). The wheel moves over
+ *          the rows (CW = down; the list scrolls, dm_ui_set_top), a click enters the row's value, the
+ *          wheel changes it (CW = next / more / on), a click confirms and leaves it, a long press leaves
+ *          it too. The common rows apply while the wheel turns; the port rows (and the baud rate) apply on
+ *          the click — a passing value never drives the target's pins — and a long press cancels them.
+ *          A long press on the rows: back to the live view.
  *   POWER  wheel: view 0..3, click: the view's action (graph: time base, others: reset the
  *          statistics), long: MENU; entering and leaving reset the statistics
- *   SETTINGS  wheel moves over the rows (screen saver, back LEDs), click enters the row's value, the wheel
- *          changes it (applied at once, CW = more / on), click or long press leaves the value; long press
- *          on the rows: MENU
  *   BOARD  wheel: summary ↔ pins (nRF52840 over SWD); click: probe again / read the pins again;
  *          long: MENU
  */
@@ -36,12 +38,11 @@ extern "C" {
 #define DM_CHART_TIMEBASES 4 /* graph time bases, see ui.c */
 #define DM_BOARD_VIEWS 2
 #define DM_BOARD_VIEW_PINS 1
-#define DM_SET_ROWS 2 /* the Settings page: screen saver, back LEDs */
-typedef enum { DM_SET_SAVER, DM_SET_BACK_LEDS } dm_set_row_t;
 
-typedef enum { DM_PAGE_MENU, DM_PAGE_PORT, DM_PAGE_BAUD, DM_PAGE_POWER, DM_PAGE_BOARD, DM_PAGE_SETTINGS } dm_page_t;
+/* The port page has two levels: the live view and the Settings (port_live false). */
+typedef enum { DM_PAGE_MENU, DM_PAGE_PORT, DM_PAGE_POWER, DM_PAGE_BOARD } dm_page_t;
 typedef enum { DM_EV_CW, DM_EV_CCW, DM_EV_CLICK, DM_EV_LONG } dm_ev_t;
-typedef enum { DM_MENU_PORT = 0, DM_MENU_POWER = 1, DM_MENU_BOARD = 2, DM_MENU_SETTINGS = 3, DM_MENU_ITEMS } dm_menu_item_t;
+typedef enum { DM_MENU_PORT = 0, DM_MENU_POWER = 1, DM_MENU_BOARD = 2, DM_MENU_ITEMS } dm_menu_item_t;
 
 /* What the bridge pins do. On the XIAO port (a foreign board's D6/D7) UART, passive IO levels and
  * I2C sniffing — plus, as explicit choices, the I2C master (the board in the socket as an I2C
@@ -71,8 +72,25 @@ typedef enum {
     DM_ROW_I2C_EMU, /* the emulated device (dm_i2cemu) */
     DM_ROW_VIEW,    /* what the live view shows (dm_port_view_t) */
     DM_ROW_DISP_FIT, /* display view: fill the screen / fit inside the rounded corners (replaces TIME) */
+    /* the common rows at the top of the Settings page (they apply while the wheel turns) */
+    DM_ROW_SAVER,     /* screen saver minutes (dm_saver_choices) */
+    DM_ROW_BACK_LEDS, /* the LEDs on the back: off / on */
+    DM_ROW_ROTATION,  /* the display: 0 / 180 degrees */
+    DM_ROW_BACKLIGHT, /* 5 .. 100 % in steps of 5 */
+    DM_ROW_CORNER,    /* the rounded-corner mask's radius, DM_CORNER_MIN .. DM_CORNER_MAX in steps of 2 */
+    DM_ROW_BOOT,      /* the page shown after a start: menu / power / port / last */
 } dm_port_row_t;
 #define DM_PORT_ROWS_MAX 5
+#define DM_SET_COMMON 6 /* the rows before the port's own: backlight, screen saver, back LEDs, rotation, corner radius, boot screen */
+#define DM_BACKLIGHT_STEP 5
+#define DM_CORNER_MIN 2
+#define DM_CORNER_MAX 120
+#define DM_CORNER_STEP 2
+/* dm_settings_t.boot_screen: what is shown after a start; last_page: the page the Mate was on */
+typedef enum { DM_BOOT_MENU, DM_BOOT_POWER, DM_BOOT_PORT, DM_BOOT_LAST, DM_BOOT_CHOICES } dm_boot_t;
+typedef enum { DM_LAST_MENU, DM_LAST_POWER, DM_LAST_PORT, DM_LAST_BOARD, DM_LAST_PAGES } dm_last_page_t;
+#define DM_SET_ROWS_MAX (DM_SET_COMMON + DM_PORT_ROWS_MAX)
+#define DM_SET_VISIBLE 3 /* rows that fit on the screen between the title and the hint line */
 
 /* What the port's live view shows: the mode's own view (UART log, I2C devices with their values,
  * IO values), the raw I2C transactions (sniff / device), or the logic analyzer of the two pins. */
@@ -112,7 +130,7 @@ typedef enum {
     DM_ACT_DISP_LEFT,      /* display view: a wheel detent → Left held (dm_disp_wheel) */
     DM_ACT_DISP_RIGHT,     /* … Right held */
     DM_ACT_DISP_CLICK,     /* display view: a click → the board's action key (Enter + Ctrl) */
-    DM_ACT_PREFS_CHANGED,  /* Settings: new saver_min / back_leds */
+    DM_ACT_PREFS_CHANGED,  /* Settings: a common row changed (backlight, saver_min, back_leds, rotation, corner_r, boot_screen) */
 } dm_ui_act_t;
 
 typedef struct dm_ui {
@@ -133,23 +151,44 @@ typedef struct dm_ui {
     bool grove;      /* false = XIAO, true = Grove */
     bool pullups;    /* XIAO in I2C / IO: the Mate's internal pull-ups on D6 / D7 ("XIAO+PU") */
     int baud_idx;    /* active baudrate (index into dm_baud_rates) */
-    int baud_cursor; /* cursor in BAUD */
     int power_view;
     int chart_tb; /* graph time base 0..DM_CHART_TIMEBASES-1 */
     int board_view; /* 0 summary, DM_BOARD_VIEW_PINS */
-    int set_row;     /* Settings: the row (dm_set_row_t) */
-    bool set_edit;   /* Settings: the wheel changes the row's value */
+    bool set_edit;   /* Settings: the wheel changes the selected row's value (port_sel indexes dm_ui_set_rows) */
+    int set_val;     /* Settings: the value being edited (a port row's applies on the click) */
     uint8_t saver_min; /* screen saver minutes (dm_saver_choices), mirrors the persisted setting */
     bool back_leds;    /* the back LEDs on */
+    uint8_t rotation;  /* the display: 0 = normal, 1 = 180 degrees */
+    uint8_t backlight; /* % (the Settings row steps by 5) */
+    uint8_t corner_r;  /* px, the corner mask's radius (and the calibration frame while its row is edited) */
+    uint8_t boot_screen; /* dm_boot_t */
 } dm_ui_t;
 
 void dm_ui_init(dm_ui_t *ui);
 
 /* The settings rows of the port page for its current mode; returns their number. */
 int dm_ui_port_rows(const dm_ui_t *ui, dm_port_row_t rows[DM_PORT_ROWS_MAX]);
+/* The Settings page's rows: the three common ones, then dm_ui_port_rows(); returns their number. */
+int dm_ui_set_rows(const dm_ui_t *ui, dm_port_row_t rows[DM_SET_ROWS_MAX]);
+/* The first row shown when `sel` of `n` is selected and DM_SET_VISIBLE rows fit: the selection in the
+ * middle where it can be, the list never scrolled past its ends. */
+int dm_ui_set_top(int sel, int n);
+/* A row's values 0..count-1 and the one in effect now (the value being edited is ui->set_val). */
+int dm_ui_row_count(dm_port_row_t row);
+int dm_ui_row_cur(const dm_ui_t *ui, dm_port_row_t row);
+/* The Corner radius row's value being edited: the calibration frame is shown over the page. */
+bool dm_ui_editing_corner(const dm_ui_t *ui);
+/* The page to persist as dm_settings_t.last_page (the Settings page counts as the port), and the start-up
+ * page: boot_screen (dm_boot_t) / last_page (dm_last_page_t) → ui->page, the port's live view. */
+uint8_t dm_ui_last_page(const dm_ui_t *ui);
+void dm_ui_boot(dm_ui_t *ui, uint8_t boot_screen, uint8_t last_page);
+/* Settings with the baud row's value being edited (the back LEDs show the cursor then). */
+bool dm_ui_editing_baud(const dm_ui_t *ui);
 /* The live view's name for the current mode ("log", "devices", "values", "logic") and whether a
  * view exists in it (the raw I2C log only for sniff / device). */
 const char *dm_ui_view_name(const dm_ui_t *ui);
+/* … and the name of view v in the current mode (the Settings row's values). */
+const char *dm_ui_view_value_name(const dm_ui_t *ui, dm_port_view_t v);
 bool dm_ui_view_allowed(const dm_ui_t *ui, dm_port_view_t v);
 dm_ui_act_t dm_ui_handle(dm_ui_t *ui, dm_ev_t ev);
 

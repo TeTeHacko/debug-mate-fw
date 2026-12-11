@@ -6,7 +6,8 @@
 void dm_settings_defaults(dm_settings_t *s)
 {
     *s = (dm_settings_t){.grove = true, .baud = 9600, .power_view = 0, .backlight = DM_BACKLIGHT_MAX,
-                           .saver_min = DM_SAVER_DEFAULT_MIN, .back_leds = true};
+                           .saver_min = DM_SAVER_DEFAULT_MIN, .back_leds = true, .rotation = 0,
+                           .boot_screen = 0, .last_page = 0};
 }
 
 bool dm_settings_sanitize(dm_settings_t *s)
@@ -51,6 +52,18 @@ bool dm_settings_sanitize(dm_settings_t *s)
         s->saver_min = d.saver_min;
         fixed = true;
     }
+    if (s->rotation > 1) {
+        s->rotation = d.rotation;
+        fixed = true;
+    }
+    if (s->boot_screen > 3) {
+        s->boot_screen = d.boot_screen;
+        fixed = true;
+    }
+    if (s->last_page > 3) {
+        s->last_page = d.last_page;
+        fixed = true;
+    }
     return fixed;
 }
 
@@ -58,7 +71,8 @@ bool dm_settings_equal(const dm_settings_t *a, const dm_settings_t *b)
 {
     return a->grove == b->grove && a->baud == b->baud && a->power_view == b->power_view &&
            a->backlight == b->backlight && a->port_mode == b->port_mode && a->i2c_role == b->i2c_role &&
-           a->pullups == b->pullups && a->saver_min == b->saver_min && a->back_leds == b->back_leds;
+           a->pullups == b->pullups && a->saver_min == b->saver_min && a->back_leds == b->back_leds && a->rotation == b->rotation &&
+           a->boot_screen == b->boot_screen && a->last_page == b->last_page;
 }
 
 void dm_settings_saver_init(dm_settings_saver_t *sv, const dm_settings_t *loaded)
@@ -84,6 +98,11 @@ void dm_settings_saver_saved(dm_settings_saver_t *sv)
 {
     sv->saved = sv->pending;
     sv->dirty = false;
+}
+
+int dm_panel_gap(int ram, int visible, int gap, bool flip)
+{
+    return flip ? ram - visible - gap : gap;
 }
 
 uint32_t dm_backlight_duty(unsigned percent, uint32_t max_duty)

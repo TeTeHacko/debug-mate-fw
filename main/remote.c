@@ -410,7 +410,7 @@ bool tud_vendor_control_xfer_cb(uint8_t rhport, uint8_t stage, tusb_control_requ
         return reply(rhport, req, &flags, 1);
     }
     case DM_REQ_PREFS: {
-        uint8_t v[3];
+        uint8_t v[5];
         saver_prefs_request(req->wValue, req->wIndex, v);
         return reply(rhport, req, v, sizeof v);
     }
