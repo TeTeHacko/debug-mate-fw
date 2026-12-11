@@ -192,8 +192,9 @@ bool tud_vendor_control_xfer_cb(uint8_t rhport, uint8_t stage, tusb_control_requ
         power_snapshot_t p;
         power_get(&p);
         dm_sampler_status_t s = {p.sample_rate, p.alert_rate, p.i2c_errors, p.range_switches, p.blanked,
-                                 (float)p.win_min_A, (float)p.win_max_A, 0, 0};
+                                 (float)p.win_min_A, (float)p.win_max_A, 0, 0, 0, 0};
         stream_counters(&s.stream_frames, &s.stream_dropped);
+        display_flush_counters(&s.lcd_flushes, &s.lcd_pixels);
         dm_sampler_status_pack(&s, s_buf);
         return reply(rhport, req, s_buf, DM_SAMPLER_STATUS_SIZE);
     }

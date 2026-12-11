@@ -120,7 +120,9 @@ class FakeMate:
                 61500,
             )
         if req == d.GET_SAMPLER:
-            return struct.pack("<IIIIIffII", 4500, 4500, 0, 3, 1, 0.006, 0.009, 10, 0)
+            return struct.pack(
+                "<IIIIIffIIII", 4500, 4500, 0, 3, 1, 0.006, 0.009, 10, 0, 77, 12345
+            )
         if req == d.STATS:
             return struct.pack("<ffff", 0.007, 0.002, 0.022, 0.11)
         if req == d.AUTOBAUD:
@@ -593,6 +595,10 @@ def leaf_keys(d: dict, prefix: str = "") -> set[str]:
 
 
 class WebApi(unittest.TestCase):
+    def test_sampler_line_shows_lcd_counters(self) -> None:
+        out = dmctl.sampler(FakeMate())
+        self.assertIn("lcd 77 flushes 12345 px", out)
+
     def test_status_mapping(self) -> None:
         s = dmctl.web_status(FakeMate())
         self.assertEqual(s["version"], "9f5c966")

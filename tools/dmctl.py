@@ -308,6 +308,9 @@ def sampler(dev: usb.core.Device) -> str:
     if len(raw) >= 36:
         frames, dropped = struct.unpack_from("<II", raw, 28)
         out += f"\nstream frames sent {frames}  dropped on device {dropped}"
+    if len(raw) >= 44:
+        flushes, px = struct.unpack_from("<II", raw, 36)
+        out += f"\nlcd {flushes} flushes {px} px"
     return out
 
 

@@ -85,6 +85,22 @@ unsigned display_get_brightness(void)
     return s_bl_pct;
 }
 
+static volatile uint32_t s_flushes, s_pixels;
+static lv_display_flush_cb_t s_port_flush;
+
+static void counting_flush(lv_display_t *disp, const lv_area_t *area, uint8_t *px_map)
+{
+    s_flushes++;
+    s_pixels += (uint32_t)(lv_area_get_width(area) * lv_area_get_height(area));
+    s_port_flush(disp, area, px_map);
+}
+
+void display_flush_counters(uint32_t *flushes, uint32_t *pixels)
+{
+    *flushes = s_flushes;
+    *pixels = s_pixels;
+}
+
 lv_display_t *display_init(void)
 {
     const ledc_timer_config_t bl_timer = {
@@ -163,6 +179,8 @@ lv_display_t *display_init(void)
     };
     lv_display_t *disp = lvgl_port_add_disp(&disp_cfg);
     ESP_RETURN_ON_FALSE(disp, NULL, TAG, "lvgl_port_add_disp failed");
+    s_port_flush = lv_display_get_flush_cb(disp); /* esp_lvgl_port's: wrapped to count */
+    lv_display_set_flush_cb(disp, counting_flush);
     ESP_LOGI(TAG, "ST7789 %dx%d, gap x=%d y=%d", DISP_HRES, DISP_VRES, LCD_X_GAP, LCD_Y_GAP);
     return disp;
 }

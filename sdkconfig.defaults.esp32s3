@@ -13,3 +13,8 @@ CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ_240=y
 # belongs to TinyUSB (CDC + CMSIS-DAP). Logging goes via USB-Serial-JTAG only until
 # TinyUSB takes over the PHY; after that a dedicated channel is needed.
 CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG=y
+
+# 32 KB instruction cache (16 KB by default, shared by both cores): LVGL's rendering code on core 0
+# evicted the INA228 sampler's code on core 1, which then lost ~2-6 % of its samples on the menu page.
+# Costs 16 KB of internal RAM.
+CONFIG_ESP32S3_INSTRUCTION_CACHE_32KB=y

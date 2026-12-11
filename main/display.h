@@ -15,3 +15,5 @@ lv_display_t *display_init(void);
 void display_backlight(bool on);
 void display_set_brightness(unsigned percent); /* DM_BACKLIGHT_MIN..MAX %, perceptual scale */
 unsigned display_get_brightness(void);
+/* Cumulative LVGL flush calls and flushed pixels since boot (for `dmctl status`). */
+void display_flush_counters(uint32_t *flushes, uint32_t *pixels);

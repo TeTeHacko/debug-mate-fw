@@ -33,7 +33,7 @@ enum {
     DM_REQ_PATTERN = 0x08,     /* test frame: wValue = radius (0 = hide), wIndex = inset */
     DM_REQ_SET_CORNER = 0x09,  /* corner mask radius at runtime: wValue = radius */
     DM_REQ_GET_CORNER = 0x0A,  /* IN: u16 LE current corner mask radius */
-    DM_REQ_GET_SAMPLER = 0x0C, /* IN: dm_sampler_status (36 B, "<IIIIIffII") */
+    DM_REQ_GET_SAMPLER = 0x0C, /* IN: dm_sampler_status (44 B, "<IIIIIffIIII") */
     DM_REQ_INA_READ = 0x0B,    /* IN: raw INA228 register wValue, wLength = 2 or 3 bytes (MSB first); read-only */
     DM_REQ_SET_VIEW = 0x0E,    /* wValue = Power view (3 = graph, 0xFD = board, 0xFC = board pins, 0xFE = boot splash preview, other ≥ 4 = menu), wIndex = graph time base (0xFFFF keep) */
     /* 0x0F–0x12: removed (WiFi provisioning, WiFi status, OTA key, BLE probe); do not reuse. */
@@ -90,15 +90,17 @@ typedef struct {
 /* Serialization into exactly DM_STATUS_SIZE bytes (little endian, independent of struct padding). */
 void dm_status_pack(const dm_status_t *s, uint8_t out[DM_STATUS_SIZE]);
 
-/* Sampler health (DM_REQ_GET_SAMPLER), little endian "<IIIIIffII":
+/* Sampler health (DM_REQ_GET_SAMPLER), little endian "<IIIIIffIIII":
  * u32 sample_rate, alert_rate, i2c_errors, range_switches, blanked; f32 win_min_A, win_max_A;
- * u32 stream_frames (sent), stream_dropped (frames lost on the device). */
-#define DM_SAMPLER_STATUS_SIZE 36
+ * u32 stream_frames (sent), stream_dropped (frames lost on the device);
+ * u32 lcd_flushes, lcd_pixels (cumulative LVGL flush calls and flushed pixels: how much the display redraws). */
+#define DM_SAMPLER_STATUS_SIZE 44
 
 typedef struct {
     uint32_t sample_rate, alert_rate, i2c_errors, range_switches, blanked;
     float win_min_A, win_max_A;
     uint32_t stream_frames, stream_dropped;
+    uint32_t lcd_flushes, lcd_pixels;
 } dm_sampler_status_t;
 
 void dm_sampler_status_pack(const dm_sampler_status_t *s, uint8_t out[DM_SAMPLER_STATUS_SIZE]);

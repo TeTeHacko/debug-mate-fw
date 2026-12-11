@@ -432,8 +432,9 @@ static void build_menu(void)
         lv_obj_t *l = *lines[i] = make_label(b, &s_font14, COL_DIM, "");
         lv_obj_set_width(l, 208);
         lv_obj_set_style_text_align(l, LV_TEXT_ALIGN_CENTER, 0);
-        /* the firmware line scrolls when wider (the one moving line on the home screen), the memories stay */
-        lv_label_set_long_mode(l, i == 0 ? LV_LABEL_LONG_MODE_SCROLL_CIRCULAR : LV_LABEL_LONG_MODE_DOTS);
+        /* too wide: cut with "..." — a scrolling label redraws ~30 times a second for as long as the page is
+         * shown, which cost the INA228 sampler ~6 % of its samples on core 1 (cache / bus contention) */
+        lv_label_set_long_mode(l, LV_LABEL_LONG_MODE_DOTS);
         lv_obj_set_height(l, lv_font_get_line_height(&s_font14));
         lv_obj_align(l, LV_ALIGN_TOP_MID, 0, 24 + 17 * i);
     }
@@ -1374,7 +1375,9 @@ static void update_menu_uart(bool force)
     }
     shown = state;
     char buf[96];
-    lv_label_set_text(s_w.tile_port_title, dm_port_mode_name[s_ui.port_mode]);
+    if (strcmp(lv_label_get_text(s_w.tile_port_title), dm_port_mode_name[s_ui.port_mode]) != 0) {
+        lv_label_set_text(s_w.tile_port_title, dm_port_mode_name[s_ui.port_mode]); /* set_text always invalidates */
+    }
     if (s_ui.port_mode == DM_PORT_UART) {
         snprintf(buf, sizeof buf, "%s\n%lu\n#%06lx RX#  #%06lx TX#", target_name(), (unsigned long)current_baud(),
                  (unsigned long)((state & 1) ? COL_UART : COL_GRID),
@@ -1935,5 +1938,7 @@ void ui_start(QueueHandle_t events)
     ESP_LOGI(TAG, "settings: %s, %lu Bd, power view %u, backlight %u %%", st.grove ? "Grove" : "XIAO",
              (unsigned long)st.baud, st.power_view, st.backlight);
     update_leds();
-    xTaskCreate(ui_task, "ui", 6144, events, 3, NULL);
+    /* Core 0 with LVGL: unpinned, the UI's per-tick work (menu strings, snapshots, label updates) also ran in
+     * core 1's idle gaps, next to the INA228 sampler, which has only ~35 % of that core to spare. */
+    xTaskCreatePinnedToCore(ui_task, "ui", 6144, events, 3, NULL, 0);
 }

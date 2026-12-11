@@ -48,7 +48,9 @@ void dm_sampler_status_pack(const dm_sampler_status_t *s, uint8_t out[DM_SAMPLER
     p = put_f32(p, s->win_min_A);
     p = put_f32(p, s->win_max_A);
     p = put_u32(p, s->stream_frames);
-    put_u32(p, s->stream_dropped);
+    p = put_u32(p, s->stream_dropped);
+    p = put_u32(p, s->lcd_flushes);
+    put_u32(p, s->lcd_pixels);
 }
 
 bool dm_remote_baud(uint16_t wValue, uint16_t wIndex, uint32_t *baud)
