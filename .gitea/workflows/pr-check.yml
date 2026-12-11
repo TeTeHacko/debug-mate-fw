@@ -61,7 +61,7 @@ jobs:
           set -euo pipefail
           uvx "ruff@$RUFF_VERSION" check tools tests/tools
           uvx "ruff@$RUFF_VERSION" format --check tools tests/tools
-          for t in tools/dmctl.py tools/dmplot.py tools/dmtui.py tools/dmdisplay.py tools/gen_font_extra.py tools/bench_test.py; do
+          for t in tools/dmctl.py tools/dmplot.py tools/dmtui.py tools/dmdisplay.py tools/gen_font_extra.py tools/bench_test.py tools/fwcompare.py; do
             uv run --no-project --with-requirements "$t" --with "mypy==$MYPY_VERSION" mypy --ignore-missing-imports "$t"
           done
           # stdlib-only scripts of the private repo (not in the public export)
@@ -89,6 +89,8 @@ jobs:
         run: uv run --no-project --with-requirements tools/dmdisplay.py python -m unittest discover -v -s tests/tools -p test_dmdisplay.py
       - name: bench display5m tests (capture, decode and criteria against fake input)
         run: uv run --no-project --with-requirements tools/bench_test.py python -m unittest discover -v -s tests/tools -p test_bench_display5m.py
+      - name: fwcompare tests (alternating order, statistics, meter parsing, the table)
+        run: uv run --no-project --with-requirements tools/fwcompare.py python -m unittest discover -v -s tests/tools -p test_fwcompare.py
 
   firmware:
     runs-on: ubuntu-latest

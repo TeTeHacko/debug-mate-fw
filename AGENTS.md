@@ -90,6 +90,7 @@ short one (`--soak 5`) and leave the long ones to run overnight; do not hold a s
 version). After a release the bench runs the released builds of both: `dmctl update` (the Mate, from the published release) and
 `TARGET_DEVICEID="…" tools/xiao-console/run.sh --release` (the test XIAO's console, the release's `.hex`) — each then
 identifies itself with the release's version, not a local build's.
+C against Rust (the README table) on one Mate, images alternated, power from the USB meter's exporter: `TARGET_DEVICEID="…" tools/fwcompare.py --release [--rounds 4]` (or `--a C=FILE --b Rust=FILE`; `--table run.jsonl` re-renders a run).
 
 The firmware identifies itself as `XIAO Debug Mate` (`/dev/serial/by-id/usb-*_XIAO_Debug_Mate_<MAC>-if00`, CDC = UART
 bridge to the target); the ROM bootloader as `usb-Espressif_USB_JTAG_serial_debug_unit_<MAC with colons>-if00`.
