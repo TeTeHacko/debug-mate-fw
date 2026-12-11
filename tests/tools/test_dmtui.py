@@ -56,6 +56,16 @@ class Tui(unittest.IsolatedAsyncioTestCase):
             await settle(pilot, app)
             self.assertEqual(len(app.log_lines), 5)
 
+    async def test_ctrl_c_quits(self) -> None:
+        """GNU Screen's flow control eats ctrl+q: ctrl+c must quit too, even with the console focused."""
+        mate = FakeMate(list(LOG))
+        app = dmtui.DmTui(lambda: mate, period=60)
+        async with app.run_test(size=(120, 40)) as pilot:
+            await settle(pilot, app)
+            await pilot.press("ctrl+c")
+            await pilot.pause(0.05)
+            self.assertFalse(app.is_running)
+
     async def test_console_line_and_commands(self) -> None:
         mate = FakeMate(list(LOG))
         app = dmtui.DmTui(lambda: mate, period=60)

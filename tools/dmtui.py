@@ -136,6 +136,8 @@ class DmTui(App):
     TITLE = "XIAO Debug Mate"
     BINDINGS: ClassVar[list[Binding | tuple[str, str] | tuple[str, str, str]]] = [
         Binding("ctrl+q", "quit", "Quit"),
+        # GNU Screen / terminals with XON/XOFF flow control eat ctrl+q: ctrl+c quits too
+        Binding("ctrl+c", "quit", "Quit", show=False, priority=True),
         Binding("ctrl+t", "target", "Grove/XIAO"),
         Binding("ctrl+b", "autobaud", "Auto-baud"),
         Binding("ctrl+r", "reset", "Reset stats"),
