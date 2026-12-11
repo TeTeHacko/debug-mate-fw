@@ -135,6 +135,7 @@ dmctl la --trigger start --ms 50 --i2c -o cap.vcd    # trigger now|edge|start; V
 dmctl update --check; dmctl update   # firmware update over USB from the latest release
 dmctl diag; dmctl coredump           # last reset reason; a crash's backtrace with source lines
 dmctl screenshot screen.png          # what the display shows
+dmctl leds off; dmctl backlight 0    # dark Mate (not saved; the wheel / `leds on` / `backlight N` undo it)
 dmctl web                            # Web UI for a human: http://localhost:8080/
 ```
 

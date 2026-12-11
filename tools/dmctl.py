@@ -40,7 +40,8 @@ udev rule of OpenOCD (product "*CMSIS-DAP*" → uaccess).
     tools/dmctl.py pins [--watch]      # XIAO nRF52840 pin state over SWD: owner, direction, pull, level
     tools/dmctl.py tui                 # full-screen terminal UI: power, graph, UART log + console
     tools/dmctl.py web [--port 8080]  # the Web UI on http://localhost:8080, served over USB
-    tools/dmctl.py backlight [5-100]   # display backlight in % (saved); without a value prints it
+    tools/dmctl.py backlight [0|5-100] # display backlight in % (saved); 0 = off (not saved), no value prints it
+    tools/dmctl.py leds [on|off]       # all LEDs under the board / on the baud groups off or on (not saved)
     tools/dmctl.py update [--check] [FILE.zip|FILE.bin]   # firmware update over USB (latest release)
     tools/dmctl.py coredump [-o core.bin] [--elf F] [--erase]  # the last crash: backtrace (+ the dump)
     tools/dmctl.py --serial A1B2C3D4E5F6 status   # a specific unit when there are several
@@ -115,6 +116,7 @@ SCREENSHOT, SCREEN_READ, INPUT, BACKLIGHT, CHART, STATS = (
     0x1C,
     0x1D,
 )
+DARK, DARK_QUERY, DARK_LEDS, DARK_BACKLIGHT = 0x2F, 0xFFFF, 1, 2
 UART_TX, UART_TX_MAX, TARGET_INFO, PINS, PORT = 0x1E, 256, 0x1F, 0x20, 0x21
 PORT_LIVE, I2C, I2C_RESULT, I2C_MAX, IO_OUT, DIAG, EMU = (
     0x22,
@@ -1176,6 +1178,17 @@ def ota_wait(
         time.sleep(0.002)
 
 
+def dark(dev: Any, value: int) -> int:
+    """DM_REQ_DARK: the flags in effect (bit 0 LEDs off, bit 1 backlight off); value 0xFFFF only reads."""
+    try:
+        return bytes(dev.ctrl_transfer(REQ_IN, DARK, value, 0, 1))[0]
+    except usb.core.USBError:
+        sys.exit(
+            "ERROR: this firmware cannot switch the LEDs or the backlight off: a newer firmware is needed "
+            "(dmctl update)"
+        )
+
+
 def ota_send(
     call: Callable[[Callable[[Any], Any]], Any],
     img: bytes,
@@ -1480,6 +1493,7 @@ def lock_read_only(cmd: str, args: argparse.Namespace) -> bool:
         "coredump": not get("erase") and not get("crash_test"),
         "update": bool(get("check")),
         "backlight": get("percent") is None,
+        "leds": get("state") is None,
         "corner": get("radius") is None,
         "display": bool(get("demo") or get("port")),  # not through the Mate
     }.get(cmd, False)
@@ -2752,7 +2766,17 @@ def build_parser() -> argparse.ArgumentParser:
     bl = sub.add_parser(
         "backlight", help="display backlight in percent (saved in the Mate)"
     )
-    bl.add_argument("percent", type=int, nargs="?", help="5-100; no value = print")
+    bl.add_argument(
+        "percent",
+        type=int,
+        nargs="?",
+        help="5-100, or 0 = backlight off (back on with a percent); no value = print",
+    )
+    ld = sub.add_parser(
+        "leds",
+        help="switch all LEDs off or on (not saved; a wheel turn or click lights them again)",
+    )
+    ld.add_argument("state", nargs="?", choices=("on", "off"), help="no value = print")
     vw = sub.add_parser(
         "view", help="show a Power page view, a port page, the board page or the menu"
     )
@@ -2799,6 +2823,7 @@ def cli_markdown(ap: argparse.ArgumentParser) -> str:
             "view",
             "screenshot",
             "backlight",
+            "leds",
         ],
         "Sharing the Mate between sessions": ["lock"],
         "Firmware, crashes, recovery": [
@@ -3164,10 +3189,28 @@ def main() -> int:
     elif cmd == "plot":
         return plot(dev, args)
     elif cmd == "backlight":
-        if args.percent is not None and not 5 <= args.percent <= 100:
-            sys.exit("ERROR: backlight 5-100 %")
-        v = dev.ctrl_transfer(REQ_IN, BACKLIGHT, args.percent or 0, 0, 1)
-        print(f"{bytes(v)[0]} %")
+        if (
+            args.percent is not None
+            and args.percent != 0
+            and not 5 <= args.percent <= 100
+        ):
+            sys.exit("ERROR: backlight 0 (off) or 5-100 %")
+        if args.percent == 0:  # off: keep the LEDs' flag as it is
+            flags = dark(dev, DARK_QUERY)
+            dark(dev, (flags & DARK_LEDS) | DARK_BACKLIGHT)
+            print("off")
+        else:
+            v = dev.ctrl_transfer(REQ_IN, BACKLIGHT, args.percent or 0, 0, 1)
+            print(f"{bytes(v)[0]} %")  # a set also brings the backlight back
+            if args.percent is None and dark(dev, DARK_QUERY) & DARK_BACKLIGHT:
+                print("(switched off: dmctl backlight N brings it back)")
+    elif cmd == "leds":
+        if args.state is None:
+            print("off" if dark(dev, DARK_QUERY) & DARK_LEDS else "on")
+        else:
+            flags = dark(dev, DARK_QUERY) & DARK_BACKLIGHT  # keep the backlight's flag
+            dark(dev, flags | (DARK_LEDS if args.state == "off" else 0))
+            print(args.state)
     elif cmd == "bootloader":
         try:
             dev.ctrl_transfer(REQ_OUT, BOOTLOADER, 0, 0)

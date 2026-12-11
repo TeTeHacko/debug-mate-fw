@@ -57,20 +57,26 @@ static const lcd_cmd_t k_panel_regs[] = {
 #define BL_BITS LEDC_TIMER_10_BIT
 #define BL_MAX_DUTY ((1u << 10) - 1)
 static unsigned s_bl_pct = DM_BACKLIGHT_MAX;
-static bool s_bl_on, s_bl_ready;
+static bool s_bl_on, s_bl_ready, s_bl_dark;
 
 static void bl_apply(void)
 {
     if (!s_bl_ready) {
         return;
     }
-    ledc_set_duty(BL_MODE, BL_CHANNEL, s_bl_on ? dm_backlight_duty(s_bl_pct, BL_MAX_DUTY) : 0);
+    ledc_set_duty(BL_MODE, BL_CHANNEL, s_bl_on && !s_bl_dark ? dm_backlight_duty(s_bl_pct, BL_MAX_DUTY) : 0);
     ledc_update_duty(BL_MODE, BL_CHANNEL);
 }
 
 void display_backlight(bool on)
 {
     s_bl_on = on;
+    bl_apply();
+}
+
+void display_set_dark(bool dark)
+{
+    s_bl_dark = dark;
     bl_apply();
 }
 

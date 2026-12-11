@@ -52,6 +52,7 @@ class FakeMate:
         ]  # mode, IO type, grove, I2C role, pull-ups: Grove UART
         self.i2c_out: list[bytes] = []  # DM_REQ_I2C payloads
         self.i2c_seq = 7
+        self.dark = 0  # DM_REQ_DARK flags
 
     def ctrl_transfer(
         self, req_type: int, req: int, w_value: int = 0, w_index: int = 0, data=None
@@ -68,6 +69,14 @@ class FakeMate:
         if req_type == d.REQ_OUT:
             self.out.append((req, w_value, w_index))
             return b""
+        if req == d.DARK:
+            if w_value != 0xFFFF:
+                self.dark = w_value & 3
+            return bytes([self.dark])
+        if req == d.BACKLIGHT:
+            if w_value:
+                self.dark &= ~2
+            return bytes([w_value or 100])
         if req == d.CHART:  # two columns {min, max, mean} at 10 ms
             return struct.pack(
                 "<II6f", 10000, 2, 0.004, 0.009, 0.007, 0.005, 0.01, 0.006
@@ -511,6 +520,7 @@ class Update(unittest.TestCase):
             ["coredump"],
             ["update", "--check"],
             ["backlight"],
+            ["leds"],
         ):
             self.assertTrue(ro(*argv), argv)
         for argv in (
@@ -519,6 +529,8 @@ class Update(unittest.TestCase):
             ["coredump", "--erase"],
             ["update"],
             ["backlight", "50"],
+            ["backlight", "0"],
+            ["leds", "off"],
             ["send", "x"],
             ["pins"],
             ["i2c", "scan"],
@@ -933,6 +945,57 @@ class Helpers(unittest.TestCase):
         ):
             self.assertIn(dmctl.main(), (0, None))
         out.assert_called_once_with("S\nsmp", flush=True)
+
+
+class Dark(unittest.TestCase):
+    """dmctl leds / backlight 0: the DM_REQ_DARK flags (bit 0 LEDs, bit 1 backlight)."""
+
+    def run_cmd(self, mate: object, *argv: str) -> str:
+        sys.argv = ["dmctl", *argv]
+        patch = unittest.mock.patch.object
+        with (
+            patch(dmctl, "find", return_value=mate),
+            patch(dmctl, "lock_read_only", return_value=True),
+            unittest.mock.patch("builtins.print") as out,
+        ):
+            dmctl.main()
+        return "\n".join(str(c.args[0]) for c in out.call_args_list)
+
+    def test_leds(self) -> None:
+        m = FakeMate()
+        self.assertEqual(self.run_cmd(m, "leds"), "on")
+        self.assertEqual(self.run_cmd(m, "leds", "off"), "off")
+        self.assertEqual(m.dark, 1)
+        self.assertEqual(self.run_cmd(m, "leds"), "off")
+        self.assertEqual(self.run_cmd(m, "leds", "on"), "on")
+        self.assertEqual(m.dark, 0)
+
+    def test_backlight_off_keeps_the_leds_flag(self) -> None:
+        m = FakeMate()
+        self.run_cmd(m, "leds", "off")
+        self.assertEqual(self.run_cmd(m, "backlight", "0"), "off")
+        self.assertEqual(m.dark, 3)
+        self.run_cmd(m, "leds", "on")  # and the other way round
+        self.assertEqual(m.dark, 2)
+        self.assertIn("switched off", self.run_cmd(m, "backlight"))
+        self.assertEqual(self.run_cmd(m, "backlight", "40"), "40 %")
+        self.assertEqual(m.dark, 0)
+
+    def test_bad_percent(self) -> None:
+        for bad in ("3", "101", "-1"):
+            with self.assertRaises(SystemExit):
+                self.run_cmd(FakeMate(), "backlight", bad)
+
+    def test_old_firmware_stalls(self) -> None:
+        class Old(FakeMate):
+            def ctrl_transfer(self, req_type, req, *a, **kw):
+                if req == dmctl.DARK:
+                    raise usb.core.USBError("STALL")
+                return super().ctrl_transfer(req_type, req, *a, **kw)
+
+        with self.assertRaises(SystemExit) as e:
+            self.run_cmd(Old(), "leds", "off")
+        self.assertIn("a newer firmware", str(e.exception))
 
 
 if __name__ == "__main__":

@@ -5,6 +5,7 @@
 #include "input.h"
 
 #include "board.h"
+#include "dark.h"
 #include "dm_input.h"
 #include "driver/gpio.h"
 #include "driver/pulse_cnt.h"
@@ -55,6 +56,7 @@ static void encoder_init(void)
 
 static void post(dm_ev_t ev)
 {
+    dark_local_input(); /* a person at the bench: LEDs and backlight back on */
     if (xQueueSend(s_queue, &ev, 0) != pdTRUE) {
         ESP_LOGW(TAG, "queue full, event %d dropped", ev);
     }

@@ -21,7 +21,8 @@ Markdown table (medians over the rounds) goes to stdout. The Mate measures the t
 its own: the power rows read the USB meter in front of the Mate through its Prometheus exporter
 (--meter-url, --meter-id; once a second during the idle and the streaming windows, --backlight 5 %
 and the menu page, where the LEDs show no current bar; the backlight is restored afterwards, the view
-goes back to Power); without a reachable exporter they are reported as not measured.
+goes back to Power; --dark switches the LEDs and the backlight off for the run, after every install);
+without a reachable exporter they are reported as not measured.
 The run ends on image A.
 """
 
@@ -107,7 +108,14 @@ def power_row(
         return (title, [NO_METER] * 2, "mA", "whole Mate")
     n = max(len(vals.get((fw, metric), [])) for fw in labels)
     first = next(r for r in records if r["metric"] == metric)
-    note = f"whole Mate, backlight {first.get('backlight', '?')} %, menu page (LEDs on), {n} × {first.get('minutes', '?'):g} min each"
+    lights = (
+        "LEDs and backlight off"
+        if first.get("dark")
+        else f"backlight {first.get('backlight', '?')} %, LEDs on"
+    )
+    note = (
+        f"whole Mate, {lights}, menu page, {n} × {first.get('minutes', '?'):g} min each"
+    )
     return (title, [cell(fw, metric) for fw in labels], "mA", note)
 
 
@@ -356,6 +364,7 @@ class Run:
             samples=n,
             minutes=minutes,
             backlight=self.a.backlight,
+            dark=self.a.dark,
         )
 
     def menu(self) -> None:
@@ -405,6 +414,9 @@ class Run:
         a, b = self.a, self.b
         b.console()
         self.menu()
+        # Not persisted: every install starts lit, so again for each firmware.
+        if a.dark:
+            dm.dark(b.dev, dm.DARK_LEDS | dm.DARK_BACKLIGHT)
         p = subprocess.Popen(
             bt.DMCTL + ["stream", "--duration", str(int(a.stream_min * 60))],
             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
@@ -566,6 +578,11 @@ def main() -> int:
         type=int,
         default=POWER_BACKLIGHT,
         help="display backlight %% for the run (restored afterwards)",
+    )
+    ap.add_argument(
+        "--dark",
+        action="store_true",
+        help="LEDs and backlight off during the run (dmctl leds off + backlight 0; needs a firmware with DM_REQ_DARK)",
     )
     ap.add_argument("--meter-id", default=METER_ID, help="its meter label")
     ap.add_argument(

@@ -119,9 +119,25 @@ class FwCompare(unittest.TestCase):
         self.assertTrue(
             any(
                 ln.endswith(
-                    "| 135 | 132 | mA | whole Mate, backlight 5 %, menu page (LEDs on), 1 × 5 min each |"
+                    "| 135 | 132 | mA | whole Mate, backlight 5 %, LEDs on, menu page, 1 × 5 min each |"
                 )
                 and ln.startswith("| Power, idle")
+                for ln in t
+            )
+        )
+        # --dark: the note says the Mate was dark, not which backlight percent was set
+        dark = {"minutes": 5.0, "backlight": 5, "dark": True}
+        recs = [r for r in recs if r["metric"] != "power_idle"] + [
+            {**rec("C", "power_idle", 80.1), **dark},
+            {**rec("Rust", "power_idle", 76.4), **dark},
+        ]
+        t = fc.table(recs, ("C", "Rust")).splitlines()
+        self.assertTrue(
+            any(
+                ln.startswith("| Power, idle")
+                and ln.endswith(
+                    "| 80.1 | 76.4 | mA | whole Mate, LEDs and backlight off, menu page, 1 × 5 min each |"
+                )
                 for ln in t
             )
         )

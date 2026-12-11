@@ -73,6 +73,12 @@ From the PC everything works without touching the Mate:
 | `dmctl tui` | a full-screen terminal UI: power, a current sparkline, the UART log and a console (Mate commands start with `/`, `/help`) |
 | `dmctl status [--json]` | one line of everything; `--json` is what the Web UI gets |
 | `dmctl press cw\|ccw\|click\|long`, `view …`, `screenshot F.png` | the wheel, the pages and the screen remotely |
+| `dmctl leds on\|off`, `dmctl backlight 0\|5-100` | the LEDs (all 16 outputs: the ones under the board and the baud / bar-graph groups) and the display backlight, off or on |
+
+A dark Mate (`dmctl leds off`, `dmctl backlight 0`) is for a camera or a dark room: the display keeps
+running and `screenshot` still works. Nothing of it is saved (a restart starts lit); a wheel turn,
+a click or a long press on the Mate lights everything again, and `dmctl backlight N` brings the
+backlight back. Older firmware answers "a newer firmware is needed".
 
 All of them go through USB vendor requests, so they work beside a terminal on the UART port and
 change no baud rate. Several Mates: `--serial <MAC>`.

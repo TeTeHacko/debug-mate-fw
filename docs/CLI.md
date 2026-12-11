@@ -53,6 +53,7 @@ The guide to what each feature is for: [`USAGE.md`](USAGE.md).
 | [`view`](#view) | show a Power page view, a port page, the board page or the menu |
 | [`screenshot`](#screenshot) | save the display as PNG |
 | [`backlight`](#backlight) | display backlight in percent (saved in the Mate) |
+| [`leds`](#leds) | switch all LEDs off or on (not saved; a wheel turn or click lights them again) |
 
 **Sharing the Mate between sessions**
 
@@ -447,7 +448,19 @@ options:
 usage: dmctl backlight [-h] [percent]
 
 positional arguments:
-  percent     5-100; no value = print
+  percent     5-100, or 0 = backlight off (back on with a percent); no value = print
+
+options:
+  -h, --help  show this help message and exit
+```
+
+## leds
+
+```
+usage: dmctl leds [-h] [{on,off}]
+
+positional arguments:
+  {on,off}    no value = print
 
 options:
   -h, --help  show this help message and exit
