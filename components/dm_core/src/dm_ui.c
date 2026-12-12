@@ -2,7 +2,10 @@
 
 #include "dm_i2cemu.h"
 #include "dm_leds.h"
+#include "dm_power.h"
 #include "dm_saver.h"
+
+#include <stdio.h>
 
 /*
  * One grammar on every page (dm_ui.h): the wheel browses at the current level and never leaves
@@ -22,7 +25,7 @@ void dm_ui_init(dm_ui_t *ui)
         .saver_min = DM_SAVER_DEFAULT_MIN,
         .back_leds = true,
         .backlight = 100,
-        .corner_r = 80, /* the enclosure's cut-out (DISP_CORNER_R) */
+        .corner_r = 64, /* the enclosure's cut-out (DISP_CORNER_R) */
     };
 }
 
@@ -44,12 +47,21 @@ static dm_ui_act_t handle_menu(dm_ui_t *ui, dm_ev_t ev)
             ui->uart_scroll = 0;
             ui->port_sel = -1;
         } else {
-            ui->page = DM_PAGE_POWER;  /* keeps the last view (persisted) */
-            return DM_ACT_POWER_RESET; /* statistics session = time spent on the Power page */
+            ui->page = DM_PAGE_POWER; /* keeps the last view (persisted) */
+            ui->power_hold = false;
+            /* the statistics window = time spent on the Power page; a stopped one is kept */
+            if (dm_ui_power_entry_resets(ui)) {
+                return DM_ACT_POWER_RESET;
+            }
         }
         break;
-    case DM_EV_LONG:
-        break; /* the caller uses it for the corner calibration (nothing above the menu) */
+    case DM_EV_LONG: /* the Settings from the top (their long press returns here) */
+        ui->page = DM_PAGE_PORT;
+        ui->port_live = false;
+        ui->port_sel = 0;
+        ui->set_edit = false;
+        ui->settings_from_menu = true;
+        break;
     }
     return DM_ACT_NONE;
 }
@@ -69,6 +81,7 @@ static dm_ui_act_t handle_monitor(dm_ui_t *ui, dm_ev_t ev)
             ui->port_live = false;
             ui->port_sel = 0;
             ui->set_edit = false;
+            ui->settings_from_menu = false;
             return DM_ACT_NONE;
         }
     }
@@ -92,6 +105,7 @@ static dm_ui_act_t handle_monitor(dm_ui_t *ui, dm_ev_t ev)
         ui->port_live = false;
         ui->port_sel = 0;
         ui->set_edit = false;
+        ui->settings_from_menu = false;
         break;
     case DM_EV_LONG:
         ui->page = DM_PAGE_MENU;
@@ -192,13 +206,16 @@ const char *dm_ui_view_name(const dm_ui_t *ui)
 
 int dm_ui_port_rows(const dm_ui_t *ui, dm_port_row_t rows[DM_PORT_ROWS_MAX])
 {
+    /* What is chosen first comes first: the port, its mode, the pull-ups, the mode's properties, the view, then the
+     * view's own properties (the UART log's timestamps, the display view's fit). */
     int n = 0;
     rows[n++] = DM_ROW_PORT;
     rows[n++] = DM_ROW_MODE;
+    if (!ui->grove && ui->port_mode != DM_PORT_UART) {
+        rows[n++] = DM_ROW_PULLUPS; /* Grove has 10 kOhm on the board, the UART's lines idle high */
+    }
     if (ui->port_mode == DM_PORT_UART) {
         rows[n++] = DM_ROW_BAUD;
-        /* the display view has no log to timestamp: its row is the fit */
-        rows[n++] = ui->port_view == DM_VIEW_DISPLAY ? DM_ROW_DISP_FIT : DM_ROW_TIME;
     } else if (ui->port_mode == DM_PORT_IO && ui->grove) {
         rows[n++] = DM_ROW_IO_TYPE; /* the XIAO port has the passive levels only */
     } else if (ui->port_mode == DM_PORT_I2C) {
@@ -208,18 +225,24 @@ int dm_ui_port_rows(const dm_ui_t *ui, dm_port_row_t rows[DM_PORT_ROWS_MAX])
         }
     }
     rows[n++] = DM_ROW_VIEW;
+    if (ui->port_mode == DM_PORT_UART && ui->port_view == DM_VIEW_MAIN) {
+        rows[n++] = DM_ROW_TIME; /* timestamps belong to the UART log, not to the logic or display view */
+    } else if (ui->port_mode == DM_PORT_UART && ui->port_view == DM_VIEW_DISPLAY) {
+        rows[n++] = DM_ROW_DISP_FIT;
+    }
     return n;
 }
 
 int dm_ui_set_rows(const dm_ui_t *ui, dm_port_row_t rows[DM_SET_ROWS_MAX])
 {
-    rows[0] = DM_ROW_BACKLIGHT;
-    rows[1] = DM_ROW_SAVER;
-    rows[2] = DM_ROW_BACK_LEDS;
-    rows[3] = DM_ROW_ROTATION;
-    rows[4] = DM_ROW_CORNER;
-    rows[5] = DM_ROW_BOOT;
-    return DM_SET_COMMON + dm_ui_port_rows(ui, rows + DM_SET_COMMON);
+    int n = dm_ui_port_rows(ui, rows);
+    rows[n++] = DM_ROW_BACKLIGHT;
+    rows[n++] = DM_ROW_SAVER;
+    rows[n++] = DM_ROW_BACK_LEDS;
+    rows[n++] = DM_ROW_ROTATION;
+    rows[n++] = DM_ROW_CORNER;
+    rows[n++] = DM_ROW_BOOT;
+    return n;
 }
 
 int dm_ui_set_top(int sel, int n)
@@ -229,7 +252,7 @@ int dm_ui_set_top(int sel, int n)
     return top < 0 ? 0 : top > max ? max : top;
 }
 
-static bool row_is_common(dm_port_row_t row)
+bool dm_ui_row_is_common(dm_port_row_t row)
 {
     return row == DM_ROW_SAVER || row == DM_ROW_BACK_LEDS || row == DM_ROW_ROTATION || row == DM_ROW_BACKLIGHT ||
            row == DM_ROW_CORNER || row == DM_ROW_BOOT;
@@ -240,7 +263,7 @@ int dm_ui_row_count(dm_port_row_t row)
 {
     switch (row) {
     case DM_ROW_PORT:
-        return 3; /* XIAO, XIAO+PU, Grove */
+        return 2; /* XIAO, Grove */
     case DM_ROW_MODE:
         return DM_PORT_MODES;
     case DM_ROW_BAUD:
@@ -249,6 +272,7 @@ int dm_ui_row_count(dm_port_row_t row)
     case DM_ROW_DISP_FIT:
     case DM_ROW_BACK_LEDS:
     case DM_ROW_ROTATION:
+    case DM_ROW_PULLUPS:
         return 2;
     case DM_ROW_IO_TYPE:
         return DM_IO_TYPES;
@@ -273,8 +297,6 @@ int dm_ui_row_count(dm_port_row_t row)
 static bool row_allowed(const dm_ui_t *ui, dm_port_row_t row, int v)
 {
     switch (row) {
-    case DM_ROW_PORT: /* XIAO+PU: a bus whose own pull-ups are too weak or missing; not for the UART */
-        return v != 1 || ui->port_mode != DM_PORT_UART;
     case DM_ROW_I2C_ROLE:
         return dm_port_allowed(ui->grove, ui->port_mode, ui->io_type, (dm_i2c_role_t)v);
     case DM_ROW_VIEW:
@@ -288,7 +310,9 @@ int dm_ui_row_cur(const dm_ui_t *ui, dm_port_row_t row)
 {
     switch (row) {
     case DM_ROW_PORT:
-        return ui->grove ? 2 : ui->pullups ? 1 : 0;
+        return ui->grove;
+    case DM_ROW_PULLUPS:
+        return ui->pullups;
     case DM_ROW_MODE:
         return ui->port_mode;
     case DM_ROW_BAUD:
@@ -360,6 +384,7 @@ void dm_ui_boot(dm_ui_t *ui, uint8_t boot_screen, uint8_t last_page)
     ui->port_live = true; /* the port's live view, never the Settings list */
     ui->port_sel = -1;
     ui->set_edit = false;
+    ui->power_hold = false;
     switch (p) {
     case DM_LAST_POWER:
         ui->page = DM_PAGE_POWER;
@@ -418,11 +443,8 @@ static dm_ui_act_t apply_port(dm_ui_t *ui, dm_port_row_t row, int v)
     }
     switch (row) {
     case DM_ROW_PORT: {
-        /* XIAO → XIAO+PU (I2C / IO: a bus whose own pull-ups are too weak or missing) → Grove (its
-         * module side has 10 kΩ to 5 V already) */
         bool was = ui->grove;
-        ui->grove = v == 2;
-        ui->pullups = v == 1;
+        ui->grove = v == 1;
         if (was != ui->grove) {
             dm_port_enter(was, ui->port_mode, ui->grove, ui->port_mode, &ui->i2c_role);
             dm_port_normalize(ui->grove, &ui->port_mode, &ui->io_type, &ui->i2c_role);
@@ -438,14 +460,14 @@ static dm_ui_act_t apply_port(dm_ui_t *ui, dm_port_row_t row, int v)
         ui->port_mode = (dm_port_mode_t)v;
         dm_port_enter(ui->grove, was, ui->grove, ui->port_mode, &ui->i2c_role);
         dm_port_normalize(ui->grove, &ui->port_mode, &ui->io_type, &ui->i2c_role);
-        if (ui->port_mode == DM_PORT_UART) {
-            ui->pullups = false; /* the UART's TX drives, its RX has the driver's own pull-up */
-        }
         if (!dm_ui_view_allowed(ui, ui->port_view)) {
             ui->port_view = DM_VIEW_MAIN;
         }
         return DM_ACT_PORT_CHANGED;
     }
+    case DM_ROW_PULLUPS: /* a bus whose own pull-ups are too weak or missing */
+        ui->pullups = v != 0;
+        return DM_ACT_PORT_CHANGED;
     case DM_ROW_VIEW:
         ui->port_view = (dm_port_view_t)v;
         return DM_ACT_NONE;
@@ -479,7 +501,7 @@ static dm_ui_act_t apply_port(dm_ui_t *ui, dm_port_row_t row, int v)
 /* Settings (the port page's second level): the wheel moves over the rows, a click enters the row's
  * value, where the wheel changes it (CW = next / more / on, clamped); a click confirms and leaves it, a
  * long press leaves it too. The common rows have applied at once; a port row applies on the click and a
- * long press cancels it. A long press on the rows: back to the live view. */
+ * long press cancels it. A long press on the rows: back to where they were opened from (the live view, or the menu). */
 static dm_ui_act_t handle_port(dm_ui_t *ui, dm_ev_t ev)
 {
     if (ui->port_live) {
@@ -494,20 +516,26 @@ static dm_ui_act_t handle_port(dm_ui_t *ui, dm_ev_t ev)
     if (!ui->set_edit) {
         switch (ev) {
         case DM_EV_CW:
-            ui->port_sel = (ui->port_sel + 1) % n;
+            if (ui->port_sel < n - 1) { /* a finite list: nothing past the last row */
+                ui->port_sel++;
+            }
             break;
         case DM_EV_CCW:
-            ui->port_sel = (ui->port_sel + n - 1) % n;
+            if (ui->port_sel > 0) { /* … nor before the first */
+                ui->port_sel--;
+            }
             break;
         case DM_EV_CLICK:
             ui->set_edit = true;
             ui->set_val = dm_ui_row_cur(ui, row);
             break;
-        case DM_EV_LONG: /* up: back to the live view; from the display view's settings to the menu (the
+        case DM_EV_LONG: /* up: back to where the Settings were opened from: the live view (a click), or the
+                          * menu (a long press there); from the display view's settings also to the menu (the
                           * display view's long press leads here, its click belongs to the board) */
             ui->port_live = true;
             ui->port_sel = -1;
-            if (ui->port_view == DM_VIEW_DISPLAY && ui->port_mode == DM_PORT_UART) {
+            if (ui->settings_from_menu || (ui->port_view == DM_VIEW_DISPLAY && ui->port_mode == DM_PORT_UART)) {
+                ui->settings_from_menu = false;
                 ui->page = DM_PAGE_MENU;
             }
             break;
@@ -516,7 +544,7 @@ static dm_ui_act_t handle_port(dm_ui_t *ui, dm_ev_t ev)
     }
     if (ev == DM_EV_CLICK || ev == DM_EV_LONG) {
         ui->set_edit = false;
-        if (ev == DM_EV_CLICK && !row_is_common(row)) {
+        if (ev == DM_EV_CLICK && !dm_ui_row_is_common(row)) {
             return apply_port(ui, row, ui->set_val);
         }
         return DM_ACT_NONE;
@@ -530,29 +558,85 @@ static dm_ui_act_t handle_port(dm_ui_t *ui, dm_ev_t ev)
         return DM_ACT_NONE; /* clamped */
     }
     ui->set_val = v;
-    return row_is_common(row) ? apply_common(ui, row, v) : DM_ACT_NONE;
+    return dm_ui_row_is_common(row) ? apply_common(ui, row, v) : DM_ACT_NONE;
 }
 
 static dm_ui_act_t handle_power(dm_ui_t *ui, dm_ev_t ev)
 {
     switch (ev) {
     case DM_EV_CW:
-        ui->power_view = (ui->power_view + 1) % DM_POWER_VIEWS;
-        return DM_ACT_NONE;
     case DM_EV_CCW:
-        ui->power_view = (ui->power_view + DM_POWER_VIEWS - 1) % DM_POWER_VIEWS;
+        ui->power_view = (ui->power_view + (ev == DM_EV_CW ? 1 : DM_POWER_VIEWS - 1)) % DM_POWER_VIEWS;
+        ui->power_hold = false; /* a hold belongs to the view it froze */
         return DM_ACT_NONE;
     case DM_EV_CLICK: /* the view's action */
         if (ui->power_view == DM_POWER_VIEW_GRAPH) {
             ui->chart_tb = (ui->chart_tb + 1) % DM_CHART_TIMEBASES;
             return DM_ACT_NONE;
         }
-        return DM_ACT_POWER_RESET; /* a new statistics session */
+        if (ui->power_view == DM_POWER_VIEW_STATS) { /* the measured window: running -> stopped -> a new one */
+            ui->stats_stopped = !ui->stats_stopped;
+            return ui->stats_stopped ? DM_ACT_POWER_STOP : DM_ACT_POWER_RESET;
+        }
+        ui->power_hold = !ui->power_hold;
+        return DM_ACT_POWER_HOLD;
     case DM_EV_LONG:
         ui->page = DM_PAGE_MENU;
-        return DM_ACT_POWER_RESET;
+        ui->power_hold = false;
+        return ui->stats_stopped ? DM_ACT_NONE : DM_ACT_POWER_RESET; /* a stopped window stays for the next visit */
     }
     return DM_ACT_NONE;
+}
+
+bool dm_ui_power_entry_resets(const dm_ui_t *ui)
+{
+    return !ui->stats_stopped;
+}
+
+dm_rect_t dm_ui_pins_cell(int slot, int line)
+{
+    bool top = slot >= 7;
+    int col = top ? slot - 7 : slot;
+    int row = top ? DM_PINS_CELL_LINES - 1 - line : line;
+    int y = top ? DM_PINS_EDGE_TOP - DM_PINS_CELL_LINES * DM_PINS_LINE + row * DM_PINS_LINE - 2
+                : DM_PINS_EDGE_BOT + 2 + row * DM_PINS_LINE;
+    return (dm_rect_t){DM_PINS_X0 + col * DM_PINS_W, y, DM_PINS_W, DM_PINS_LINE};
+}
+
+dm_rect_t dm_ui_pins_supply(void)
+{
+    dm_rect_t first = dm_ui_pins_cell(7, 2); /* the top row's outermost line, its left column */
+    dm_rect_t last = dm_ui_pins_cell(9, 1);  /* the line above the names, its right column */
+    return (dm_rect_t){first.x, first.y, last.x + last.w - first.x, last.y + last.h - first.y};
+}
+
+void dm_ui_pins_supply_text(bool ina_ok, double voltage_v, double current_a, char num[2][24], char unit[2][12])
+{
+    const double v[2] = {voltage_v, current_a};
+    const char *const base[2] = {"V", "A"};
+    for (int i = 0; i < 2; i++) {
+        if (!ina_ok) {
+            snprintf(num[i], 24, "-");
+            unit[i][0] = '\0';
+            continue;
+        }
+        char pre[4], sym[8];
+        dm_fmt_si_parts(num[i], 24, pre, sizeof pre, sym, sizeof sym, v[i], base[i]);
+        snprintf(unit[i], 12, "%s%s", pre, sym);
+    }
+}
+
+dm_rect_t dm_ui_pins_arranged(dm_rect_t r, bool rotated)
+{
+    if (!rotated) {
+        return r;
+    }
+    /* the drawing's box: the USB connector on the left to the last column, the top row's first line to the
+     * bottom row's last */
+    const int x0 = DM_PINS_X0 - 14, x1 = DM_PINS_X0 + 7 * DM_PINS_W;
+    const int y0 = DM_PINS_EDGE_TOP - DM_PINS_CELL_LINES * DM_PINS_LINE - 2;
+    const int y1 = DM_PINS_EDGE_BOT + 2 + DM_PINS_CELL_LINES * DM_PINS_LINE;
+    return (dm_rect_t){x0 + x1 - r.x - r.w, y0 + y1 - r.y - r.h, r.w, r.h};
 }
 
 static dm_ui_act_t handle_board(dm_ui_t *ui, dm_ev_t ev)

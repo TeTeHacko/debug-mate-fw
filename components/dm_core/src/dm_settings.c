@@ -26,6 +26,9 @@ bool dm_settings_sanitize(dm_settings_t *s)
     if (s->backlight < DM_BACKLIGHT_MIN || s->backlight > DM_BACKLIGHT_MAX) {
         s->backlight = d.backlight;
         fixed = true;
+    } else if (s->backlight != dm_backlight_round(s->backlight)) {
+        s->backlight = dm_backlight_round(s->backlight); /* an older remote value */
+        fixed = true;
     }
     if (s->port_mode >= DM_PORT_MODES || s->i2c_role >= DM_I2C_ROLES) {
         s->port_mode = DM_PORT_UART;
@@ -114,4 +117,13 @@ uint32_t dm_backlight_duty(unsigned percent, uint32_t max_duty)
     }
     uint64_t d = ((uint64_t)max_duty * percent * percent + 5000) / 10000;
     return d ? (uint32_t)d : 1;
+}
+
+uint8_t dm_backlight_round(unsigned percent)
+{
+    if (percent > 1000) {
+        percent = 1000; /* no overflow below, any large value is the maximum */
+    }
+    unsigned r = (percent + DM_BACKLIGHT_STEP / 2) / DM_BACKLIGHT_STEP * DM_BACKLIGHT_STEP;
+    return (uint8_t)(r < DM_BACKLIGHT_MIN ? DM_BACKLIGHT_MIN : r > DM_BACKLIGHT_MAX ? DM_BACKLIGHT_MAX : r);
 }

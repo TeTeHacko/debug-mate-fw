@@ -99,7 +99,8 @@ class FakeMate:
         if req == d.BACKLIGHT:
             if w_value:
                 self.dark &= ~2
-            return bytes([w_value or 100])
+            # the firmware applies 5 % steps and answers with the value it applied
+            return bytes([min(100, max(5, (w_value + 2) // 5 * 5)) if w_value else 100])
         if req == d.CHART:  # two columns {min, max, mean} at 10 ms
             return struct.pack(
                 "<II6f", 10000, 2, 0.004, 0.009, 0.007, 0.005, 0.01, 0.006
@@ -170,7 +171,7 @@ class FakeMate:
         if req == d.COREDUMP:
             return getattr(self, "coredump", b"state=none\n")
         if req == d.GET_CORNER:
-            return (80).to_bytes(2, "little")
+            return (64).to_bytes(2, "little")
         if req == d.GET_LOG:
             back = w_value | w_index << 16
             if back >= len(self.log):
@@ -658,7 +659,7 @@ class WebApi(unittest.TestCase):
             },
         )
         self.assertEqual(s["uart"]["autobaud_measured"], 116980)
-        self.assertEqual((s["backlight"], s["corner_r"]), (100, 80))
+        self.assertEqual((s["backlight"], s["corner_r"]), (100, 64))
         self.assertEqual(s["board"]["bootloader"], "UF2 0.11.0-10-g307cfeb")
         self.assertEqual(
             s["board"]["summary"],
@@ -1008,6 +1009,12 @@ class Dark(unittest.TestCase):
         self.assertIn("switched off", self.run_cmd(m, "backlight"))
         self.assertEqual(self.run_cmd(m, "backlight", "40"), "40 %")
         self.assertEqual(m.dark, 0)
+
+    def test_backlight_prints_what_the_mate_applied(self) -> None:
+        m = FakeMate()
+        self.assertEqual(self.run_cmd(m, "backlight", "42"), "40 %")
+        self.assertEqual(self.run_cmd(m, "backlight", "43"), "45 %")
+        self.assertEqual(self.run_cmd(m, "backlight", "100"), "100 %")
 
     def test_bad_percent(self) -> None:
         for bad in ("3", "101", "-1"):

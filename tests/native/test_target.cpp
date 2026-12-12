@@ -213,8 +213,21 @@ static void test_rows()
     CHECK(rows_text(bare) == "chip=unknown;", "present, not probed yet");
 }
 
+// The pins view's "needs an nRF52840" hint: only once the probe finished without one, never while it waits for
+// its first read.
+static void test_pins_unreadable()
+{
+    CHECK(!dm_target_pins_unreadable(false, false, false, ""), "not probed yet: no message");
+    CHECK(dm_target_pins_unreadable(false, true, false, ""), "probed, nothing on SWD");
+    CHECK(!dm_target_pins_unreadable(false, true, true, "nRF52840-QIAA, 1024 KB flash"), "an nRF52840: the read is coming");
+    CHECK(dm_target_pins_unreadable(false, true, true, "Cortex-M0+"), "another chip");
+    CHECK(dm_target_pins_unreadable(false, true, true, nullptr), "no chip name");
+    CHECK(!dm_target_pins_unreadable(true, true, false, ""), "pins read: never");
+}
+
 int main()
 {
+    test_pins_unreadable();
     test_rows();
     test_short();
     test_core_and_nrf52();

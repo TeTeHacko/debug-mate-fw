@@ -128,8 +128,41 @@ static void test_text_truncation()
     CHECK(n == strlen(small) && n < sizeof small, "truncated safely: %zu '%s'", n, small);
 }
 
+// The pins view's cells before the first read: the name is there, the values are "-" placeholders, and the cell
+// text of a read pin is what it was (so only values change when the read arrives).
+static void test_cell_before_first_read()
+{
+    for (int d = 0; d < DM_NRF_PINS; d++) {
+        dm_pin_cell_t c;
+        dm_nrfpins_cell(d, nullptr, &c);
+        char want[4];
+        snprintf(want, sizeof want, "D%d", d);
+        CHECK(strcmp(c.name, want) == 0, "D%d: name before the read", d);
+        CHECK(!c.known && strcmp(c.level, "-") == 0 && strcmp(c.role, "-") == 0 && c.level_state == -1,
+              "D%d: placeholders", d);
+    }
+    dm_nrf_pin_t p = {};
+    snprintf(p.func, sizeof p.func, "PWM1");
+    snprintf(p.role, sizeof p.role, "out2");
+    p.level = 1;
+    dm_pin_cell_t c;
+    dm_nrfpins_cell(3, &p, &c);
+    CHECK(c.known && strcmp(c.name, "D3") == 0 && strcmp(c.level, "H") == 0 && strcmp(c.role, "PWM") == 0 &&
+              c.level_state == 1,
+          "PWM pin, high");
+    snprintf(p.func, sizeof p.func, "GPIO");
+    snprintf(p.role, sizeof p.role, "off");
+    p.level = 0;
+    dm_nrfpins_cell(4, &p, &c);
+    CHECK(strcmp(c.level, "L") == 0 && strcmp(c.role, "off") == 0 && c.level_state == 0, "low, role as is");
+    p.level = -1;
+    dm_nrfpins_cell(4, &p, &c);
+    CHECK(strcmp(c.level, "-") == 0 && c.known && c.level_state == -1, "unreadable level: known, dash");
+}
+
 int main()
 {
+    test_cell_before_first_read();
     test_list();
     test_meshcore();
     test_disabled_peripherals();

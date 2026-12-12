@@ -15,7 +15,7 @@ sniff, test or simulate sensors, a logic analyzer, and updates over USB.
 
 | You want to… | On the Mate | From the PC | Guide |
 |---|---|---|---|
-| measure a board's current / power | POWER: U I P, low power, statistics, graph | `dmctl status`, `stream --csv`, `plot`, Web UI | [Measuring power](docs/USAGE.md#measuring-power) |
+| measure a board's current / power | POWER: U I P and low power (click = HOLD), statistics (a measured window: RUN / STOP / new), graph | `dmctl status`, `stream --csv`, `plot`, Web UI | [Measuring power](docs/USAGE.md#measuring-power) |
 | see and talk to its UART | the port's live view + 20 000-line scrollback | serial port, `dmctl log`, `send`, `baud auto` | [UART bridge](docs/USAGE.md#talking-to-the-target-the-uart-bridge) |
 | flash and debug it over SWD | — | `dmctl swd` (OpenOCD) + GDB (CMSIS-DAP v2, ~140 KiB/s) | [SWD](docs/USAGE.md#flashing-and-debugging-swd) |
 | check an I2C sensor / module | Port → I2C master (Grove; a 3.3 V sensor on the XIAO header) | `dmctl i2c scan`, `read`, `write` [`--xiao`] | [I2C tester](docs/USAGE.md#the-i2c-master-on-the-xiao-port) |

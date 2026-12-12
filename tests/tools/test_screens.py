@@ -35,7 +35,7 @@ def snapshot() -> list[dict]:
                   "firmware": "xiao-console v0.3.6", "bootloader": "UF2 0.11.0"},
         "pins": ["D4 P0.04 TWIM0 SDA in up 1", "D6 P1.11 UARTE0 TX out - -"],
         "port": {"mode": "i2c", "io": "levels", "port": "xiao", "role": "device", "pullups": "off"},
-        "version": "v0.3.6", "corner_r": 80, "rx_active": True,
+        "version": "v0.3.6", "corner_r": 64, "rx_active": True,
     }  # fmt: skip
     return [
         {"name": "power-graph", "ui": {"page": "power", "power_view": 3, "chart_tb": 0}, "model": model},

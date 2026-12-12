@@ -5,9 +5,9 @@
 #define DISP_HRES 296
 #define DISP_VRES 240
 /* Corner rounding of the stock enclosure cut-out: corners are masked black and the UI keeps content out of them.
- * 80 px measured by encoder-wheel calibration on the author's unit (2026-12-05); a value from NVS
+ * 64 px (checked on the glass; the author's unit was first calibrated to 80); a value from NVS
  * (calibration by long press in the menu) takes precedence. */
-#define DISP_CORNER_R 80
+#define DISP_CORNER_R 64
 
 /* ST7789 via esp_lcd + esp_lvgl_port. Returns the LVGL display; call LVGL only under lvgl_port_lock(). */
 lv_display_t *display_init(void);

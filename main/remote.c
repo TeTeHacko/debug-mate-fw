@@ -7,6 +7,7 @@
 #include "bridge.h"
 #include "dm_pcbar.h"
 #include "dm_remote.h"
+#include "dm_settings.h"
 #include "esp_app_desc.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
@@ -399,7 +400,7 @@ bool tud_vendor_control_xfer_cb(uint8_t rhport, uint8_t stage, tusb_control_requ
     }
     case DM_REQ_BACKLIGHT: {
         if (req->wValue) {
-            display_set_brightness(req->wValue); /* clamped; the UI's settings saver persists it */
+            display_set_brightness(dm_backlight_round(req->wValue)); /* 5 % steps; the UI's settings saver persists it */
             dark_backlight_set();
         }
         uint8_t pct = (uint8_t)display_get_brightness();

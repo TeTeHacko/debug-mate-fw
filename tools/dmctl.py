@@ -40,7 +40,7 @@ udev rule of OpenOCD (product "*CMSIS-DAP*" → uaccess).
     tools/dmctl.py pins [--watch]      # XIAO nRF52840 pin state over SWD: owner, direction, pull, level
     tools/dmctl.py tui                 # full-screen terminal UI: power, graph, UART log + console
     tools/dmctl.py web [--port 8080]  # the Web UI on http://localhost:8080, served over USB
-    tools/dmctl.py backlight [0|5-100] # display backlight in % (saved); 0 = off (not saved), no value prints it
+    tools/dmctl.py backlight [0|5-100] # display backlight in % (saved, steps of 5: 42 gives 40); prints what the Mate applied; 0 = off (not saved)
     tools/dmctl.py boot [menu|power|port|last]  # the page shown after a start (saved); no value = print
     tools/dmctl.py rotate [0|180]      # turn the display 180 degrees (saved); no value = print
     tools/dmctl.py leds [on|off]       # all LEDs under the board / on the baud groups off or on (not saved)
@@ -246,8 +246,8 @@ VIEWS = {
     "port": 0xFA,  # the port's live view: the mode's own one
     "log": 0xFA,  # … its log
     "logic": 0xFA,  # … the logic analyzer
-    "settings": 0xF9,  # the Settings page (the number: the selected one of the port's rows, from 0)
-    "prefs": 0xF8,  # the Settings page on its first row (screen saver, back LEDs, rotation, then the port's)
+    "settings": 0xF9,  # the Settings page (the number: the selected row of the list, from 0 = the port's first)
+    "prefs": 0xF8,  # the Settings page on its first common row (Backlight, after the port's rows)
     "menu": 0xFF,
     "splash": 0xFE,
 }
@@ -2335,7 +2335,7 @@ def make_web_server(
     display: Callable[[MateLink], WebDisplay] | None = None,
 ) -> WebServer:
     """The Web UI server: tools/web/index.html (re-read per request) and its API
-    (/api/status|chart|log|screen, POST /api/set|uart) mapped to USB vendor requests."""
+    (/api/status|chart|log|screen, POST /api/set|uart) for the page's own origin only (Host and Origin checked) mapped to USB vendor requests."""
     page = Path(__file__).resolve().parent / "web/index.html"
     link = MateLink(connect)
     upd = WebUpdate(link)
@@ -2377,11 +2377,48 @@ def make_web_server(
             except (RuntimeError, ValueError) as e:
                 self.reply(f"{e}\n".encode(), "text/plain", 400)
 
+        def allowed_hosts(self) -> set[str]:
+            """The Host values this server answers to: exactly its bound address and port."""
+            port = self.connection.getsockname()[1]
+            if bind in ("127.0.0.1", "localhost"):
+                return {f"127.0.0.1:{port}", f"localhost:{port}"}
+            if bind in (
+                "",
+                "0.0.0.0",
+                "::",
+            ):  # all interfaces: the address the client reached
+                ip = self.connection.getsockname()[0]
+                return {f"[{ip}]:{port}" if ":" in ip else f"{ip}:{port}"}
+            return {f"[{bind}]:{port}" if ":" in bind else f"{bind}:{port}"}
+
+        def refuse(self, why: str) -> None:
+            self.close_connection = True  # a body that was not read stays unread
+            self.reply(f"forbidden: {why}\n".encode(), "text/plain", 403)
+
+        def trusted(self, post: bool) -> bool:
+            """DNS rebinding and cross-site requests: the Host must be ours; a POST must come
+            from our own page (Origin = our origin, plus the custom header, which a foreign page
+            cannot send without a CORS preflight that this server never allows)."""
+            host = self.headers.get("Host", "")
+            if host not in self.allowed_hosts():
+                self.refuse("unexpected Host")
+                return False
+            if post:
+                if self.headers.get("Origin") != f"http://{host}":
+                    self.refuse("missing or foreign Origin")
+                    return False
+                if self.headers.get("X-Dmctl") != "1":
+                    self.refuse("missing X-Dmctl header")
+                    return False
+            return True
+
         def do_GET(self) -> None:
-            self.guarded(self.get)
+            if self.trusted(False):
+                self.guarded(self.get)
 
         def do_POST(self) -> None:
-            self.guarded(self.post)
+            if self.trusted(True):
+                self.guarded(self.post)
 
         def get(self, path: str, q: dict[str, str]) -> None:
             if path == "/":
@@ -2422,12 +2459,8 @@ def make_web_server(
                     dev, int(q.get("after", -1)), min(int(q.get("max", 100)), 200)
                 )
                 self.reply(json.dumps(lines).encode(), "application/json")
-            elif (
-                path == "/api/la"
-            ):  # the logic analyzer: status, ?arm=edge|start|now&ms=N
-                arm = choice(q, "arm", LA_TRIGGERS)
-                st = la_status(dev, arm, int_param(q, "ms", 0, 0, 1000))
-                self.reply(json.dumps(st).encode(), "application/json")
+            elif path == "/api/la":  # the logic analyzer's status (arming is a POST)
+                self.reply(json.dumps(la_status(dev)).encode(), "application/json")
             elif path == "/api/la/data":
                 n = la_status(dev)["len"]
                 self.reply(la_read(dev, n), "application/octet-stream")
@@ -2482,6 +2515,13 @@ def make_web_server(
             if path.startswith("/api/display/"):
                 self.display_post(path, q)
                 return
+            if path == "/api/la":  # arm a capture: ?arm=edge|start|now&ms=N
+                arm = choice(q, "arm", LA_TRIGGERS)
+                if arm is None:
+                    raise ValueError("arm is required")
+                st = la_status(link.get(), arm, int_param(q, "ms", 0, 0, 1000))
+                self.reply(json.dumps(st).encode(), "application/json")
+                return
             if path not in ("/api/uart", "/api/set"):
                 self.reply(b"not found\n", "text/plain", 404)
                 return
@@ -2522,6 +2562,7 @@ def make_web_server(
                 int_param(q, "backlight", 100, 5, 100) if "backlight" in q else None
             )
             dev = link.get()
+            applied = None  # the backlight the Mate applied (steps of 5)
             if path == "/api/uart":
                 uart_send(dev, body + eol)
             else:
@@ -2555,7 +2596,9 @@ def make_web_server(
                 if "comp" in q:
                     dev.ctrl_transfer(REQ_OUT, COMP, int(q["comp"] == "raw"), 0)
                 if backlight is not None:
-                    dev.ctrl_transfer(REQ_IN, BACKLIGHT, backlight, 0, 1)
+                    applied = bytes(
+                        dev.ctrl_transfer(REQ_IN, BACKLIGHT, backlight, 0, 1)
+                    )[0]
                 if (
                     "saver" in q
                     or "backleds" in q
@@ -2573,7 +2616,10 @@ def make_web_server(
                         rotation=int(q["rotation"]) if "rotation" in q else None,
                         boot=q.get("boot"),
                     )
-            self.reply(b"OK\n", "text/plain")
+            self.reply(
+                b"OK\n" + (b"" if applied is None else b"backlight=%d\n" % applied),
+                "text/plain",
+            )
 
     return WebServer((bind, port), Handler)
 
@@ -2714,7 +2760,8 @@ def build_parser() -> argparse.ArgumentParser:
         "-f", "--follow", action="store_true", help="keep printing new lines"
     )
     sub.add_parser(
-        "reset-stats", help="start a new statistics session (charge, energy, min/max)"
+        "reset-stats",
+        help="start a new statistics window, running (charge, energy, min/max; also after STOP on the Mate)",
     )
     sub.add_parser("monitor", help="the last ≤ 512 characters the target sent")
     sub.add_parser(
@@ -2853,13 +2900,15 @@ def build_parser() -> argparse.ArgumentParser:
         "--force", action="store_true", help="install even the same version"
     )
     bl = sub.add_parser(
-        "backlight", help="display backlight in percent (saved in the Mate)"
+        "backlight",
+        help="display backlight in percent, steps of 5 (saved in the Mate)",
     )
     bl.add_argument(
         "percent",
         type=int,
         nargs="?",
-        help="5-100, or 0 = backlight off (back on with a percent); no value = print",
+        help="5-100 (rounded to a multiple of 5; prints the value the Mate applied), "
+        "or 0 = backlight off (back on with a percent); no value = print",
     )
     ld = sub.add_parser(
         "leds",

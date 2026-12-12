@@ -63,6 +63,72 @@ static void test_stats_misc()
     CHECK(dm_stats_elapsed_s(&s, 10000000000ull + 3600000000ull) == 3600, "elapsed");
 }
 
+static void test_stats_stopped_window()
+{
+    // 100 mA at 5 V, a sample every 100 ms for 10 s, then the window is stopped.
+    dm_stats_t s;
+    dm_stats_reset(&s);
+    for (uint64_t k = 0; k <= 100; k++) {
+        dm_stats_add(&s, 0.1, 0.5, 1000000 + k * 100000);
+    }
+    dm_stats_stop(&s);
+    dm_stats_t frozen = s;
+    CHECK(s.stopped && dm_stats_elapsed_s(&s, 11000000) == 10, "stopped, 10 s");
+    // more samples, bigger ones, later ones: nothing changes (time, average, max, Ah, Wh)
+    for (uint64_t k = 101; k <= 300; k++) {
+        dm_stats_add(&s, 2.0, 10.0, 1000000 + k * 100000);
+    }
+    CHECK(memcmp(&s, &frozen, sizeof s) == 0, "a stopped window ignores samples");
+    CHECK(dm_stats_elapsed_s(&s, 1000000000) == 10, "and its time stands still");
+    CHECK(near(dm_stats_mean_A(&s), 0.1, 1e-9) && near(s.max_A, 0.1, 1e-9), "average and maximum kept");
+    // a reset starts a clean window that runs again
+    dm_stats_reset(&s);
+    CHECK(!s.stopped && !s.started, "reset: clean and running");
+    dm_stats_add(&s, 0.5, 2.5, 5000000);
+    dm_stats_add(&s, 0.5, 2.5, 6000000);
+    CHECK(s.started && s.samples == 2 && near(s.max_A, 0.5, 1e-9), "counts again");
+    // stopping an empty window keeps it empty
+    dm_stats_reset(&s);
+    dm_stats_stop(&s);
+    dm_stats_add(&s, 0.1, 0.5, 1000);
+    CHECK(!s.started && dm_stats_elapsed_s(&s, 5000000) == 0, "stopped before a sample");
+}
+
+static dm_readout_t readout(double i)
+{
+    return {i, 3.3, i, 3.3 * i};
+}
+
+static bool same(const dm_readout_t &a, const dm_readout_t &b)
+{
+    return a.current_A == b.current_A && a.voltage_V == b.voltage_V && a.disp_current_A == b.disp_current_A &&
+           a.power_W == b.power_W;
+}
+
+static void test_hold()
+{
+    dm_hold_t h = {};
+    dm_readout_t r = readout(0.1), live = readout(0.2);
+    CHECK(same(dm_hold_apply(&h, false, &r), r), "live without a hold");
+    dm_hold_engage(&h, &r); // the click: what was on the screen
+    CHECK(same(dm_hold_apply(&h, true, &live), r), "frozen");
+    live = readout(5.0);
+    CHECK(same(dm_hold_apply(&h, true, &live), r), "still frozen");
+    live = readout(0.3);
+    CHECK(same(dm_hold_apply(&h, false, &live), live), "released: live again");
+    // the page state says HOLD but the copy was never taken: the next values freeze
+    live = readout(0.2);
+    dm_readout_t first = dm_hold_apply(&h, true, &live);
+    CHECK(same(first, live), "a hold without a copy takes the next values");
+    live = readout(0.9);
+    CHECK(same(dm_hold_apply(&h, true, &live), first), "then it stays");
+    dm_hold_apply(&h, false, &live); // release forgets, a new hold takes a new copy
+    r = readout(0.5);
+    dm_hold_engage(&h, &r);
+    live = readout(0.6);
+    CHECK(same(dm_hold_apply(&h, true, &live), r), "a new copy");
+}
+
 static void test_average()
 {
     const double a[] = {0.001, 0.002, 0.003};
@@ -210,6 +276,8 @@ int main()
     test_stats_constant_load();
     test_stats_pulses();
     test_stats_misc();
+    test_stats_stopped_window();
+    test_hold();
     test_average();
     test_calib_valid();
     test_fmt();

@@ -11,8 +11,11 @@
 #include "dm_usbwatch.h"
 #include "esp_attr.h"
 #include "esp_log.h"
+#include "esp_rom_sys.h"
 #include "esp_system.h"
 #include "esp_timer.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
 #include "soc/usb_dwc_struct.h"
 #include "tinyusb.h"
 #include "tinyusb_default_config.h"
@@ -75,6 +78,20 @@ static RTC_NOINIT_ATTR uint32_t s_watch_mark;
 static bool s_watch_restarted;
 static dm_usbwatch_t s_watch;
 
+#define DETACH_MS 100
+
+void usb_detach(void)
+{
+    tud_disconnect();
+}
+
+void usb_restart(void)
+{
+    usb_detach();
+    esp_rom_delay_us(DETACH_MS * 1000); /* busy wait: no scheduler needed, a timer callback may call this */
+    esp_restart();
+}
+
 bool usb_watch_restarted(void)
 {
     return s_watch_restarted;
@@ -88,7 +105,7 @@ static void watch_tick(void *arg)
         ESP_LOGE("usb", "control IN transfer stuck (DIEPCTL0 %08lx DIEPTSIZ0 %08lx): restarting",
                  (unsigned long)r.diepctl0, (unsigned long)r.dieptsiz0);
         s_watch_mark = USB_WATCH_MAGIC;
-        esp_restart();
+        usb_restart();
     }
 }
 
@@ -122,5 +139,10 @@ void usb_init(void)
     cfg.descriptor.string = s_strings;
     cfg.descriptor.string_count = STR_COUNT;
     ESP_ERROR_CHECK(tinyusb_driver_install(&cfg));
+    /* A clean disconnect / connect at every boot, also after a reset that did not go through usb_restart()
+     * (a crash, the hardware watchdog): D+ stays off long enough for the host to see the old device go. */
+    usb_detach();
+    vTaskDelay(pdMS_TO_TICKS(DETACH_MS));
+    tud_connect();
     watch_start();
 }

@@ -69,6 +69,11 @@ int dm_panel_gap(int ram, int visible, int gap, bool flip);
  * DM_BACKLIGHT_MIN..MAX; never 0 so the minimum stays visible. */
 uint32_t dm_backlight_duty(unsigned percent, uint32_t max_duty);
 
+/* A requested backlight, %, as it is applied and stored: the nearest multiple of DM_BACKLIGHT_STEP (halfway
+ * up), at least DM_BACKLIGHT_MIN and at most DM_BACKLIGHT_MAX. 42 gives 40, 43 gives 45, 0 the minimum,
+ * 250 the maximum. The Settings row, `dmctl backlight`, the Web UI and the stored value all follow it. */
+uint8_t dm_backlight_round(unsigned percent);
+
 #ifdef __cplusplus
 }
 #endif

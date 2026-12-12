@@ -1,6 +1,7 @@
 /*
  * Inputs: the encoder wheel via HW PCNT (x4 quadrature, glitch filter) and the BOOT button (GPIO0).
- * Debounce / short / long press logic and counter-to-steps conversion live in dm_core (tested).
+ * Debounce / short / long press logic and counter-to-steps conversion (re-synced at every detent from the raw
+ * A/B pins) live in dm_core (tested).
  */
 #include "input.h"
 
@@ -73,12 +74,15 @@ static void input_task(void *arg)
     dm_button_t btn;
     dm_button_init(&btn);
     int last_count = 0;
-    int32_t accum = 0;
+    dm_encoder_t enc;
+    dm_encoder_init(&enc);
 
     for (;;) {
         int count = 0;
         pcnt_unit_get_count(s_pcnt, &count);
-        int steps = dm_encoder_steps(&accum, count - last_count);
+        uint32_t now_ms = (uint32_t)(esp_timer_get_time() / 1000);
+        unsigned ab = (unsigned)gpio_get_level(PIN_ENC_A) | ((unsigned)gpio_get_level(PIN_ENC_B) << 1);
+        int steps = dm_encoder_update(&enc, count - last_count, ab, now_ms);
         last_count = count;
         if (ENC_INVERT) {
             steps = -steps;
@@ -90,7 +94,6 @@ static void input_task(void *arg)
             post(DM_EV_CCW);
         }
 
-        uint32_t now_ms = (uint32_t)(esp_timer_get_time() / 1000);
         switch (dm_button_update(&btn, gpio_get_level(PIN_BTN_BOOT) == 0, now_ms)) {
         case DM_BTN_SHORT:
             post(DM_EV_CLICK);

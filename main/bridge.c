@@ -45,6 +45,7 @@
 #include "tinyusb_cdc_acm.h"
 #include "tinyusb_default_config.h"
 #include "tusb.h"
+#include "usb.h"
 
 static const char *TAG = "bridge";
 
@@ -95,7 +96,7 @@ static void reboot_task(void *arg)
     vTaskDelay(pdMS_TO_TICKS(100)); /* let the host finish the control transfer and close the port */
     /* Soft disconnect (D+ pull-up off): without it the host does not notice the detach and the ROM on USJ
      * stays invisible under the old enumeration (verified on HW: EPROTO, no reconnect). */
-    tud_disconnect();
+    usb_detach(); /* then 200 ms: the host (a hub: ~100 ms) has seen the device go before the reset */
     vTaskDelay(pdMS_TO_TICKS(200));
     CLEAR_PERI_REG_MASK(RTC_CNTL_USB_CONF_REG,
                         RTC_CNTL_SW_HW_USB_PHY_SEL | RTC_CNTL_SW_USB_PHY_SEL | RTC_CNTL_USB_PAD_ENABLE);

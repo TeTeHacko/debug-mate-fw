@@ -67,12 +67,11 @@ static const char *TAG = "ui";
 #define LA_LO1 40
 #define LA_HI2 58  /* pin 2 */
 #define LA_LO2 90
-/* Pins view geometry: 7 pin columns over the board's long edges. */
-#define PIN_X0 32
-#define PIN_W 34
-#define PIN_LINE 16
-#define PIN_EDGE_TOP 80
-#define PIN_EDGE_BOT 140
+/* Pins view geometry (dm_ui.h): 7 pin columns over the board's long edges. */
+#define PIN_X0 DM_PINS_X0
+#define PIN_W DM_PINS_W
+#define PIN_EDGE_TOP DM_PINS_EDGE_TOP
+#define PIN_EDGE_BOT DM_PINS_EDGE_BOT
 #define GRAPH_REFRESH_MS 200
 /* Graph area: one pixel column per chart column, clear of the rounded corners. */
 #define GRAPH_W DM_CHART_COLS
@@ -94,8 +93,8 @@ static lv_font_t s_font14, s_font20, s_font28, s_font48;
 /* Tabular digits (main/fonts/dm_font_tabular.c, tools/gen_font_tabular.py): the readouts' numbers —
  * '0'-'9' share one advance, so a value that grows a digit never shifts the row.
  * Anything that is not a digit falls back to Montserrat above. */
-extern const lv_font_t dm_font_tabular_20, dm_font_tabular_28, dm_font_tabular_48;
-static lv_font_t s_dig20, s_dig28, s_dig48;
+extern const lv_font_t dm_font_tabular_14, dm_font_tabular_20, dm_font_tabular_28, dm_font_tabular_48;
+static lv_font_t s_dig14, s_dig20, s_dig28, s_dig48;
 
 static void fonts_init(void)
 {
@@ -107,6 +106,8 @@ static void fonts_init(void)
     s_font28.fallback = &dm_font_extra_28;
     s_font48 = lv_font_montserrat_48;
     s_font48.fallback = &dm_font_extra_48;
+    s_dig14 = dm_font_tabular_14;
+    s_dig14.fallback = &s_font14;
     s_dig20 = dm_font_tabular_20;
     s_dig20.fallback = &s_font20;
     s_dig28 = dm_font_tabular_28;
@@ -235,11 +236,12 @@ static const cols_t k_cols_graph_r = {{160, 84}, 252};  /* graph: the voltage */
 static const cols_t k_cols_tile = {{-4, 69}, 69};       /* the menu tile (110 px of content) */
 
 #define POWER_ROWS 4
+#define POWER_TAG_GAP 14 /* between the status line's text and its tag */
 #define TILE_ROWS 3
 
 static struct {
     lv_obj_t *menu, *uart, *power, *board, *settings;
-    lv_obj_t *set_title, *set_hint, *set_row[DM_SET_ROWS_MAX], *set_label[DM_SET_ROWS_MAX], *set_value[DM_SET_ROWS_MAX];
+    lv_obj_t *set_title, *set_hint, *set_version, *set_row[DM_SET_ROWS_MAX], *set_label[DM_SET_ROWS_MAX], *set_value[DM_SET_ROWS_MAX];
     /* menu */
     lv_obj_t *menu_icons; /* who uses the Mate from the PC (update_menu_icons) */
     lv_obj_t *tile_uart, *tile_port_title, *tile_power, *menu_uart_info, *menu_power_info, *board_box, *menu_board, *menu_fw, *menu_mem;
@@ -250,7 +252,7 @@ static struct {
     lv_obj_t *disp_cv, *disp_text;           /* the port's display view */
     /* baud */
     /* power */
-    lv_obj_t *lbl_power_view, *lbl_power_err, *lbl_power_status;
+    lv_obj_t *lbl_power_view, *lbl_power_err, *lbl_power_status, *lbl_power_tag, *lbl_stats_hint;
     readout_t pro[POWER_ROWS]; /* voltage, current, … of the current view */
     lv_obj_t *graph, *lbl_graph_top, *lbl_graph_bottom;
     lv_obj_t *lbl_stats_keys, *lbl_stats_vals; /* statistics view: aligned two-column table */
@@ -258,6 +260,7 @@ static struct {
     lv_obj_t *board_label[DM_TARGET_ROWS], *board_value[DM_TARGET_ROWS], *lbl_board_none, *lbl_board_status;
     lv_obj_t *lbl_board_title, *pins_outline, *pins_usb, *pins_chip;
     lv_obj_t *pin_pos[14][3]; /* pins view: bottom row 0..6, top row 7..13 (left to right); name, level, role */
+    readout_t pin_supply[2];  /* pins view: the field over 5V / GND / 3V3 (slots 7..9, lines 1 and 2): U and I */
 } s_w;
 
 static uint16_t *s_graph_buf; /* RGB565 GRAPH_W × GRAPH_H */
@@ -380,12 +383,12 @@ static bool port_shows_log(void)
 
 static const char *target_name(void)
 {
-    return s_ui.grove ? "Grove" : s_ui.pullups ? "XIAO+PU" : "XIAO";
+    return s_ui.grove ? "Grove" : "XIAO";
 }
 
 /* ── building the screens ──────────────────────────────────────────────────── */
 
-/* The layout keeps content out of the rounded corners of the enclosure cut-out (DISP_CORNER_R ~80 px): headings
+/* The layout keeps content out of the rounded corners of the enclosure cut-out (DISP_CORNER_R 64 px): headings
  * and values centred, boxes inset and rounded to follow the cut-out. */
 static lv_obj_t *make_tile(lv_obj_t *parent, int x, const char *title, uint32_t color, lv_obj_t **info,
                            lv_obj_t **title_out)
@@ -788,12 +791,20 @@ static void update_logic(char *info, size_t cap)
  * (dm_ui_set_rows). Three rows fit between the title and the hint line; the list scrolls so that the selected
  * row is in the middle where it can be (dm_ui_set_top). A click enters a row's value (`< value >`, the wheel
  * changes it), a click confirms, a long press leaves it. */
-#define SET_ROW_Y 64
+#define SET_ROW_Y 56 /* the version line needs the room: three rows, it, then the hint */
 #define SET_ROW_PITCH 48
+#define SET_VERSION_Y (SET_ROW_Y + SET_ROW_PITCH * (DM_SET_VISIBLE - 1) + 40 + 2) /* under the last visible row */
 static const char *const k_saver_text[] = {"never", "1 min", "5 min", "10 min", "30 min"};
-static const char *const k_row_label[] = {"Port", "Mode", "Baud", "Timestamps", "Type", "Role", "Device", "View", "Fit",
-                                          "Screen saver", "Back LEDs", "Rotation", "Backlight", "Corner radius",
-                                          "Boot screen"};
+/* Indexed by dm_port_row_t: a row added to the enum without its label fails to build (DM_ROW_COUNT check). */
+static const char *const k_row_label[] = {
+    [DM_ROW_PORT] = "Port",         [DM_ROW_MODE] = "Mode",           [DM_ROW_BAUD] = "Baud",
+    [DM_ROW_TIME] = "Timestamps",   [DM_ROW_IO_TYPE] = "Type",        [DM_ROW_I2C_ROLE] = "Role",
+    [DM_ROW_I2C_EMU] = "Device",    [DM_ROW_VIEW] = "View",           [DM_ROW_DISP_FIT] = "Fit",
+    [DM_ROW_PULLUPS] = "Pull-ups",  [DM_ROW_SAVER] = "Screen saver",  [DM_ROW_BACK_LEDS] = "Back LEDs",
+    [DM_ROW_ROTATION] = "Rotation", [DM_ROW_BACKLIGHT] = "Backlight", [DM_ROW_CORNER] = "Corner radius",
+    [DM_ROW_BOOT] = "Boot screen",
+};
+_Static_assert(sizeof k_row_label / sizeof k_row_label[0] == DM_ROW_COUNT, "a Settings row without its label");
 static const char *const k_boot_text[] = {"Menu", "Power", "Port", "Last"};
 
 static void build_settings(void)
@@ -811,6 +822,9 @@ static void build_settings(void)
         s_w.set_value[i] = make_label(r, &s_font20, COL_FG, "");
         lv_obj_align(s_w.set_value[i], LV_ALIGN_RIGHT_MID, 0, 0);
     }
+    /* the firmware's version: small and dim, under the last visible row, above the hint (inside the visible area) */
+    s_w.set_version = make_label(s_w.settings, &s_font14, COL_DIM, esp_app_get_description()->version);
+    lv_obj_align(s_w.set_version, LV_ALIGN_TOP_MID, 0, SET_VERSION_Y);
     s_w.set_hint = make_label(s_w.settings, &s_font14, COL_DIM, "");
     lv_obj_set_style_text_align(s_w.set_hint, LV_TEXT_ALIGN_CENTER, 0);
     lv_obj_align(s_w.set_hint, LV_ALIGN_BOTTOM_MID, 0, -10);
@@ -821,13 +835,14 @@ static const char *row_value_text(const dm_ui_t *ui, dm_port_row_t row, int v, c
 {
     switch (row) {
     case DM_ROW_PORT:
-        return v == 2 ? "Grove" : v == 1 ? "XIAO+PU" : "XIAO";
+        return v ? "Grove" : "XIAO";
     case DM_ROW_MODE:
         return dm_port_mode_name[v];
     case DM_ROW_BAUD:
         snprintf(buf, cap, "%lu", (unsigned long)dm_baud_rates[v]);
         return buf;
     case DM_ROW_TIME:
+    case DM_ROW_PULLUPS:
     case DM_ROW_BACK_LEDS:
         return v ? "on" : "off";
     case DM_ROW_IO_TYPE:
@@ -887,14 +902,43 @@ static void update_settings(void)
         lv_obj_set_style_text_color(s_w.set_value[i], lv_color_hex(edit ? COL_ACCENT : COL_FG), 0);
         set_selected(s_w.set_row[i], is_sel, edit ? COL_ACCENT : COL_FG);
     }
-    lv_label_set_text(s_w.set_hint, s_ui.set_edit ? "wheel = change, click = done, hold = cancel"
-                                                  : "click = change, hold = back");
+    bool port_edit = s_ui.set_edit && !dm_ui_row_is_common(rows[sel]); /* a port row applies on the click */
+    lv_label_set_text(s_w.set_hint, port_edit        ? "click = apply, hold = cancel"
+                                    : s_ui.set_edit ? "wheel = change, click = done"
+                                                    : "click = change, hold = back");
 }
 
 /* Board summary (dm_target_rows): label / value rows between the title and the status line, all
  * clear of the rounded corners; long values scroll. */
 #define BOARD_ROW_Y 42
 #define BOARD_ROW_H 24
+/* Positions of the pins drawing: as laid out, or turned 180 degrees about its box when the display is rotated, so
+ * the board matches the Mate as it stands (the USB connector on the right, the top row of pins at the bottom).
+ * Only positions move, the text stays upright. */
+static int s_pins_rotated = -1;
+static void layout_pins(bool rotated)
+{
+    s_pins_rotated = rotated;
+    dm_rect_t r = dm_ui_pins_arranged((dm_rect_t){PIN_X0 + 2, PIN_EDGE_TOP, PIN_W * 7 - 4, PIN_EDGE_BOT - PIN_EDGE_TOP},
+                                      rotated);
+    lv_obj_set_pos(s_w.pins_outline, r.x, r.y);
+    r = dm_ui_pins_arranged((dm_rect_t){PIN_X0 - 14, PIN_EDGE_TOP + 16, 16, PIN_EDGE_BOT - PIN_EDGE_TOP - 32}, rotated);
+    lv_obj_set_pos(s_w.pins_usb, r.x, r.y);
+    for (int k = 0; k < 14; k++) {
+        for (int c = 0; c < 3; c++) {
+            r = dm_ui_pins_arranged(dm_ui_pins_cell(k, c), rotated);
+            lv_obj_set_pos(s_w.pin_pos[k][c], r.x, r.y);
+        }
+    }
+    /* the supply field turns with the pins, its text stays upright */
+    r = dm_ui_pins_arranged(dm_ui_pins_supply(), rotated);
+    for (int k = 0; k < 2; k++) {
+        cols_t cols = {{r.x + DM_PINS_SUPPLY_NUM_X, DM_PINS_SUPPLY_NUM_W}, r.x + DM_PINS_SUPPLY_UNIT_X};
+        readout_place(&s_w.pin_supply[k], &s_dig14, &s_font14, r.y + k * DM_PINS_LINE, &cols);
+    }
+}
+
+static void set_pin_cell(int d, const dm_nrf_pin_t *p);
 static void build_board(void)
 {
     s_w.board = make_screen();
@@ -912,22 +956,27 @@ static void build_board(void)
     s_w.pins_chip = make_label(s_w.pins_outline, &s_font14, COL_DIM, "XIAO nRF52840");
     lv_obj_align(s_w.pins_chip, LV_ALIGN_CENTER, 0, 0);
     for (int k = 0; k < 14; k++) {
-        bool top = k >= 7;
-        int col = top ? k - 7 : k;
         for (int c = 0; c < 3; c++) {
-            /* bottom: name, level, role going down; top: role, level, name going down */
-            int line = top ? 2 - c : c;
-            int y = top ? PIN_EDGE_TOP - 3 * PIN_LINE + line * PIN_LINE - 2 : PIN_EDGE_BOT + 2 + line * PIN_LINE;
+            /* bottom: name, level, role going down; top: role, level, name going down (positions: layout_pins) */
             lv_obj_t *l = s_w.pin_pos[k][c] = make_label(s_w.board, &s_font14, c == 0 ? COL_DIM : COL_FG, "");
             lv_obj_set_width(l, PIN_W);
             lv_obj_set_style_text_align(l, LV_TEXT_ALIGN_CENTER, 0);
             lv_label_set_long_mode(l, LV_LABEL_LONG_MODE_CLIP);
-            lv_obj_set_pos(l, PIN_X0 + col * PIN_W, y);
         }
     }
+    for (int k = 0; k < 2; k++) {
+        cols_t none = {{0, 0}, 0};
+        s_w.pin_supply[k] = make_readout(s_w.board, &s_dig14, &s_font14, 0, &none);
+    }
+    layout_pins(false);
+    /* the whole arrangement at once: every pin's name and "-" placeholders until the first SWD read, so the
+     * read only changes values (the 5V / GND / 3V3 value cells are the supply field) */
     static const char *const power[3] = {"5V", "GND", "3V3"};
     for (int i = 0; i < 3; i++) {
         lv_label_set_text(s_w.pin_pos[7 + i][0], power[i]);
+    }
+    for (int d = 0; d < DM_NRF_PINS; d++) {
+        set_pin_cell(d, NULL);
     }
     for (int i = 0; i < DM_TARGET_ROWS; i++) {
         int y = BOARD_ROW_Y + BOARD_ROW_H * i;
@@ -954,30 +1003,59 @@ static int pin_slot(int d)
     return d <= 6 ? d : 20 - d; /* top row: D7 → 13, D8 → 12, D9 → 11, D10 → 10 */
 }
 
+/* A pin's cells: its name, level and role; a pin not read yet (NULL) has the name and "-" placeholders. */
+static void set_pin_cell(int d, const dm_nrf_pin_t *p)
+{
+    dm_pin_cell_t c;
+    dm_nrfpins_cell(d, p, &c);
+    lv_obj_t **cell = s_w.pin_pos[pin_slot(d)];
+    const char *txt[3] = {c.name, c.level, c.role};
+    uint32_t lc = c.level_state == 1 ? COL_ACCENT : c.level_state == 0 ? COL_FG : COL_DIM;
+    lv_obj_set_style_text_color(cell[1], lv_color_hex(c.known ? lc : COL_DIM), 0);
+    lv_obj_set_style_text_color(cell[2], lv_color_hex(c.known ? COL_FG : COL_DIM), 0);
+    for (int i = 0; i < 3; i++) {
+        if (strcmp(txt[i], lv_label_get_text(cell[i])) != 0) {
+            lv_label_set_text(cell[i], txt[i]);
+        }
+    }
+}
+
+/* The field over 5V / GND / 3V3: the supply voltage and the current through the board's ground, as the Power
+ * page's U / I; refreshed at its rate (at once when the view was just opened). */
+static int64_t s_supply_us; /* when the field was last refreshed; render_page() resets it on a page / view change */
+static void update_supply(void)
+{
+    int64_t t = esp_timer_get_time();
+    if (t - s_supply_us < POWER_REFRESH_MS * 1000) {
+        return;
+    }
+    s_supply_us = t;
+    power_snapshot_t p;
+    power_get(&p);
+    char num[2][24], unit[2][12];
+    dm_ui_pins_supply_text(p.ina_ok, p.disp_voltage_V, p.disp_current_A, num, unit);
+    for (int k = 0; k < 2; k++) {
+        readout_set(&s_w.pin_supply[k], num[k], unit[k]);
+    }
+}
+
 static void update_pins(void)
 {
     dm_nrf_pin_t pins[DM_NRF_PINS];
     uint32_t age = 0;
     bool ok = target_get_pins(pins, &age);
     for (int d = 0; d < DM_NRF_PINS; d++) {
-        const dm_nrf_pin_t *p = &pins[d];
-        lv_obj_t **cell = s_w.pin_pos[pin_slot(d)];
-        const char *txt[3] = {ok ? p->name : "", "", ""};
-        if (ok) {
-            txt[1] = p->level == 1 ? "H" : p->level == 0 ? "L" : "-";
-            txt[2] = strncmp(p->func, "PWM", 3) == 0 ? "PWM" : p->role;
-            lv_obj_set_style_text_color(cell[1], lv_color_hex(p->level == 1 ? COL_ACCENT : p->level == 0 ? COL_FG : COL_DIM),
-                                        0);
-        }
-        for (int c = 0; c < 3; c++) {
-            if (strcmp(txt[c], lv_label_get_text(cell[c])) != 0) {
-                lv_label_set_text(cell[c], txt[c]);
-            }
-        }
+        set_pin_cell(d, ok ? &pins[d] : NULL);
     }
-    lv_obj_set_hidden(s_w.lbl_board_none, ok);
-    lv_label_set_text(s_w.lbl_board_none, "needs an nRF52840 on SWD");
-    lv_label_set_text(s_w.lbl_board_status, ok ? "click = read again" : "click = try again");
+    update_supply();
+    target_info_t t;
+    target_get(&t);
+    bool none = dm_target_pins_unreadable(ok, t.state == TARGET_DONE, t.swd, t.chip);
+    lv_obj_set_hidden(s_w.lbl_board_none, true); /* the hint lives in the status line: nothing over the board */
+    const char *st = none ? "needs an nRF52840 on SWD" : "click = read again";
+    if (strcmp(st, lv_label_get_text(s_w.lbl_board_status)) != 0) {
+        lv_label_set_text(s_w.lbl_board_status, st);
+    }
 }
 
 /* The board page: summary rows and the probe state, or the pins. LVGL lock held. */
@@ -991,11 +1069,18 @@ static void update_board(void)
     }
     for (int k = 0; k < 14; k++) {
         for (int c = 0; c < 3; c++) {
-            lv_obj_set_hidden(s_w.pin_pos[k][c], !pins);
+            bool supply = k >= 7 && k <= 9 && c > 0; /* the supply field's cells: its own labels */
+            lv_obj_set_hidden(s_w.pin_pos[k][c], !pins || supply);
         }
+    }
+    for (int k = 0; k < 2; k++) {
+        readout_show(&s_w.pin_supply[k], pins);
     }
     lv_obj_set_hidden(s_w.pins_outline, !pins);
     lv_obj_set_hidden(s_w.pins_usb, !pins);
+    if (pins && s_pins_rotated != (s_ui.rotation == 1)) {
+        layout_pins(s_ui.rotation == 1); /* the display was turned: the arrangement turns with it */
+    }
     lv_obj_set_hidden(s_w.lbl_board_title, pins); /* the drawing needs the height */
     if (pins) {
         update_pins();
@@ -1065,6 +1150,10 @@ static void build_power(void)
     lv_obj_set_hidden(s_w.lbl_power_err, true);
     s_w.lbl_power_status = make_label(s_w.power, &s_font14, COL_DIM, "");
     lv_obj_align(s_w.lbl_power_status, LV_ALIGN_BOTTOM_MID, 0, -8);
+    s_w.lbl_power_tag = make_label(s_w.power, &s_font14, COL_ACCENT, ""); /* HOLD / RUN / STOP beside the status */
+    lv_obj_set_hidden(s_w.lbl_power_tag, true);
+    s_w.lbl_stats_hint = make_label(s_w.power, &s_font14, COL_DIM, ""); /* what a click does to the window */
+    lv_obj_align(s_w.lbl_stats_hint, LV_ALIGN_BOTTOM_MID, 0, -8 - lv_font_get_line_height(&s_font14) - 6);
 
     s_w.lbl_stats_keys = make_label(s_w.power, &s_font20, COL_DIM, "U\nI\nI avg\nI max\nQ\nE\ntime");
     lv_obj_set_pos(s_w.lbl_stats_keys, 52, 34);
@@ -1171,6 +1260,44 @@ static void power_layout(int view)
     }
 }
 
+/* The Power page's HOLD: s_shown is what the readout shows now (live or the copy), s_hold keeps the copy. */
+static dm_hold_t s_hold;
+static dm_readout_t s_shown;
+
+/* The tag beside the status line: HOLD on the frozen U/I/P and low-power views, RUN / STOP of the statistics' window. */
+static const char *power_tag(void)
+{
+    if (s_ui.power_view == DM_POWER_VIEW_STATS) {
+        return s_ui.stats_stopped ? "STOP" : "RUN";
+    }
+    return s_ui.power_hold && (s_ui.power_view == 0 || s_ui.power_view == 1) ? "HOLD" : NULL;
+}
+
+/* The status text and its tag side by side, the pair centred; the status alone stays at the bottom middle. */
+static void power_status_show(const char *status, const char *tag)
+{
+    static char last[2][192];
+    char now[2][192];
+    snprintf(now[0], sizeof now[0], "%s", status);
+    snprintf(now[1], sizeof now[1], "%s", tag ? tag : "");
+    if (memcmp(last, now, sizeof last) == 0) {
+        return;
+    }
+    memcpy(last, now, sizeof last);
+    lv_label_set_text(s_w.lbl_power_status, status);
+    lv_obj_set_hidden(s_w.lbl_power_tag, !tag);
+    if (!tag) {
+        lv_obj_align(s_w.lbl_power_status, LV_ALIGN_BOTTOM_MID, 0, -8);
+        return;
+    }
+    lv_label_set_text(s_w.lbl_power_tag, tag);
+    lv_obj_update_layout(s_w.power);
+    int sw = lv_obj_get_width(s_w.lbl_power_status), tw = lv_obj_get_width(s_w.lbl_power_tag);
+    int x = (DISP_HRES - (sw + POWER_TAG_GAP + tw)) / 2;
+    lv_obj_align(s_w.lbl_power_status, LV_ALIGN_BOTTOM_LEFT, x, -8);
+    lv_obj_align(s_w.lbl_power_tag, LV_ALIGN_BOTTOM_LEFT, x + sw + POWER_TAG_GAP, -8);
+}
+
 /* Live measurement values: the Power page (per view) and the tiles in the menu. Called every UI_TICK_MS. */
 static void update_power(bool force)
 {
@@ -1187,6 +1314,14 @@ static void update_power(bool force)
     power_snapshot_t p;
     power_get(&p);
     char buf[192];
+
+    /* HOLD shows the copy taken at the click instead of the live readout (only the display is frozen) */
+    dm_readout_t live = {p.current_A, p.disp_voltage_V, p.disp_current_A, p.disp_power_W};
+    s_shown = dm_hold_apply(&s_hold, s_ui.page == DM_PAGE_POWER && s_ui.power_hold, &live);
+    p.current_A = s_shown.current_A;
+    p.disp_voltage_V = s_shown.voltage_V;
+    p.disp_current_A = s_shown.disp_current_A;
+    p.disp_power_W = s_shown.power_W;
 
     if (s_ui.page == DM_PAGE_MENU) {
         if (p.ina_ok) {
@@ -1206,11 +1341,12 @@ static void update_power(bool force)
         power_layout(s_layout_view); /* the view's rows: font, columns and y (the wheel changes the view) */
     }
     bool graph = s_ui.power_view == DM_POWER_VIEW_GRAPH;
-    bool stats = s_ui.power_view == 2;
+    bool stats = s_ui.power_view == DM_POWER_VIEW_STATS;
     lv_obj_set_hidden(s_w.graph, !graph);
     lv_obj_set_hidden(s_w.lbl_graph_top, !graph);
     lv_obj_set_hidden(s_w.lbl_graph_bottom, !graph);
     lv_obj_set_hidden(s_w.lbl_stats_keys, !stats);
+    lv_obj_set_hidden(s_w.lbl_stats_hint, !stats);
     lv_obj_set_hidden(s_w.lbl_stats_vals, !stats || !p.ina_ok);
 
     /* One row per value; the columns never move, so a value that gains a digit only extends left. */
@@ -1275,7 +1411,14 @@ static void update_power(bool force)
         snprintf(buf, sizeof buf, "%s%s", p.range <= DM_RANGE_INVALID ? k_range_name[p.range] : "",
                  p.calib_ok ? "" : "   NO CAL!");
     }
-    lv_label_set_text(s_w.lbl_power_status, buf);
+    power_status_show(buf, power_tag());
+    const char *hint = !stats                 ? ""
+                       : s_ui.stats_stopped ? "click = new"
+                       : p.stats.started    ? "click = stop"
+                                            : "click = start";
+    if (strcmp(hint, lv_label_get_text(s_w.lbl_stats_hint)) != 0) {
+        lv_label_set_text(s_w.lbl_stats_hint, hint);
+    }
 }
 
 /*
@@ -1609,6 +1752,7 @@ static void render_page(void)
         lv_screen_load(s_w.power);
         break;
     case DM_PAGE_BOARD:
+        s_supply_us = 0; /* the supply field is current on the first frame */
         update_board();
         lv_screen_load(s_w.board);
         break;
@@ -1664,6 +1808,14 @@ static void apply_action(dm_ui_act_t act)
         break;
     case DM_ACT_POWER_RESET:
         power_reset_stats();
+        break;
+    case DM_ACT_POWER_STOP:
+        power_stop_stats();
+        break;
+    case DM_ACT_POWER_HOLD: /* engaged: a copy of what is on the screen at the click (releasing needs nothing) */
+        if (s_ui.power_hold) {
+            dm_hold_engage(&s_hold, &s_shown);
+        }
         break;
     case DM_ACT_TARGET_PROBE:
         target_request_probe();
@@ -1795,6 +1947,7 @@ static void ui_task(void *arg)
         if (s_req_view >= 0) { /* dmctl view N [tb] */
             int v = s_req_view;
             s_req_view = -1;
+            s_ui.power_hold = false; /* another view asked for: a hold ends with its view */
             if (v == UI_VIEW_SPLASH) { /* dmctl view splash: preview until the next navigation */
                 lvgl_port_lock(0);
                 if (!s_preview) {
@@ -1815,21 +1968,24 @@ static void ui_task(void *arg)
                 int arg = s_req_tb;
                 s_ui.page = DM_PAGE_PORT;
                 s_ui.port_live = v == UI_VIEW_PORT;
+                s_ui.settings_from_menu = false;
                 s_ui.port_sel = -1;
                 if (v == UI_VIEW_PORT && arg >= 0 && arg < DM_PORT_VIEWS &&
                     dm_ui_view_allowed(&s_ui, (dm_port_view_t)arg)) {
                     s_ui.port_view = (dm_port_view_t)arg;
                 }
                 s_ui.set_edit = false;
-                if (v == UI_VIEW_SETTINGS) { /* the port's rows, after the common ones */
+                if (v == UI_VIEW_SETTINGS) { /* the port's rows come first: row N of the list */
                     dm_port_row_t rows[DM_PORT_ROWS_MAX];
                     int n = dm_ui_port_rows(&s_ui, rows);
-                    s_ui.port_sel = DM_SET_COMMON + (arg >= 0 && arg < n ? arg : 0);
+                    s_ui.port_sel = arg >= 0 && arg < n ? arg : 0;
                 }
-            } else if (v == UI_VIEW_PREFS) { /* dmctl view prefs: Settings on its first row */
+            } else if (v == UI_VIEW_PREFS) { /* dmctl view prefs: Settings on its first common row (Backlight) */
+                dm_port_row_t rows[DM_PORT_ROWS_MAX];
                 s_ui.page = DM_PAGE_PORT;
                 s_ui.port_live = false;
-                s_ui.port_sel = 0;
+                s_ui.settings_from_menu = false;
+                s_ui.port_sel = dm_ui_port_rows(&s_ui, rows);
                 s_ui.set_edit = false;
             } else if (v == UI_VIEW_BOARD || v == UI_VIEW_PINS) {
                 s_ui.page = DM_PAGE_BOARD;
@@ -1838,7 +1994,7 @@ static void ui_task(void *arg)
                     target_request_pins();
                 }
             } else if (v < DM_POWER_VIEWS) {
-                if (s_ui.page != DM_PAGE_POWER) {
+                if (s_ui.page != DM_PAGE_POWER && dm_ui_power_entry_resets(&s_ui)) {
                     apply_action(DM_ACT_POWER_RESET); /* same as entering the page by hand */
                 }
                 s_ui.page = DM_PAGE_POWER;
@@ -1868,6 +2024,7 @@ static void ui_task(void *arg)
             render();
             lvgl_port_unlock();
         }
+        s_ui.stats_stopped = power_stats_stopped(); /* the window may have been restarted from the host (dmctl reset-stats) */
         /* The target may have been changed by a remote command (dmctl). */
         static uint32_t shown_baud;
         uint32_t baud_now = current_baud();
@@ -1883,11 +2040,15 @@ static void ui_task(void *arg)
         dm_io_type_t io;
         dm_i2c_role_t role;
         port_get(&grove, &mode, &io, &role); /* dmctl / the Web UI may have changed the port */
-        bool pu = port_get_pullups();
-        if (grove != s_ui.grove || mode != s_ui.port_mode || io != s_ui.io_type || role != s_ui.i2c_role ||
-            port_emu_kind() != s_ui.i2c_emu || pu != s_ui.pullups) {
-            s_ui.i2c_emu = port_emu_kind();
+        bool pu = port_get_pullups(); /* false where they do not act; the stored choice survives there */
+        bool pu_shown = s_ui.pullups && !grove && mode != DM_PORT_UART;
+        if (pu != pu_shown) {
             s_ui.pullups = pu;
+            changed = true;
+        }
+        if (grove != s_ui.grove || mode != s_ui.port_mode || io != s_ui.io_type || role != s_ui.i2c_role ||
+            port_emu_kind() != s_ui.i2c_emu) {
+            s_ui.i2c_emu = port_emu_kind();
             s_ui.grove = grove;
             s_ui.port_mode = mode;
             s_ui.io_type = io;

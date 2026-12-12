@@ -292,8 +292,10 @@ def capture(out: Path) -> int:
     data = dm.la_read(m.dev, st["len"])
     la.update({"first": a % 4, "span": span, "window": data[b0:b1].hex(),
                "trig_x": (st["trig"] - a) * LA_W // span})  # fmt: skip
-    m.view("settings", 3)
-    shot("port-i2c-view", {"page": "port", "live": False, "sel": 3, "view": 2})
+    # the View row: port, mode, [pull-ups: XIAO port only], role, view
+    view_row = 3 if dm.port_info(m.dev)["port"] == "grove" else 4
+    m.view("settings", view_row)
+    shot("port-i2c-view", {"page": "port", "live": False, "sel": view_row, "view": 2})
     # the Mate as an emulated sensor the exerciser reads
     m.dev.ctrl_transfer(dm.REQ_OUT, dm.EMU, 0, 0, dm.emu_payload("aht20", 0x38, {}))
     dm.port_info(m.dev, "i2c", role="device", explicit=True)

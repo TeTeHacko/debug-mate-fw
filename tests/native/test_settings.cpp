@@ -113,6 +113,25 @@ static void test_port_mode()
     CHECK(!dm_settings_equal(&a, &b), "a mode change is a change (saved)");
 }
 
+static void test_backlight_rounding()
+{
+    // a value set remotely is applied in steps of 5 %, 5 .. 100
+    CHECK(dm_backlight_round(42) == 40 && dm_backlight_round(43) == 45 && dm_backlight_round(45) == 45, "nearest 5");
+    CHECK(dm_backlight_round(0) == 5 && dm_backlight_round(1) == 5 && dm_backlight_round(2) == 5, "never below the minimum");
+    CHECK(dm_backlight_round(98) == 100 && dm_backlight_round(100) == 100, "up to 100");
+    CHECK(dm_backlight_round(250) == 100 && dm_backlight_round(0xFFFFFFFFu) == 100, "never above the maximum, no overflow");
+    for (unsigned p = 0; p <= 70000; p++) {
+        unsigned r = dm_backlight_round(p);
+        CHECK(r % 5 == 0 && r >= 5 && r <= 100, "%u -> %u", p, r);
+    }
+    // an older stored value that is not a multiple is rounded at load
+    dm_settings_t s;
+    dm_settings_defaults(&s);
+    s.backlight = 42;
+    CHECK(dm_settings_sanitize(&s) && s.backlight == 40, "42 %% stored -> 40 %%");
+    CHECK(!dm_settings_sanitize(&s), "a multiple is left alone");
+}
+
 static void test_backlight()
 {
     dm_settings_t s = {true, 9600, 0, 4, 0, 0, false, 10, true, 0, 0, 0};
@@ -192,6 +211,7 @@ int main()
     test_prefs_fields();
     test_port_mode();
     test_backlight();
+    test_backlight_rounding();
     test_saver();
     return check_summary();
 }

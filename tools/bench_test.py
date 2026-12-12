@@ -879,6 +879,8 @@ def t_web(b: Bench, a: argparse.Namespace) -> str:
             base
             + "/api/set?mode=i2c&role=device&explicit=1&emu=sht4x&at=0x45&temp=30&rh=20",
             method="POST",
+            # what the Web UI page sends: its own origin and the X-Dmctl header
+            headers={"Origin": base, "X-Dmctl": "1"},
         )
         with urllib.request.urlopen(req, timeout=10) as r:
             check(r.status == 200, "set")
