@@ -226,3 +226,18 @@ size_t dm_nrfpins_text(const dm_nrf_pin_t pins[DM_NRF_PINS], char *out, size_t c
     }
     return n;
 }
+
+void dm_nrfpins_cell(int d, const dm_nrf_pin_t *pin, dm_pin_cell_t *out)
+{
+    snprintf(out->name, sizeof out->name, "D%d", d);
+    out->known = pin != NULL;
+    if (!pin) {
+        out->level_state = -1;
+        snprintf(out->level, sizeof out->level, "-");
+        snprintf(out->role, sizeof out->role, "-");
+        return;
+    }
+    out->level_state = pin->level == 1 ? 1 : pin->level == 0 ? 0 : -1;
+    snprintf(out->level, sizeof out->level, "%s", pin->level == 1 ? "H" : pin->level == 0 ? "L" : "-");
+    snprintf(out->role, sizeof out->role, "%s", strncmp(pin->func, "PWM", 3) == 0 ? "PWM" : pin->role);
+}

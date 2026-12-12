@@ -12,6 +12,9 @@ pub const CHUNK: u32 = 4096;
 pub const STATUS_SIZE: usize = 16;
 /// Chunks received but not written yet, at most.
 pub const BUFFERS: u32 = 2;
+/// An update (BUSY or READY) with no progress and no command for this long is aborted by
+/// [`Ota::expire`]: a host that vanished must not wedge the Mate until a restart.
+pub const TIMEOUT_MS: u32 = 10_000;
 
 /// Update state (`dm_ota_state_t`); the discriminants are the wire values.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -68,6 +71,8 @@ pub struct Ota {
     pub written: u32,
     /// The ESP-IDF `esp_err_t` of the failure.
     pub esp_err: u32,
+    /// Time (ms, the caller's clock) of the last progress, see [`Ota::touch`].
+    pub touched: u32,
 }
 
 impl Ota {
@@ -77,14 +82,14 @@ impl Ota {
         Self::default()
     }
 
-    /// Port of `dm_ota_begin()`: a new update of `size` bytes into a slot of `cap` bytes; refused
-    /// (`false`) while BUSY. Otherwise accepted: BUSY, or ERROR/[`Error::Size`] for a bad size
-    /// (the status tells why).
+    /// Port of `dm_ota_begin()`: a new update of `size` bytes into a slot of `cap` bytes. Always
+    /// accepted (`true`; unlike C, which refused while BUSY and so could stay wedged after a host
+    /// died mid-update): an update in progress is dropped and the new one starts over. The result
+    /// is BUSY, or ERROR/[`Error::Size`] for a bad size (the status tells why).
     pub fn begin(&mut self, size: u32, cap: u32) -> bool {
-        if self.state == State::Busy {
-            return false;
-        }
+        let touched = self.touched;
         *self = Self::new();
+        self.touched = touched;
         self.size = size;
         if size == 0 || size > cap {
             self.fail(Error::Size, 0);
@@ -113,9 +118,12 @@ impl Ota {
         self.received = self.received.wrapping_add(len);
     }
 
-    /// Port of `dm_ota_ready()` (the OTA task): begin done → READY.
+    /// Port of `dm_ota_ready()` (the OTA task): begin done → READY. Only from BUSY: an abort that
+    /// came while the task prepared the slot stays IDLE.
     pub fn ready(&mut self) {
-        self.state = State::Ready;
+        if self.state == State::Busy {
+            self.state = State::Ready;
+        }
     }
 
     /// Port of `dm_ota_to_write()`: bytes of the next received chunk to write (0 = none).
@@ -155,11 +163,33 @@ impl Ota {
         self.state = State::Done;
     }
 
-    /// Port of `dm_ota_abort()`: → IDLE, unless BUSY (the task finishes first).
+    /// Port of `dm_ota_abort()`: → IDLE from every state, BUSY included (C waited for the task
+    /// there). The task notices that its update is gone and leaves the slot unactivated.
     pub fn abort(&mut self) {
-        if self.state != State::Busy {
-            *self = Self::new();
+        let touched = self.touched;
+        *self = Self::new();
+        self.touched = touched;
+    }
+
+    /// Progress or a command at `now_ms`: restarts the [`TIMEOUT_MS`] clock.
+    pub fn touch(&mut self, now_ms: u32) {
+        self.touched = now_ms;
+    }
+
+    /// An update (BUSY or READY) idle for [`TIMEOUT_MS`] at `now_ms`.
+    #[must_use]
+    pub fn timed_out(&self, now_ms: u32) -> bool {
+        matches!(self.state, State::Busy | State::Ready)
+            && now_ms.wrapping_sub(self.touched) >= TIMEOUT_MS
+    }
+
+    /// The watchdog: aborts a [`timed_out`](Self::timed_out) update; true if it did.
+    pub fn expire(&mut self, now_ms: u32) -> bool {
+        let t = self.timed_out(now_ms);
+        if t {
+            self.abort();
         }
+        t
     }
 
     /// Port of `dm_ota_status_pack()`: `"<BBHIII"` = state, error, 0, size, written, `esp_err`.

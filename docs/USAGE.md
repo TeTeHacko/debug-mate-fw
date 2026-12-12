@@ -24,18 +24,76 @@ One grammar on every page:
 
 | Input | Meaning |
 |---|---|
-| wheel | browse at the current level: pages, views, history, rows, values (right = next / down / higher) — never leaves the page |
+| wheel | browse at the current level: pages, views, history, rows, values (right = next / down / higher) — never leaves the page; every detent is one step, the decoder re-synchronises when the wheel rests |
 | click | act on what is shown or go one level deeper: enter, change, confirm, probe again |
-| long press | one level up: back / cancel (in the menu: calibrate the display's rounded corners) |
+| long press | one level up: back / cancel (in the menu: opens **Settings**) |
 
 The pages:
 
-- **Menu:** the port tile (its title is the port's mode), POWER, and the board in the XIAO socket.
-- **Port:** the live view of the port's mode; a click opens its settings — port (XIAO / Grove), mode
-  (UART / I2C / IO), what the mode needs (baud, I2C role and device, IO type) and **View**: the
-  mode's own view, the raw **log**, or **logic** (both pins live with the newest transactions).
+- **Menu:** the port tile (its title is the port's mode), POWER and the board in the XIAO socket (wheel
+  order: Port, Power, Board).
+- **Port:** the live view of the port's mode; a click opens **Settings** (below); a long press there goes back
+  to the live view, another one to the menu.
 - **Power:** U / I / P, low power, statistics, graph.
-- **Board:** chip, firmware, bootloader; the wheel switches to the **pins** view.
+- **Board:** chip, firmware, bootloader; the wheel switches to the **pins** view (below).
+- **Settings** (from the port's live view, a long press in the menu, `dmctl view prefs`): one list for everything adjustable on the Mate.
+  Every row works the same: the wheel moves over the rows, a click enters the row's value (shown as
+  `< value >`), the wheel changes it, a click confirms and leaves it, a long press leaves it too. The list scrolls
+  when it is longer than the screen (the selected row stays in the middle where it can); the title, the
+  firmware's version (small, dim, under the last row) and the hint stay. The list is finite: the wheel stops on the first
+  and the last row. It opens on the port: port (XIAO / Grove), mode (UART / I2C / IO), **Pull-ups** (XIAO port in I2C / IO only), what the mode needs
+  (**Baud**, I2C role and device, IO type), **View** (the mode's own view, the raw **log**, or **logic**: both
+  pins live with the newest transactions) and what that view needs (the UART log's **Timestamps**, the display
+  view's **Fit**). The port's rows apply on the click, so a passing value never drives the
+  target's pins; a long press while editing one cancels it. While the baud rate is edited the back LEDs show the
+  cursor. Then the common rows, which apply while the wheel turns (saved after 2 s): **Backlight** (5 … 100 %, in steps of 5; a value set by `dmctl backlight` or the Web UI is rounded to the nearest step),
+  **Screen saver** (never / 1 / 5 / 10 / 30 min), **Back LEDs** (on / off), **Rotation** (0° / 180°), **Corner
+  radius** (2 … 120 px, see below) and **Boot screen** (Menu / Power / Port / Last). `dmctl view prefs` opens the
+  list on Backlight, `dmctl view settings N` on row N (the port's rows come first). A long press on the list goes
+  back to where it was opened from: the menu after a long press there (which opens it on the first row), the port's
+  live view after a click there or a view picked from the PC.
+
+### Screen saver and the LEDs on the back
+
+After the set time (default 10 min) without a wheel turn, click or long press on the Mate the backlight dims to
+its minimum (5 %, not off: a dim picture shows it is alive; the saved brightness is not changed). The first touch
+only wakes it and does nothing else. Remote requests (`dmctl`, the Web UI, the TUI, `dmctl press`) do not keep it
+awake, so a polling Web UI does not hold it lit; `dmctl wake` (or the Web UI's Wake) does. A dark Mate
+(`dmctl backlight 0`) stays dark whether it is dimmed or not, and screenshots work while dimmed.
+
+The LEDs on the back (seen from behind: the 22 indicator LEDs in nine groups under the printed baud numbers, and
+the 14 LEDs of the line under the scale) show, outside the Power page and the baud edit:
+
+- the **set rate**: its group lights steadily (every rate above 921600 lights the last group);
+- the **rate the board really sends**, when it is known (measured by the auto-baud) and falls in another group:
+  that group **blinks** (250 ms on / off). It is forgotten when the set rate changes or the port leaves UART mode;
+- **UART activity** on the line: lit for ~60 ms after a byte moved in either direction, off without traffic.
+
+On the Power page the scale is the current's bar graph (the line stays lit), while the baud rate is edited in
+Settings the cursor and the line blink at 1 Hz. **Back LEDs off** (saved) turns all of them off on every page.
+
+### Corner radius and the boot screen
+
+**Corner radius** is the radius of the rounded-corner mask, the same value as `dmctl corner`. While its value is
+edited the red calibration frame is drawn over the page: turn the wheel until the frame follows the visible edge
+of the glass or the enclosure's cut-out (the frame is also what `dmctl pattern <radius>` shows). The radius is
+stored when the edit ends. (A long press in the menu opens Settings on its first row; the corner calibration is
+the Corner radius row.)
+
+**Boot screen** is the page shown after the boot splash: **Menu** (the default), **Power**, **Port** (its live
+view) or **Last**, the page the Mate was on when the settings were last saved (Menu, Power, Port or Board; the
+Settings page counts as Port). `dmctl boot [menu|power|port|last]` sets or prints it.
+
+### Display rotation
+
+**Rotation** 180° (Settings, `dmctl rotate 180`, the Web UI; saved) turns the picture for a Mate mounted upside
+down. The display controller does it (its scan direction and the window position), so nothing else changes:
+screenshots, the corner calibration and `dmctl press` stay as they are, and the wheel still turns clockwise =
+the next value. It applies at once and also to the boot splash after the next restart. The one picture that
+shows a physical arrangement, the Board page's **pins** view (the XIAO as it sits in the socket), is drawn
+turned with the rotation: with the Mate upside down the USB connector is on the right and the top row of pins
+at the bottom, as the hardware stands. Only positions turn, the text stays upright; the other views (the
+logic analyzer's lanes, the IO values) are not arrangements and stay.
 
 ### What the pictograms at the bottom of the menu mean
 
@@ -73,6 +131,18 @@ From the PC everything works without touching the Mate:
 | `dmctl tui` | a full-screen terminal UI: power, a current sparkline, the UART log and a console (Mate commands start with `/`, `/help`) |
 | `dmctl status [--json]` | one line of everything; `--json` is what the Web UI gets |
 | `dmctl press cw\|ccw\|click\|long`, `view …`, `screenshot F.png` | the wheel, the pages and the screen remotely |
+| `dmctl leds on\|off`, `dmctl backlight 0\|5-100` | the LEDs (all 16 outputs: the ones under the board and the baud / bar-graph groups) and the display backlight, off or on |
+| `dmctl saver [off\|1\|5\|10\|30]`, `dmctl leds back [on\|off]`, `dmctl rotate [0\|180]`, `dmctl boot [menu\|power\|port\|last]`, `dmctl wake` | the screen saver's idle minutes, the back LEDs, the display rotation and the boot screen (all saved; no value = print), and a remote wake (restarts the idle timer, brightens the display) |
+
+The Web UI server only answers requests whose `Host` is its own address and port, and only accepts changes (every
+POST) that carry its own `Origin` and an `X-Dmctl` header, so another web page open in your browser (also by DNS
+rebinding) can neither read nor change the Mate; it never sends CORS headers. Scripts use the `dmctl` CLI, not the
+Web UI's HTTP API.
+
+A dark Mate (`dmctl leds off`, `dmctl backlight 0`) is for a camera or a dark room: the display keeps
+running and `screenshot` still works. Nothing of it is saved (a restart starts lit); a wheel turn,
+a click or a long press on the Mate lights everything again, and `dmctl backlight N` brings the
+backlight back. Older firmware answers "a newer firmware is needed".
 
 All of them go through USB vendor requests, so they work beside a terminal on the UART port and
 change no baud rate. Several Mates: `--serial <MAC>`.
@@ -85,9 +155,9 @@ each converted with the unit's own calibration.
 
 | On the device (POWER) | |
 |---|---|
-| U / I / P | smoothed for reading, 5 updates a second |
-| low power | mA and µA of the same value |
-| statistics | average / min / max current, max power, charge (Ah), energy (Wh), time — from every sample; a click starts a new session (`dmctl reset-stats`) |
+| U / I / P | smoothed for reading, 5 updates a second; click = **HOLD**: the shown values freeze (a copy of the readout at the click, `HOLD` beside the status line), a second click releases; the wheel, a long press or a view picked from the PC releases it too. Sampling, statistics and the stream go on |
+| low power | mA and µA of the same value; click = HOLD, as above |
+| statistics | average / min / max current, max power, charge (Ah), energy (Wh), time — from every sample, a *measured window*: it runs from entering the page (`RUN`), a click stops it and freezes every number (`STOP`; more samples change nothing), the next click starts a new window. The hint line says what the click does (`click = stop` / `click = new`). A stopped window stays on screen through other views, leaving the page and coming back, until the next click. `dmctl reset-stats` starts a new running window. The click no longer resets anything on U / I / P and low power |
 | graph | log-scale current, 2.4 s … 5 min (click = time base); the 36 LEDs show a log bar graph |
 
 On the PC:
@@ -244,10 +314,12 @@ reads the same samples as a 115200 Bd UART: a board's boot text on D6 (an ESP's 
 mode. A sensor that "stopped answering" after rewiring is unplugged, unpowered or has SDA / SCL
 swapped.
 
-**Pull-ups:** on the XIAO port in I2C / IO the port row also offers **XIAO+PU** — the Mate's internal
-~45 kΩ pull-ups on D6 / D7 for a bus whose own are weak or missing (slow edges, sensors that miss
-their address, phantom answers). `dmctl port … --pullups on`, kept over a restart. Real 4.7 kΩ
-resistors to 3V3 are still the fix.
+**Pull-ups:** on the XIAO port in I2C / IO the Settings list has a **Pull-ups** row (off / on) right after the
+mode — the Mate's internal ~45 kΩ pull-ups on D6 / D7 for a bus whose own are weak or missing (slow edges,
+sensors that miss their address, phantom answers). On Grove (10 kΩ on the board) and in UART mode the row is
+not shown; the choice is kept meanwhile. `dmctl port … --pullups on`, kept over a restart. `XIAO+PU` is only how `dmctl port` / `dmctl status` print
+XIAO with the pull-ups on; the Mate itself shows them in the Pull-ups row of its Settings (the menu tile says just XIAO).
+Real 4.7 kΩ resistors to 3V3 are still the fix.
 
 ### The I2C master on the XIAO port
 
@@ -315,6 +387,14 @@ their UART boot log (bridge or sniffer on the XIAO port while they boot).
 For a XIAO nRF52840 also the **pin state** of D0–D10 — which peripheral owns each pin (UARTE, TWIM,
 SPIM, PWM, SAADC, GPIOTE, GPIO), direction, pull and level: the pins view, `dmctl pins [--watch]
 [--json]`, the Web UI's Pins button.
+
+The **pins view** on the Mate draws the XIAO as it sits in the socket with all eleven pins and the power pins
+(5V, GND, 3V3) at once; the values not read yet show a "-", and the first SWD read only fills them in, nothing
+moves. Without an nRF52840 on SWD (once the probe has finished) the status line says "needs an nRF52840 on SWD";
+a click reads again. The field over 5V / GND / 3V3 is the board's supply as the Power page measures it: line 1
+the voltage the Mate gives the board (U), line 2 the current through the board's ground (I), with the Power
+page's precision (four digits, an SI prefix) and update rate, "-" when the INA228 does not answer. 3V3 is not
+measured; the field uses its space.
 
 A ready-made test target: `xiao-console-<tag>.uf2` from each release for a XIAO nRF52840 (double-tap
 RESET, copy it to the `XIAO-SENSE` drive) — a UART console (`help`), known current patterns (`busy`,

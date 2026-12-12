@@ -38,8 +38,26 @@ void dm_button_init(dm_button_t *b);
 /* Call periodically (e.g. every 5 ms) with the raw state and the time in ms. */
 dm_btn_action_t dm_button_update(dm_button_t *b, bool pressed, uint32_t now_ms);
 
-/* Adds the counter delta (x4 quadrature) and returns whole steps (+ = CW), leaving the remainder in *accum. */
-int dm_encoder_steps(int32_t *accum, int32_t delta_counts);
+/* Rest time of the A/B pins after which the wheel counts as resting in a detent. */
+#define DM_ENC_REST_MS 20
+
+typedef struct {
+    int32_t accum;  /* counts not yet turned into a step */
+    uint8_t ab;     /* last raw A/B state (bit 0 = A, bit 1 = B) */
+    uint32_t since; /* when it last changed */
+    bool rested;    /* the current state has already been handled as a rest */
+} dm_encoder_t;
+
+void dm_encoder_init(dm_encoder_t *e);
+
+/*
+ * Call every poll with the PCNT count delta (x4 quadrature), the raw A/B pin state and the time in ms; returns
+ * the steps to emit (+ = CW). While moving a step is a full DM_ENC_COUNTS_PER_DETENT counts. When the pins have
+ * rested for DM_ENC_REST_MS (whichever state, so no detent position is assumed) a leftover of 2 or more counts
+ * gives one more step and the remainder is cleared: every detent ends on a step boundary, so bounce, a missed
+ * edge or a detent off a multiple of 4 never leaves an error behind.
+ */
+int dm_encoder_update(dm_encoder_t *e, int32_t delta_counts, unsigned ab, uint32_t now_ms);
 
 #ifdef __cplusplus
 }

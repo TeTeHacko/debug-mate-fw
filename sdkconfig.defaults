@@ -34,7 +34,7 @@ CONFIG_TINYUSB_VENDOR_TX_BUFSIZE=0
 CONFIG_TINYUSB_VENDOR_EPSIZE=512
 
 # Internal RAM budget: LVGL allocates through malloc instead of a fixed 64 KB pool.
-CONFIG_LV_USE_CLIB_MALLOC=y
+CONFIG_LV_USE_CUSTOM_MALLOC=y
 
 # Screenshots over USB (dmctl screenshot): LVGL renders the active screen + top layer into a buffer.
 CONFIG_LV_USE_SNAPSHOT=y

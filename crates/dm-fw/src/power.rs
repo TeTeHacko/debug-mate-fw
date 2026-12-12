@@ -111,6 +111,7 @@ impl Snapshot {
             charge_ah: 0.0,
             energy_wh: 0.0,
             samples: 0,
+            stopped: false,
         },
         now_us: 0,
         sample_rate: 0,
@@ -151,6 +152,8 @@ struct InaReq {
     data: [u8; 3],
 }
 static RESET_REQ: AtomicBool = AtomicBool::new(false);
+/// The statistics window is stopped ([`stop_stats`]); a reset clears it.
+static STATS_STOP: AtomicBool = AtomicBool::new(false);
 static COMP_MODE: AtomicU8 = AtomicU8::new(CompMode::Raw as u8);
 /// Highest current since the last [`take_peak`], `f32` bits.
 static PEAK: AtomicU32 = AtomicU32::new(0);
@@ -162,9 +165,23 @@ pub fn get() -> Snapshot {
     s
 }
 
-/// Restarts the session statistics (with the next sample).
+/// Restarts the session statistics (with the next sample): a new window, running.
 pub fn reset_stats() {
-    RESET_REQ.store(true, Ordering::Relaxed);
+    // the order matters: the sampler sees the reset only after the stop is gone
+    STATS_STOP.store(false, Ordering::SeqCst);
+    RESET_REQ.store(true, Ordering::SeqCst);
+}
+
+/// Stops the statistics window (the Power page's STOP): it keeps what it has until
+/// [`reset_stats`]. Sampling, the stream and the chart go on.
+pub fn stop_stats() {
+    STATS_STOP.store(true, Ordering::SeqCst);
+}
+
+/// The statistics window is stopped (as the UI and the host set it, at once, before the sampler
+/// has seen it).
+pub fn stats_stopped() -> bool {
+    STATS_STOP.load(Ordering::SeqCst)
 }
 
 /// Current conversion: stock compensation or raw INA228.
@@ -458,8 +475,13 @@ async fn sampler_task(
         blanked += u32::from(was_blanked);
         let v = current::stock_load_voltage_v(bus_uv as f32, shunt_mv);
 
-        if RESET_REQ.swap(false, Ordering::Relaxed) {
+        if RESET_REQ.swap(false, Ordering::SeqCst) {
             stats.reset();
+        }
+        if STATS_STOP.load(Ordering::SeqCst) && !stats.stopped {
+            stats.stop();
+            // the frozen numbers are on the display at once, not with the next window
+            SNAP.lock(|s| s.borrow_mut().stats = stats);
         }
         stats.add(i, v * i, t);
 

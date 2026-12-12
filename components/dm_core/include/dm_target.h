@@ -89,6 +89,11 @@ typedef struct {
 
 int dm_target_rows(const dm_target_desc_t *d, dm_target_row_t rows[DM_TARGET_ROWS]);
 
+/* Whether the pins view should say there is no nRF52840 to read: only once the probe finished (`probed`)
+ * without finding one on SWD, and no pins were read. Before that (not probed yet, probing, busy) the view
+ * just waits for its first read, which must not flash a message. */
+bool dm_target_pins_unreadable(bool have_pins, bool probed, bool swd, const char *chip);
+
 /* What a UART line tells about the target. Fields are filled only when the line carries them.
  * Recognized: the ESP ROM banner "ESP-ROM:esp32s3-…", the ESP-IDF 2nd stage bootloader
  * "boot: ESP-IDF v…" (→ bootloader), "App version: …", and "FW-ID: <name> <version>" — a line any firmware can print at boot on the

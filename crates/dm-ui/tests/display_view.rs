@@ -13,7 +13,7 @@ fn only_on_the_port_page() {
     ui.port_mode = PortMode::Uart;
     assert!(display_view(&ui));
     // `dmctl view menu` / `view u` change the page and leave the port's view as it was
-    for page in [Page::Menu, Page::Power, Page::Baud, Page::Board] {
+    for page in [Page::Menu, Page::Power, Page::Board] {
         ui.page = page;
         assert!(!display_view(&ui), "{page:?}");
     }

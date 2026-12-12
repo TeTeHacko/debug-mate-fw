@@ -5,7 +5,6 @@
 //! To add a page: write `pages/<name>.rs` with `pub fn draw(ui, model, canvas)`, then replace
 //! its [`placeholder`] arm in `crate::render`.
 
-pub mod baud;
 pub mod board;
 pub mod dispview;
 pub mod menu;
@@ -13,5 +12,6 @@ pub mod pattern;
 pub mod placeholder;
 pub mod port;
 pub mod power;
+pub mod settings;
 pub mod splash;
 pub mod util;

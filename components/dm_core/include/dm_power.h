@@ -24,18 +24,47 @@ typedef struct {
     double min_A, max_A, min_W, max_W;
     double charge_Ah, energy_Wh;
     uint32_t samples;
+    bool stopped; /* the window is stopped (dm_stats_stop): samples change nothing, the time stands still */
 } dm_stats_t;
 
+/* A clean window, running. */
 void dm_stats_reset(dm_stats_t *s);
+
+/* Stops the measured window: it keeps what it has, further samples are ignored and the elapsed time ends at
+ * the last sample. dm_stats_reset starts a new one. */
+void dm_stats_stop(dm_stats_t *s);
 
 /* Adds a sample. Rectangular integration: current sample × time since the previous one (like stock). */
 void dm_stats_add(dm_stats_t *s, double current_A, double power_W, uint64_t now_us);
 
-/* Session length in seconds (0 before the first sample). */
+/* Session length in seconds (0 before the first sample; a stopped window's length is up to its last sample). */
 uint32_t dm_stats_elapsed_s(const dm_stats_t *s, uint64_t now_us);
 
 /* Average current of the session = charge / integrated time (first to last sample); 0 before two samples. */
 double dm_stats_mean_A(const dm_stats_t *s);
+
+/* The numbers the U / I / P and low-power views show: the displayed (smoothed) values and the unsmoothed
+ * current that colours them red above 1 A. */
+typedef struct {
+    double current_A;      /* unsmoothed */
+    double voltage_V;      /* displayed */
+    double disp_current_A; /* displayed */
+    double power_W;        /* displayed */
+} dm_readout_t;
+
+/* The Power page's HOLD: a copy of the readout taken when it was engaged. Only the display is frozen -
+ * sampling, the statistics and the stream do not know of it. */
+typedef struct {
+    bool have;
+    dm_readout_t copy;
+} dm_hold_t;
+
+/* Engages the hold on `shown`, the values on the screen at the click. */
+void dm_hold_engage(dm_hold_t *h, const dm_readout_t *shown);
+
+/* What to show: `live` normally, the copy while `held`. Releasing (held false) forgets the copy; a hold with
+ * no copy (the click was missed) freezes the next `live`. */
+dm_readout_t dm_hold_apply(dm_hold_t *h, bool held, const dm_readout_t *live);
 
 /* Stock: average of N current samples, values ≤ 1 µA → 0. */
 double dm_stock_average_current(const double *current_A, size_t n);

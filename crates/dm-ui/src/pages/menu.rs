@@ -22,17 +22,11 @@ const PAD: i32 = 8;
 /// Width of the board bubble's text lines.
 const LINE_W: i32 = 208;
 
-/// The port's name on the tile and the settings: `"Grove"`, `"XIAO+PU"` or `"XIAO"`
-/// (`target_name`).
+/// The port's name on the tile and the settings: `"Grove"` or `"XIAO"` (`target_name`); the
+/// pull-ups have their own settings row.
 #[must_use]
 pub fn target_name(ui: &Ui) -> &'static str {
-    if ui.grove {
-        "Grove"
-    } else if ui.pullups {
-        "XIAO+PU"
-    } else {
-        "XIAO"
-    }
+    if ui.grove { "Grove" } else { "XIAO" }
 }
 
 fn box_border(selected: bool, color: u16) -> Border {

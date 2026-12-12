@@ -1,22 +1,21 @@
 //! The Port page (`build_uart`, the `DM_PAGE_PORT` case of `render_page`, `update_uart_monitor`,
-//! `show_monitor_lines`, `update_logic`, `update_display_view`): the settings rows, or the live
-//! view of the mode: the UART monitor (main / log), the I²C / IO live text, the logic analyzer
-//! and the board-as-display picture.
+//! `show_monitor_lines`, `update_logic`, `update_display_view`): the live view of the mode (its
+//! settings are the [`super::settings`] page): the UART monitor (main / log), the I²C / IO live
+//! text, the logic analyzer and the board-as-display picture.
 
 use super::dispview::{FrameSource, draw_frame};
-use super::util::{BORDER_W, BOX_RADIUS, draw_box, wrap_count, wrap_rows};
+use super::util::{wrap_count, wrap_rows};
 use crate::draw::{
-    Anchor, COL_ACCENT, COL_BG, COL_DIM, COL_FG, COL_GRID, COL_UART, COL_WARN, SCREEN, draw_label,
+    Anchor, COL_BG, COL_DIM, COL_FG, COL_GRID, COL_UART, COL_WARN, SCREEN, draw_label,
     draw_label_in, place, vline,
 };
 use crate::fb::{Canvas, Rect};
-use crate::fonts::{Font, MONTSERRAT_14, MONTSERRAT_20, MONTSERRAT_28};
+use crate::fonts::{Font, MONTSERRAT_14, MONTSERRAT_28};
 use crate::model::{LA_W, MONITOR_LINES, Model};
 use crate::text::{Align, draw_text};
 use core::fmt::Write;
-use dm_core::i2cemu::EMU_NAME;
 use dm_core::target::FixedStr;
-use dm_core::ui::{I2cRole, IoType, Page, PortMode, PortRow, PortView, Ui};
+use dm_core::ui::{Page, PortMode, PortView, Ui};
 
 /// Height of the monitor's box (`MONITOR_H`).
 pub const MONITOR_H: i32 = 132;
@@ -155,13 +154,12 @@ pub fn draw(ui: &Ui, m: &Model, canvas: &mut Canvas, frame: Option<&dyn FrameSou
         draw_display(ui, m, canvas, frame);
         return;
     }
+    if !ui.port_live {
+        super::settings::draw(ui, m, canvas);
+        return;
+    }
     let mut title: FixedStr<24> = FixedStr::new();
-    let _ = write!(
-        title,
-        "{}{}",
-        ui.port_mode.name(),
-        if ui.port_live { "" } else { " settings" }
-    );
+    let _ = write!(title, "{}", ui.port_mode.name());
     draw_label(
         canvas,
         &MONTSERRAT_28,
@@ -173,10 +171,7 @@ pub fn draw(ui: &Ui, m: &Model, canvas: &mut Canvas, frame: Option<&dyn FrameSou
         COL_UART,
     );
     let mut info: FixedStr<96> = FixedStr::new();
-    if !ui.port_live {
-        draw_rows(ui, m, canvas);
-        let _ = info.write_str("click = change, hold = back");
-    } else if ui.port_view == PortView::Logic {
+    if ui.port_view == PortView::Logic {
         draw_logic(ui, m, canvas);
         let _ = write!(
             info,
@@ -227,84 +222,6 @@ pub fn draw(ui: &Ui, m: &Model, canvas: &mut Canvas, frame: Option<&dyn FrameSou
         Align::Center,
         COL_DIM,
     );
-}
-
-/// The label of a settings row (`label[]` in `render_page`).
-fn row_label(row: PortRow) -> &'static str {
-    match row {
-        PortRow::Port => "Port",
-        PortRow::Mode => "Mode",
-        PortRow::Baud => "Baud",
-        PortRow::Time => "Timestamps",
-        PortRow::IoType => "Type",
-        PortRow::I2cRole => "Role",
-        PortRow::I2cEmu => "Device",
-        PortRow::View => "View",
-        PortRow::DispFit => "Fit",
-    }
-}
-
-fn draw_rows(ui: &Ui, m: &Model, canvas: &mut Canvas) {
-    let (rows, n) = ui.port_rows();
-    for (i, &row) in rows.iter().take(n).enumerate() {
-        let r = Rect::new(30, 42 + 34 * i as i32, 236, 32);
-        let sel = ui.port_sel == i as i32;
-        draw_box(canvas, r, BOX_RADIUS, sel.then_some(COL_ACCENT));
-        // padding: 8 px at the sides, none above and below (the 28 px value overflows)
-        let inner = Rect::new(
-            r.x + BORDER_W + 8,
-            r.y + BORDER_W,
-            r.w - 2 * (BORDER_W + 8),
-            r.h - 2 * BORDER_W,
-        );
-        let mut buf: FixedStr<24> = FixedStr::new();
-        let value: &str = match row {
-            PortRow::Port => super::menu::target_name(ui),
-            PortRow::Mode => ui.port_mode.name(),
-            PortRow::Baud => {
-                let _ = write!(buf, "{}", m.baud);
-                buf.as_str()
-            }
-            PortRow::Time => {
-                if ui.uart_ts {
-                    "on"
-                } else {
-                    "off"
-                }
-            }
-            PortRow::IoType => IoType::NAMES[ui.io_type as usize],
-            PortRow::I2cRole => I2cRole::NAMES[ui.i2c_role as usize],
-            PortRow::View => ui.view_name(),
-            PortRow::DispFit => {
-                if ui.disp_inside {
-                    "inside"
-                } else {
-                    "fill"
-                }
-            }
-            PortRow::I2cEmu => EMU_NAME[ui.i2c_emu.min(EMU_NAME.len() - 1)],
-        };
-        draw_label(
-            canvas,
-            &MONTSERRAT_20,
-            row_label(row),
-            inner,
-            Anchor::LeftMid,
-            (0, 0),
-            Align::Left,
-            COL_DIM,
-        );
-        draw_label(
-            canvas,
-            &MONTSERRAT_28,
-            value,
-            inner,
-            Anchor::RightMid,
-            (0, 0),
-            Align::Right,
-            COL_FG,
-        );
-    }
 }
 
 /// The I²C / IO live text: wrapped at 240 px from (28, 50).

@@ -10,7 +10,7 @@ The guide to what each feature is for: [`USAGE.md`](USAGE.md).
 | [`status`](#status) | measurement, UART and sampler state (default command) |
 | [`stream`](#stream) | raw sample stream (bulk IN 0x84) |
 | [`plot`](#plot) | record the stream and render a PNG |
-| [`reset-stats`](#reset-stats) | start a new statistics session (charge, energy, min/max) |
+| [`reset-stats`](#reset-stats) | start a new statistics window, running (charge, energy, min/max; also after STOP on the Mate) |
 | [`comp`](#comp) | current conversion: stock compensation or raw INA228 |
 | [`ina-read`](#ina-read) | raw INA228 register (diagnostics, read-only) |
 
@@ -52,7 +52,12 @@ The guide to what each feature is for: [`USAGE.md`](USAGE.md).
 | [`press`](#press) | remote wheel / button: cw ccw click long (several allowed) |
 | [`view`](#view) | show a Power page view, a port page, the board page or the menu |
 | [`screenshot`](#screenshot) | save the display as PNG |
-| [`backlight`](#backlight) | display backlight in percent (saved in the Mate) |
+| [`backlight`](#backlight) | display backlight in percent, steps of 5 (saved in the Mate) |
+| [`leds`](#leds) | switch all LEDs off or on (not saved; a wheel turn or click lights them again); `leds back on|off` = the LEDs on the back for good (saved) |
+| [`saver`](#saver) | screen saver: the backlight dims after N idle minutes (saved); the first touch only wakes it |
+| [`rotate`](#rotate) | turn the display 180 degrees in the controller (saved; the screenshots and the UI are unchanged) |
+| [`boot`](#boot) | the page the Mate shows after a start: menu, power, port or last (the page it was on; saved) |
+| [`wake`](#wake) | restart the screen saver's idle timer and brighten the display (remote requests alone never do) |
 
 **Sharing the Mate between sessions**
 
@@ -416,11 +421,11 @@ options:
 
 ```
 usage: dmctl view [-h]
-                  {u,low,stats,graph,board,pins,display,port,log,logic,settings,menu,splash}
+                  {u,low,stats,graph,board,pins,display,port,log,logic,settings,prefs,menu,splash}
                   [timebase]
 
 positional arguments:
-  {u,low,stats,graph,board,pins,display,port,log,logic,settings,menu,splash}
+  {u,low,stats,graph,board,pins,display,port,log,logic,settings,prefs,menu,splash}
   timebase              graph: 0=2.4 s 1=12 s 2=60 s 3=5 min; settings: the selected row (0 =
                         Port)
 
@@ -447,7 +452,67 @@ options:
 usage: dmctl backlight [-h] [percent]
 
 positional arguments:
-  percent     5-100; no value = print
+  percent     5-100 (rounded to a multiple of 5; prints the value the Mate applied), or 0 =
+              backlight off (back on with a percent); no value = print
+
+options:
+  -h, --help  show this help message and exit
+```
+
+## leds
+
+```
+usage: dmctl leds [-h] [{on,off,back}] [{on,off}]
+
+positional arguments:
+  {on,off,back}  no value = print
+  {on,off}       back: on / off (none = print)
+
+options:
+  -h, --help     show this help message and exit
+```
+
+## saver
+
+```
+usage: dmctl saver [-h] [{off,1,5,10,30}]
+
+positional arguments:
+  {off,1,5,10,30}  idle minutes, or off = never dim; no value = print
+
+options:
+  -h, --help       show this help message and exit
+```
+
+## rotate
+
+```
+usage: dmctl rotate [-h] [{0,180}]
+
+positional arguments:
+  {0,180}     no value = print
+
+options:
+  -h, --help  show this help message and exit
+```
+
+## boot
+
+```
+usage: dmctl boot [-h] [{menu,power,port,last}]
+
+positional arguments:
+  {menu,power,port,last}
+                        no value = print
+
+options:
+  -h, --help            show this help message and exit
+```
+
+## wake
+
+```
+usage: dmctl wake [-h]
 
 options:
   -h, --help  show this help message and exit

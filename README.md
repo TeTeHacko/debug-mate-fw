@@ -15,7 +15,7 @@ sniff, test or simulate sensors, a logic analyzer, and updates over USB.
 
 | You want to… | On the Mate | From the PC | Guide |
 |---|---|---|---|
-| measure a board's current / power | POWER: U I P, low power, statistics, graph | `dmctl status`, `stream --csv`, `plot`, Web UI | [Measuring power](docs/USAGE.md#measuring-power) |
+| measure a board's current / power | POWER: U I P and low power (click = HOLD), statistics (a measured window: RUN / STOP / new), graph | `dmctl status`, `stream --csv`, `plot`, Web UI | [Measuring power](docs/USAGE.md#measuring-power) |
 | see and talk to its UART | the port's live view + 20 000-line scrollback | serial port, `dmctl log`, `send`, `baud auto` | [UART bridge](docs/USAGE.md#talking-to-the-target-the-uart-bridge) |
 | flash and debug it over SWD | — | `dmctl swd` (OpenOCD) + GDB (CMSIS-DAP v2, ~140 KiB/s) | [SWD](docs/USAGE.md#flashing-and-debugging-swd) |
 | check an I2C sensor / module | Port → I2C master (Grove; a 3.3 V sensor on the XIAO header) | `dmctl i2c scan`, `read`, `write` [`--xiao`] | [I2C tester](docs/USAGE.md#the-i2c-master-on-the-xiao-port) |
@@ -26,6 +26,7 @@ sniff, test or simulate sensors, a logic analyzer, and updates over USB.
 | read levels, a DHT, an ultrasonic ranger | Port → IO | `dmctl io …` | [IO](docs/USAGE.md#the-two-ports-and-their-modes) |
 | know what is in the socket | BOARD: chip, firmware, bootloader, pins | `dmctl board`, `pins` | [the board](docs/USAGE.md#the-board-in-the-xiao-socket) |
 | show the board's own picture, play with the PC's keys | Port → View → display | `dmctl display`, Web UI ([protocol](docs/DISPLAY.md): COBS frames over the UART) | [display](docs/USAGE.md#the-boards-own-picture-dmctl-display) |
+| leave it on a desk, or upside down | Settings: screen saver (dims when idle), back LEDs (the set and the measured baud rate, UART activity; switchable off), display rotation 180°, corner radius, boot screen | `dmctl saver`, `leds back`, `rotate`, `boot`, `wake`, Web UI | [screen saver and LEDs](docs/USAGE.md#screen-saver-and-the-leds-on-the-back) |
 | use it from a browser / terminal | — | `dmctl web` (localhost:8080), `dmctl tui` | [getting around](docs/USAGE.md#getting-around) |
 | update it, inspect a crash | — | `dmctl update`, `dmctl coredump` | [updates, crashes](docs/USAGE.md#updates-crashes-and-troubleshooting) |
 | share it between agents / scripts | — | `dmctl lock take --who …`, `--lock T`, `lock release` | [sharing](docs/USAGE.md#sharing-the-mate-between-sessions) |
@@ -45,7 +46,7 @@ The wheel browses at the current level, a click acts or goes deeper, a long pres
 </tr>
 <tr>
 <td width="296" valign="top"><img src="https://git.rfa.cz/tth-pub/debug-mate-fw/releases/download/latest/screen-port-uart.png" alt="UART live view" width="296"><br>Port, UART: the target's log</td>
-<td width="296" valign="top"><img src="https://git.rfa.cz/tth-pub/debug-mate-fw/releases/download/latest/screen-port-uart-settings.png" alt="UART settings" width="296"><br>Port settings (click; rows follow the mode)</td>
+<td width="296" valign="top"><img src="https://git.rfa.cz/tth-pub/debug-mate-fw/releases/download/latest/screen-port-uart-settings.png" alt="UART settings" width="296"><br>Settings (click in the port's live view; the port's rows follow the mode)</td>
 </tr>
 <tr>
 <td width="296" valign="top"><img src="https://git.rfa.cz/tth-pub/debug-mate-fw/releases/download/latest/screen-port-i2c-device.png" alt="I2C" width="296"><br>I2C sniff / device: one line per transaction</td>
@@ -168,25 +169,29 @@ A port of this firmware to Rust (esp-hal + Embassy, no ESP-IDF) lives on the
 `dmctl update` keeps installing the C release, `dmctl update debug-mate-fw-rust-<tag>.bin` tries the
 Rust one and `dmctl update --force` goes back. It may replace the C firmware once it has proven itself.
 
-The same Mate and test XIAO, measured 2026-12-09 through a USB 2.0 hub: 4 rounds alternating the
-released builds C v0.3.6 and Rust v0.3.6-rust.1 (5 min at rest and 5 min streaming each, then the
-performance parts of the bench). The rows marked "another host" were measured on another PC the same
-day. Without a hub, some USB 3 controllers make every request over EP0 about ten times slower for
-both firmwares ([USAGE](docs/USAGE.md#updates-crashes-and-troubleshooting)).
+The same Mate and test XIAO, measured 2026-12-11 through a USB 2.0 hub by `tools/fwcompare.py --release`:
+4 rounds alternating the released builds C v0.4.0 and Rust v0.4.0-rust.1 (5 min at rest and 5 min
+streaming each at backlight 5 % on the menu page, then the performance parts of the bench). The power
+rows read a USB meter in front of the Mate. The UART rows come from the bench's `display5m` part (a
+XIAO ESP32-S3 streaming the display protocol at 5 Mbaud, the PC reading the CDC port). Without a hub,
+some USB 3 controllers make every request over EP0 about ten times slower for both firmwares
+([USAGE](docs/USAGE.md#updates-crashes-and-troubleshooting)).
 
 | Metric | C | Rust | Unit | Note |
 |---|---:|---:|---|---|
-| Power, idle | 135.3 | 131.6 | mA | whole Mate, backlight 80 %, 2 × 5 min each |
-| Power, streaming samples | 136.8 | 132.3 | mA | `dmctl stream` running, 2 × 5 min each |
-| Sample stream | 4963 | 4998 | S/s | no frame lost in either |
-| INA228 sampler, idle | 4984 | 5001 | S/s | median |
-| INA228 sampler, I2C sniffer on | 4890 | 4994 | S/s | median; minimum 4792 vs 4977 |
-| SWD read | 169 | 224 | KiB/s | OpenOCD `dump_image` of 256 KB nRF52840 flash |
-| Firmware update, receiving | 195 | 153 | KB/s | the other build's image: 740 KB in 3.8 s, 1008 KB in 6.6 s |
-| Firmware update, 740 KB image | 5.2 | 5.5 | s | erase, transfer, check (another host) |
-| Firmware image | 1008 | 740 | KB | |
-| Display protocol frames | 5.3 | 5.1 | s | the bench's display part |
-| Screenshot in the display view | 0.26 | 0.35 | s | 142 KB over EP0 (another host) |
+| Power, idle | 102 | 98.4 | mA | whole Mate, backlight 5 %, menu page, 4 × 5 min each |
+| Power, streaming samples | 103 | 98.6 | mA | `dmctl stream` running, 4 × 5 min each |
+| Sample stream | 4577 | 4997 | S/s | no frame lost in either |
+| INA228 sampler, idle | 4695 | 5000 | S/s | median |
+| INA228 sampler, I2C sniffer on | 4555 | 4994 | S/s | median; minimum 4431 vs 4981 |
+| SWD read | 160 | 193 | KiB/s | OpenOCD `dump_image` of 256 KB nRF52840 flash |
+| Firmware update, receiving | 155 | 146 | KB/s | the other build's image: 767 KB in 5.0 s, 1043 KB in 6.2 s |
+| Firmware image | 1043 | 767 | KB | |
+| UART at 5 Mbaud, 250 KB/s from the board | 244 | 245.5 | KiB/s | to the PC through the CDC port, no loss |
+| UART at 5 Mbaud, 400 KB/s from the board | 391 | 392.3 | KiB/s | to the PC through the CDC port, no loss |
+| UART at 5 Mbaud, 500 KB/s from the board | 488.5 | 489.4 | KiB/s | to the PC through the CDC port, no loss |
+| Display protocol frames | 5.4 | 5.3 | s | the bench's display part |
+| Screenshot in the display view | 0.25 | 0.30 | s | 142 KB over EP0 |
 | Unexpected restarts | 0 | 0 | | |
 
 ## Build and flash

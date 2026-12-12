@@ -10,7 +10,7 @@
 //! read here, so the basic part follows the ST7789 datasheet): hardware reset (RST low 10 ms, then
 //! 120 ms), SLPOUT (120 ms), COLMOD 0x55 (RGB565), the panel registers [`PANEL_REGS`] (NORON,
 //! porch, VCOM, gamma and so on, exactly `k_panel_regs`), INVON, MADCTL 0x68 (MX, MV and BGR:
-//! rotation 1), DISPON. The C code sets INVON and MADCTL after the register table too
+//! rotation 1; 0xA8 for the 180° setting, `dm_core::panel`), DISPON. The C code sets INVON and MADCTL after the register table too
 //! (`invert_color`, `swap_xy`, `mirror`); the gap is only added to CASET in [`Display::flush`].
 //!
 //! DMA: the SPI is the async `SpiDma`; the executor keeps running during the ~28 ms a full frame
@@ -36,19 +36,16 @@ use esp_hal::spi::master::{Config as SpiConfig, Spi, SpiDma};
 use esp_hal::time::Rate;
 use static_cell::StaticCell;
 
+use dm_core::panel;
 use dm_core::settings::{BACKLIGHT_MAX, BACKLIGHT_MIN, backlight_duty};
 
 /// Visible width (landscape), pixels (`DISP_HRES`).
 pub const WIDTH: usize = 296;
 /// Visible height (landscape), pixels (`DISP_VRES`).
 pub const HEIGHT: usize = 240;
-/// Column offset of the visible area in the panel's RAM (`LCD_X_GAP`).
-const X_GAP: u16 = 12;
-/// Row offset (`LCD_Y_GAP`).
-const Y_GAP: u16 = 0;
-
-/// MADCTL of rotation 1: MX | MV, BGR order.
-const MADCTL: u8 = 0x68;
+// The MADCTL and the window's offset in the panel's RAM per rotation (0 = normal, 1 = 180°; the
+// column gap `LCD_X_GAP` 12 and the row gap `LCD_Y_GAP` 0 at rotation 0) come from
+// `dm_core::panel`, host-tested.
 /// Backlight PWM: 10 bit at 20 kHz (inaudible).
 const BL_MAX_DUTY: u32 = (1 << 10) - 1;
 
@@ -193,6 +190,10 @@ pub struct Display {
     bl: BlChannel,
     percent: u8,
     bl_on: bool,
+    /// The screen saver dims the backlight to [`BACKLIGHT_MIN`] (the saved brightness is kept).
+    dimmed: bool,
+    /// 0 = normal, 1 = 180° (MADCTL, the window's gap).
+    rotation: u8,
     bounce: &'static mut [u8; BOUNCE],
 }
 
@@ -250,6 +251,8 @@ impl Display {
             bl,
             percent: BACKLIGHT_MAX,
             bl_on: false,
+            dimmed: false,
+            rotation: 0,
             bounce: {
                 static BUF: static_cell::StaticCell<[u8; BOUNCE]> = static_cell::StaticCell::new();
                 BUF.try_init([0; BOUNCE]).ok_or(Error::Setup)?
@@ -275,9 +278,34 @@ impl Display {
             self.cmd(c.0, c.1).await?;
         }
         self.cmd(0x21, &[]).await?; // INVON
-        self.cmd(0x36, &[MADCTL]).await?;
+        self.cmd(0x36, &[panel::madctl(self.rotation)]).await?;
         self.cmd(0x29, &[]).await?; // DISPON
         Timer::after(Duration::from_millis(20)).await;
+        Ok(())
+    }
+
+    /// The rotation the panel is (or, before [`Self::init`], will be) in: 0 = normal, 1 = 180°.
+    pub fn rotation(&self) -> u8 {
+        self.rotation
+    }
+
+    /// Chooses the rotation for [`Self::init`] (the stored one, so the splash is already turned).
+    pub fn preset_rotation(&mut self, rotation: u8) {
+        self.rotation = rotation.min(1);
+    }
+
+    /// Turns the picture by 180° at once: the controller flips its address orders (MADCTL), the
+    /// frame buffer and the UI stay as they are. The panel's RAM keeps its pixels, so the caller
+    /// sends the whole frame next.
+    ///
+    /// # Errors
+    /// [`Error::Spi`] on a bus failure.
+    pub async fn set_rotation(&mut self, rotation: u8) -> Result<(), Error> {
+        let rotation = rotation.min(1);
+        if rotation != self.rotation {
+            self.rotation = rotation;
+            self.cmd(0x36, &[panel::madctl(rotation)]).await?;
+        }
         Ok(())
     }
 
@@ -307,9 +335,10 @@ impl Display {
         if !rect.valid() {
             return Err(Error::Rect);
         }
-        let x0 = rect.x + X_GAP;
+        let (x_gap, y_gap) = panel::gap(self.rotation);
+        let x0 = rect.x + x_gap;
         let x1 = x0 + rect.w - 1;
-        let y0 = rect.y + Y_GAP;
+        let y0 = rect.y + y_gap;
         let y1 = y0 + rect.h - 1;
         self.cmd(
             0x2A,
@@ -351,7 +380,12 @@ impl Display {
 
     fn bl_apply(&self) {
         let duty = if self.bl_on {
-            backlight_duty(u32::from(self.percent), BL_MAX_DUTY)
+            let percent = if self.dimmed {
+                BACKLIGHT_MIN
+            } else {
+                self.percent
+            };
+            backlight_duty(u32::from(percent), BL_MAX_DUTY)
         } else {
             0
         };
@@ -368,6 +402,12 @@ impl Display {
     #[must_use]
     pub fn brightness(&self) -> u8 {
         self.percent
+    }
+
+    /// The screen saver: the backlight at the minimum while on, [`Self::brightness`] is unchanged.
+    pub fn set_dimmed(&mut self, dimmed: bool) {
+        self.dimmed = dimmed;
+        self.bl_apply();
     }
 
     /// Switches the backlight on (at [`Self::brightness`]) or off (`display_backlight`).

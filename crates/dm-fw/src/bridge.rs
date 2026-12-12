@@ -180,6 +180,9 @@ static AB_RESULT: Shared<[u32; 4]> = Mutex::new(RefCell::new([0; 4]));
 static AB_AUTO_FROM: AtomicU32 = AtomicU32::new(0);
 /// An automatic auto-baud found no other rate: the sense holds off (a binary protocol).
 static AB_SAME: AtomicBool = AtomicBool::new(false);
+/// The rate the board really sends, as the last auto-baud measured it (0 = unknown): the back
+/// LEDs blink its group when it differs from the set rate. Forgotten when the set rate changes.
+static MEASURED: AtomicU32 = AtomicU32::new(0);
 /// What the board started to send, for the UI: 0 none, 1 display frames, 2 text.
 static SENSE_EV: AtomicU8 = AtomicU8::new(0);
 
@@ -204,7 +207,9 @@ pub fn grove() -> bool {
 /// the UART at 115200 — found on HW).
 pub fn set_baud(baud: u32) {
     if baud != 0 {
-        BAUD.store(baud, Ordering::Relaxed);
+        if BAUD.swap(baud, Ordering::Relaxed) != baud {
+            MEASURED.store(0, Ordering::Relaxed);
+        }
         // The divider is written here, now: found on HW, when rx_task wrote it on its next turn
         // (longer since it drains everything), the first bytes to the target after a switch still
         // went out at the old rate ("urst" instead of "burst"). One critical section keeps two
@@ -218,6 +223,16 @@ pub fn set_baud(baud: u32) {
 /// The bridge's baud rate.
 pub fn baud() -> u32 {
     BAUD.load(Ordering::Relaxed)
+}
+
+/// The rate the board really sends as last measured (auto-baud, the garbage sense), 0 = unknown.
+pub fn measured_baud() -> u32 {
+    MEASURED.load(Ordering::Relaxed)
+}
+
+/// Forgets the measured rate (the port left UART mode).
+pub fn forget_measured() {
+    MEASURED.store(0, Ordering::Relaxed);
 }
 
 /// Bytes to the target (EP0 `UART_TX`); false when they do not fit right now.
@@ -566,6 +581,11 @@ async fn autobaud_task(mut ch: Channel<'static, Async, Rx>) -> ! {
             }
             None => AbState::Failed,
         };
+        // after `set_baud`, which forgets the old measurement: a standard rate, else what the
+        // pulses said
+        if let Some(b) = snapped.or((measured != 0).then_some(measured)) {
+            MEASURED.store(b, Ordering::Relaxed);
+        }
         AB_STATE.store(state as u8, Ordering::Relaxed);
     }
 }

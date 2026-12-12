@@ -1,10 +1,13 @@
 #include "dm_settings.h"
 
+#include "dm_saver.h"
 #include "dm_ui.h"
 
 void dm_settings_defaults(dm_settings_t *s)
 {
-    *s = (dm_settings_t){.grove = true, .baud = 9600, .power_view = 0, .backlight = DM_BACKLIGHT_MAX};
+    *s = (dm_settings_t){.grove = true, .baud = 9600, .power_view = 0, .backlight = DM_BACKLIGHT_MAX,
+                           .saver_min = DM_SAVER_DEFAULT_MIN, .back_leds = true, .rotation = 0,
+                           .boot_screen = 0, .last_page = 0};
 }
 
 bool dm_settings_sanitize(dm_settings_t *s)
@@ -22,6 +25,9 @@ bool dm_settings_sanitize(dm_settings_t *s)
     }
     if (s->backlight < DM_BACKLIGHT_MIN || s->backlight > DM_BACKLIGHT_MAX) {
         s->backlight = d.backlight;
+        fixed = true;
+    } else if (s->backlight != dm_backlight_round(s->backlight)) {
+        s->backlight = dm_backlight_round(s->backlight); /* an older remote value */
         fixed = true;
     }
     if (s->port_mode >= DM_PORT_MODES || s->i2c_role >= DM_I2C_ROLES) {
@@ -45,6 +51,22 @@ bool dm_settings_sanitize(dm_settings_t *s)
         s->pullups = false; /* only the XIAO port in I2C / IO has them */
         fixed = true;
     }
+    if (!dm_saver_minutes_valid(s->saver_min)) {
+        s->saver_min = d.saver_min;
+        fixed = true;
+    }
+    if (s->rotation > 1) {
+        s->rotation = d.rotation;
+        fixed = true;
+    }
+    if (s->boot_screen > 3) {
+        s->boot_screen = d.boot_screen;
+        fixed = true;
+    }
+    if (s->last_page > 3) {
+        s->last_page = d.last_page;
+        fixed = true;
+    }
     return fixed;
 }
 
@@ -52,7 +74,8 @@ bool dm_settings_equal(const dm_settings_t *a, const dm_settings_t *b)
 {
     return a->grove == b->grove && a->baud == b->baud && a->power_view == b->power_view &&
            a->backlight == b->backlight && a->port_mode == b->port_mode && a->i2c_role == b->i2c_role &&
-           a->pullups == b->pullups;
+           a->pullups == b->pullups && a->saver_min == b->saver_min && a->back_leds == b->back_leds && a->rotation == b->rotation &&
+           a->boot_screen == b->boot_screen && a->last_page == b->last_page;
 }
 
 void dm_settings_saver_init(dm_settings_saver_t *sv, const dm_settings_t *loaded)
@@ -80,6 +103,11 @@ void dm_settings_saver_saved(dm_settings_saver_t *sv)
     sv->dirty = false;
 }
 
+int dm_panel_gap(int ram, int visible, int gap, bool flip)
+{
+    return flip ? ram - visible - gap : gap;
+}
+
 uint32_t dm_backlight_duty(unsigned percent, uint32_t max_duty)
 {
     if (percent < DM_BACKLIGHT_MIN) {
@@ -89,4 +117,13 @@ uint32_t dm_backlight_duty(unsigned percent, uint32_t max_duty)
     }
     uint64_t d = ((uint64_t)max_duty * percent * percent + 5000) / 10000;
     return d ? (uint32_t)d : 1;
+}
+
+uint8_t dm_backlight_round(unsigned percent)
+{
+    if (percent > 1000) {
+        percent = 1000; /* no overflow below, any large value is the maximum */
+    }
+    unsigned r = (percent + DM_BACKLIGHT_STEP / 2) / DM_BACKLIGHT_STEP * DM_BACKLIGHT_STEP;
+    return (uint8_t)(r < DM_BACKLIGHT_MIN ? DM_BACKLIGHT_MIN : r > DM_BACKLIGHT_MAX ? DM_BACKLIGHT_MAX : r);
 }

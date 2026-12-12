@@ -33,7 +33,7 @@ enum {
     DM_REQ_PATTERN = 0x08,     /* test frame: wValue = radius (0 = hide), wIndex = inset */
     DM_REQ_SET_CORNER = 0x09,  /* corner mask radius at runtime: wValue = radius */
     DM_REQ_GET_CORNER = 0x0A,  /* IN: u16 LE current corner mask radius */
-    DM_REQ_GET_SAMPLER = 0x0C, /* IN: dm_sampler_status (36 B, "<IIIIIffII") */
+    DM_REQ_GET_SAMPLER = 0x0C, /* IN: dm_sampler_status (44 B, "<IIIIIffIIII") */
     DM_REQ_INA_READ = 0x0B,    /* IN: raw INA228 register wValue, wLength = 2 or 3 bytes (MSB first); read-only */
     DM_REQ_SET_VIEW = 0x0E,    /* wValue = Power view (3 = graph, 0xFD = board, 0xFC = board pins, 0xFE = boot splash preview, other ≥ 4 = menu), wIndex = graph time base (0xFFFF keep) */
     /* 0x0F–0x12: removed (WiFi provisioning, WiFi status, OTA key, BLE probe); do not reuse. */
@@ -58,6 +58,8 @@ enum {
     DM_REQ_LA_READ = 0x29,     /* IN: capture bytes from offset wValue | wIndex << 16, up to wLength (≤ 4096): 4 samples per byte, bit 1 = pin 2, bit 0 = pin 1 */
     DM_REQ_OTA = 0x2B,         /* firmware update (dm_ota.h): OUT wValue 1 + "<I" size = begin; IN wValue 0 = status, 2 = finish (STALL until all written), 3 = abort; IN returns the dm_ota status (16 B); the image goes to bulk OUT 0x04 in 4 KB chunks, each after READY */
     DM_REQ_COREDUMP = 0x2D,    /* IN: the stored crash core dump's summary (dm_coredump_text); wValue 1 = erase it, 2 with wIndex 0xC0DE = crash test (abort after the answer) */
+    DM_REQ_DARK = 0x2F,        /* IN: wValue 0xFFFF = query only, else bit 0 = LEDs off (all 16 shift-register outputs), bit 1 = display backlight off (both flags set from wValue, 0 = all on); returns u8 the flags now in effect. Not saved; local input clears both, DM_REQ_BACKLIGHT 5..100 clears bit 1 */
+    DM_REQ_PREFS = 0x30,       /* IN: wValue low byte = screen saver minutes (0, 1, 5, 10, 30; 0xFF = keep), high byte = back LEDs (0 off, 1 on, 0xFF = keep); wValue 0xFFFF = query only; wIndex bit 0 = wake (restart the idle timer, undim), bits 8..9 = display rotation (0 keep, 1 = 0 degrees, 2 = 180 degrees), bits 12..14 = boot screen (0 keep, 1 menu, 2 power, 3 port, 4 last; 5..7 ignored); returns "<BBBBB" saver minutes, back LEDs, dimmed (0/1), rotation (0/1), boot screen (0 menu, 1 power, 2 port, 3 last) now in effect (a shorter wLength gets the first bytes: the older replies). Settings are saved (deferred, like the rest); an invalid value is ignored (kept) */
     DM_REQ_COREDUMP_READ = 0x2E, /* IN: the core dump's bytes from offset wValue | wIndex << 16, up to wLength (≤ 4096); STALL past the end */
     DM_REQ_DIAG = 0x26,        /* IN: "<II" esp_reset_reason() of the last boot (or DM_RESET_USB_STALL), port breadcrumb (RTC no-init) */
     DM_REQ_PORT = 0x21,        /* IN: wValue = dm_port_mode_t, wIndex = dm_io_type_t | dm_i2c_role_t << 8 (wValue 0xFFFF = query only); returns "<BBBBB" mode, IO type, grove, I2C role (normalized to what the port allows), pull-ups (DM_REQ_PULLUP) */
@@ -90,15 +92,17 @@ typedef struct {
 /* Serialization into exactly DM_STATUS_SIZE bytes (little endian, independent of struct padding). */
 void dm_status_pack(const dm_status_t *s, uint8_t out[DM_STATUS_SIZE]);
 
-/* Sampler health (DM_REQ_GET_SAMPLER), little endian "<IIIIIffII":
+/* Sampler health (DM_REQ_GET_SAMPLER), little endian "<IIIIIffIIII":
  * u32 sample_rate, alert_rate, i2c_errors, range_switches, blanked; f32 win_min_A, win_max_A;
- * u32 stream_frames (sent), stream_dropped (frames lost on the device). */
-#define DM_SAMPLER_STATUS_SIZE 36
+ * u32 stream_frames (sent), stream_dropped (frames lost on the device);
+ * u32 lcd_flushes, lcd_pixels (cumulative LVGL flush calls and flushed pixels: how much the display redraws). */
+#define DM_SAMPLER_STATUS_SIZE 44
 
 typedef struct {
     uint32_t sample_rate, alert_rate, i2c_errors, range_switches, blanked;
     float win_min_A, win_max_A;
     uint32_t stream_frames, stream_dropped;
+    uint32_t lcd_flushes, lcd_pixels;
 } dm_sampler_status_t;
 
 void dm_sampler_status_pack(const dm_sampler_status_t *s, uint8_t out[DM_SAMPLER_STATUS_SIZE]);

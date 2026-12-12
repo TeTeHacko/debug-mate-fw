@@ -3,14 +3,18 @@
 //!
 //! | view | content |
 //! |---|---|
-//! | 0 | U / I / P in 48 px |
-//! | 1 | low power: U, I in mA and µA at fixed resolution, P in 28 px |
-//! | 2 | statistics: a two-column table in 20 px |
-//! | 3 | graph: `I   U` in 28 px over a log-axis plot of the current history |
+//! | 0 | U / I / P in 48 px; click = HOLD (`HOLD` in the status line) |
+//! | 1 | low power: U, I in mA and µA at fixed resolution, P in 28 px; click = HOLD |
+//! | 2 | statistics: a two-column table in 20 px, the measured window `RUN` / `STOP` in the status line and a hint above it |
+//! | 3 | graph: `I   U` in 28 px over a log-axis plot of the current history; click = time base |
+//!
+//! HOLD freezes what the model's readout shows, which the firmware keeps (the page only shows the
+//! tag, [`dm_core::power::Hold`] keeps the copy).
 
 use crate::draw::{
-    Anchor, COL_BG, COL_DIM, COL_ENVELOPE, COL_FG, COL_GRID, COL_MEAN, COL_POWER, COL_RED,
-    COL_WARN, Readout, SCREEN, dotted_hline, draw_label, draw_label_in, draw_readout, vline,
+    Anchor, COL_ACCENT, COL_BG, COL_DIM, COL_ENVELOPE, COL_FG, COL_GRID, COL_MEAN, COL_POWER,
+    COL_RED, COL_WARN, Readout, SCREEN, dotted_hline, draw_label, draw_label_in, draw_readout,
+    label_size, vline,
 };
 use crate::fb::{Canvas, Rect, WIDTH};
 use crate::fonts::{
@@ -24,7 +28,7 @@ use dm_core::chart::{self, COLS, Col};
 use dm_core::current::{Range, range_stuck_hint};
 use dm_core::power::fmt_hms;
 use dm_core::target::FixedStr;
-use dm_core::ui::{POWER_VIEW_GRAPH, Ui};
+use dm_core::ui::{POWER_VIEW_GRAPH, POWER_VIEW_STATS, Ui};
 
 /// Titles of the four views (`k_power_views`).
 pub const VIEW_TITLES: [&str; 4] = [
@@ -55,6 +59,32 @@ const COLS_GRAPH_I: Readout = Readout::at(6, 88, 4);
 const COLS_GRAPH_U: Readout = Readout::at(160, 84, 8);
 /// The keys of the statistics table.
 const STATS_KEYS: &str = "U\nI\nI avg\nI max\nQ\nE\ntime";
+
+/// Gap between the status line's text and its tag (`HOLD`, `RUN`, `STOP`).
+const TAG_GAP: i32 = 14;
+
+/// The status line's tag: `HOLD` on the frozen U/I/P and low-power views, `RUN` / `STOP` of the
+/// statistics' window.
+#[must_use]
+pub fn status_tag(ui: &Ui) -> Option<&'static str> {
+    match ui.power_view {
+        POWER_VIEW_STATS => Some(if ui.stats_stopped { "STOP" } else { "RUN" }),
+        0 | 1 if ui.power_hold => Some("HOLD"),
+        _ => None,
+    }
+}
+
+/// The hint above the status line on the statistics view: what a click does to the window.
+#[must_use]
+pub fn stats_hint(ui: &Ui, m: &Model) -> &'static str {
+    if ui.stats_stopped {
+        "click = new"
+    } else if m.stats.started {
+        "click = stop"
+    } else {
+        "click = start"
+    }
+}
 
 /// The name of a HW range on the status line (`k_range_name`).
 #[must_use]
@@ -120,6 +150,18 @@ pub fn draw(ui: &Ui, m: &Model, canvas: &mut Canvas) {
     if graph {
         draw_graph(m, ui.chart_tb.min(m.chart_cols.len() - 1), canvas);
     }
+    if view == POWER_VIEW_STATS {
+        draw_label(
+            canvas,
+            &MONTSERRAT_14,
+            stats_hint(ui, m),
+            SCREEN,
+            Anchor::BottomMid,
+            (0, -8 - i32::from(MONTSERRAT_14.line_height) - 6),
+            Align::Center,
+            COL_DIM,
+        );
+    }
 
     // status line: the HW range (a hint when it is stuck in mA), and for the graph its time span
     let stuck = range_stuck_hint(m.range, m.current_a);
@@ -144,15 +186,42 @@ pub fn draw(ui: &Ui, m: &Model, canvas: &mut Canvas) {
             if m.calib_ok { "" } else { "   NO CAL!" }
         );
     }
-    draw_label(
+    let color = if stuck { COL_WARN } else { COL_DIM };
+    let Some(tag) = status_tag(ui) else {
+        draw_label(
+            canvas,
+            &MONTSERRAT_14,
+            status.as_str(),
+            SCREEN,
+            Anchor::BottomMid,
+            (0, -8),
+            Align::Center,
+            color,
+        );
+        return;
+    };
+    // the status and its tag side by side, the pair centred
+    let (sw, h) = label_size(&MONTSERRAT_14, status.as_str());
+    let (tw, _) = label_size(&MONTSERRAT_14, tag);
+    let x = (WIDTH as i32 - (sw + TAG_GAP + tw)) / 2;
+    let y = SCREEN.h - 8 - h;
+    draw_label_in(
         canvas,
         &MONTSERRAT_14,
         status.as_str(),
-        SCREEN,
-        Anchor::BottomMid,
-        (0, -8),
-        Align::Center,
-        if stuck { COL_WARN } else { COL_DIM },
+        (x, y),
+        sw,
+        Align::Left,
+        color,
+    );
+    draw_label_in(
+        canvas,
+        &MONTSERRAT_14,
+        tag,
+        (x + sw + TAG_GAP, y),
+        tw,
+        Align::Left,
+        COL_ACCENT,
     );
 }
 

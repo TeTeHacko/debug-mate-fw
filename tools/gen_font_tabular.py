@@ -32,7 +32,7 @@ ROOT = Path(__file__).resolve().parents[1]
 LVGL = ROOT / "managed_components/lvgl__lvgl"
 TTF = LVGL / "scripts/generators/built_in_font/Montserrat-Medium.ttf"
 OUT = ROOT / "main/fonts/dm_font_tabular.c"
-SIZES = (20, 28, 48)
+SIZES = (14, 20, 28, 48)
 DIGITS = "0123456789"
 CHARS = "-." + DIGITS  # order = glyph ids 1.. (sparse cmap over U+002D..U+0039)
 

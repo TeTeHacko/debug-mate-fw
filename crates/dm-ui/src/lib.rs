@@ -60,11 +60,14 @@ pub fn render_with_frame(
             Page::Menu => pages::menu::draw(ui, model, canvas),
             Page::Power => pages::power::draw(ui, model, canvas),
             Page::Port => pages::port::draw(ui, model, canvas, frame),
-            Page::Baud => pages::baud::draw(ui, canvas),
             Page::Board => pages::board::draw(ui, model, canvas),
         }
     }
     if model.corner_r > 0 {
         draw::corner_mask(canvas, model.corner_r);
+    }
+    // the Settings list's corner radius row: the calibration frame over the page (and the mask)
+    if model.splash.is_none() && ui.corner_editing() {
+        pages::pattern::draw_frame(canvas, i32::from(ui.corner_r), 0);
     }
 }

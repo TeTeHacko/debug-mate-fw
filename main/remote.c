@@ -7,6 +7,7 @@
 #include "bridge.h"
 #include "dm_pcbar.h"
 #include "dm_remote.h"
+#include "dm_settings.h"
 #include "esp_app_desc.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
@@ -20,6 +21,8 @@
 #include "esp_system.h"
 #include "port.h"
 #include "target.h"
+#include "dark.h"
+#include "saver.h"
 #include "display.h"
 #include "ui.h"
 #include "usb.h"
@@ -192,8 +195,9 @@ bool tud_vendor_control_xfer_cb(uint8_t rhport, uint8_t stage, tusb_control_requ
         power_snapshot_t p;
         power_get(&p);
         dm_sampler_status_t s = {p.sample_rate, p.alert_rate, p.i2c_errors, p.range_switches, p.blanked,
-                                 (float)p.win_min_A, (float)p.win_max_A, 0, 0};
+                                 (float)p.win_min_A, (float)p.win_max_A, 0, 0, 0, 0};
         stream_counters(&s.stream_frames, &s.stream_dropped);
+        display_flush_counters(&s.lcd_flushes, &s.lcd_pixels);
         dm_sampler_status_pack(&s, s_buf);
         return reply(rhport, req, s_buf, DM_SAMPLER_STATUS_SIZE);
     }
@@ -396,10 +400,20 @@ bool tud_vendor_control_xfer_cb(uint8_t rhport, uint8_t stage, tusb_control_requ
     }
     case DM_REQ_BACKLIGHT: {
         if (req->wValue) {
-            display_set_brightness(req->wValue); /* clamped; the UI's settings saver persists it */
+            display_set_brightness(dm_backlight_round(req->wValue)); /* 5 % steps; the UI's settings saver persists it */
+            dark_backlight_set();
         }
         uint8_t pct = (uint8_t)display_get_brightness();
         return reply(rhport, req, &pct, 1);
+    }
+    case DM_REQ_DARK: {
+        uint8_t flags = dark_request(req->wValue);
+        return reply(rhport, req, &flags, 1);
+    }
+    case DM_REQ_PREFS: {
+        uint8_t v[5];
+        saver_prefs_request(req->wValue, req->wIndex, v);
+        return reply(rhport, req, v, sizeof v);
     }
     case DM_REQ_LOOPBACK:
         bridge_set_loopback(req->wValue != 0);

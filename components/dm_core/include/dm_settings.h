@@ -29,6 +29,11 @@ typedef struct {
     uint8_t port_mode;   /* dm_port_mode_t — only its passive form is kept (see sanitize) */
     uint8_t i2c_role;    /* dm_i2c_role_t: master / sniff; an emulated device comes back as sniff */
     bool pullups;        /* XIAO port, I2C / IO: the internal pull-ups on D6 / D7 */
+    uint8_t saver_min;   /* idle minutes before the backlight dims: 0 (never), 1, 5, 10, 30 (dm_saver.h) */
+    bool back_leds;      /* the LEDs on the back (scale + line) on; off = all 16 outputs 0 */
+    uint8_t rotation;    /* the display: 0 = normal, 1 = turned 180 degrees (NVS key "rot") */
+    uint8_t boot_screen; /* after a start: 0 menu, 1 power, 2 port, 3 the last page (NVS key "boot") */
+    uint8_t last_page;   /* the page shown when this was saved: 0 menu, 1 power, 2 port, 3 board (NVS key "lastpg") */
 } dm_settings_t;
 
 /* Defaults: Grove (a target XIAO often uses D6/D7 for I2C), 9600 Bd (stock), view 0, backlight 100 %. */
@@ -56,9 +61,18 @@ void dm_settings_saver_init(dm_settings_saver_t *sv, const dm_settings_t *loaded
 bool dm_settings_saver_update(dm_settings_saver_t *sv, const dm_settings_t *current, uint32_t now_ms);
 void dm_settings_saver_saved(dm_settings_saver_t *sv);
 
+/* The window's gap in a controller RAM axis of `ram` pixels of which `visible` show at offset `gap`: unchanged
+ * normally, moved to the other end of the RAM when the picture is turned 180 degrees. */
+int dm_panel_gap(int ram, int visible, int gap, bool flip);
+
 /* Backlight PWM duty for `percent` with perceptual (≈ gamma 2) scaling, clamped to
  * DM_BACKLIGHT_MIN..MAX; never 0 so the minimum stays visible. */
 uint32_t dm_backlight_duty(unsigned percent, uint32_t max_duty);
+
+/* A requested backlight, %, as it is applied and stored: the nearest multiple of DM_BACKLIGHT_STEP (halfway
+ * up), at least DM_BACKLIGHT_MIN and at most DM_BACKLIGHT_MAX. 42 gives 40, 43 gives 45, 0 the minimum,
+ * 250 the maximum. The Settings row, `dmctl backlight`, the Web UI and the stored value all follow it. */
+uint8_t dm_backlight_round(unsigned percent);
 
 #ifdef __cplusplus
 }

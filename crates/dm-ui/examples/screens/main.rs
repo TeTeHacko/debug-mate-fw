@@ -19,6 +19,8 @@ mod data;
 use std::path::Path;
 
 use dm_core::uartlog::{LINE_MAX, Line};
+use dm_core::ui::{Page, Ui};
+use dm_ui::Model;
 use dm_ui::{Canvas, HEIGHT, WIDTH, render};
 
 /// A scrollback line (`data.rs`): its time, flags and text.
@@ -58,11 +60,45 @@ fn write_png(path: &Path, px: &[u16]) {
         .expect("write png");
 }
 
+/// Screens the real Mate's capture data does not cover: the state is
+/// made here, not generated.
+fn extra_screens() -> Vec<(&'static str, Ui, Box<Model>)> {
+    // the UART on the XIAO port: the six common rows, then port, mode, baud, timestamps, view
+    let list = |sel: i32, top: usize, edit: bool, baud_cursor: usize| Ui {
+        page: Page::Port,
+        port_live: false,
+        port_sel: sel,
+        port_top: top,
+        row_edit: edit,
+        grove: false,
+        saver_min: 10,
+        back_leds: true,
+        baud_idx: 5,
+        baud_cursor,
+        ..Ui::new()
+    };
+    let model = || {
+        let mut m = Box::new(Model::new());
+        m.baud = 115_200;
+        m.corner_r = 80;
+        m
+    };
+    vec![
+        ("menu-new", Ui::new(), model()),
+        ("settings", list(0, 0, false, 5), model()),
+        ("settings-edit", list(1, 0, true, 5), model()),
+        ("settings-corner", list(4, 2, true, 5), model()),
+        ("settings-boot", list(5, 3, false, 5), model()),
+        ("settings-ports", list(10, 8, false, 5), model()),
+        ("settings-baud", list(8, 6, true, 7), model()),
+    ]
+}
+
 fn main() {
     let out = std::env::args().nth(1).expect("usage: screens OUT_DIR");
     std::fs::create_dir_all(&out).expect("out dir");
     let mut px = vec![0u16; WIDTH * HEIGHT];
-    for (name, ui, model) in data::screens() {
+    for (name, ui, model) in data::screens().into_iter().chain(extra_screens()) {
         px.fill(0);
         let mut c = Canvas::screen(&mut px).expect("screen buffer");
         render(&ui, &model, &mut c);

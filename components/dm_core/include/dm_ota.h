@@ -47,13 +47,20 @@ typedef struct {
     uint32_t received; /* bytes in complete chunks received over USB */
     uint32_t written;  /* bytes written to flash */
     uint32_t esp_err;
+    uint32_t gen;     /* bumped by every begin and abort: a task holding an older one lost its update */
+    uint32_t touched; /* ms of the last progress or command, see dm_ota_touch */
 } dm_ota_t;
+
+/* An update (BUSY or READY) with no progress and no command for this long is aborted by dm_ota_expire:
+ * a host that vanished (killed mid-update) must not wedge the Mate until a restart. */
+#define DM_OTA_TIMEOUT_MS 10000u
 
 #define DM_OTA_BUFFERS 2 /* chunks received but not written yet, at most */
 
 void dm_ota_init(dm_ota_t *o);
 
-/* A new update of `size` bytes into a slot of `cap` bytes; refused while BUSY. → BUSY (or ERROR). */
+/* A new update of `size` bytes into a slot of `cap` bytes. Always accepted: an update in progress
+ * (BUSY, READY, a stale one of a dead host) is dropped and this one starts over. → BUSY (or ERROR). */
 bool dm_ota_begin(dm_ota_t *o, uint32_t size, uint32_t cap);
 
 /* How many bytes the next chunk to receive has: 0 = not ready for data (not READY, all received,
@@ -62,14 +69,16 @@ uint32_t dm_ota_expect(const dm_ota_t *o);
 void dm_ota_received(dm_ota_t *o, uint32_t len); /* a complete chunk is in its buffer */
 
 /* The OTA task's side. */
-void dm_ota_ready(dm_ota_t *o);                 /* begin done → READY */
+void dm_ota_ready(dm_ota_t *o);                 /* begin done → READY (only from BUSY: after an abort it stays IDLE) */
 uint32_t dm_ota_to_write(const dm_ota_t *o);    /* bytes of the next received chunk to write (0 = none) */
 void dm_ota_wrote(dm_ota_t *o, uint32_t len);   /* that chunk is in flash */
 bool dm_ota_finish_ok(const dm_ota_t *o);       /* READY and the whole image written */
 void dm_ota_finishing(dm_ota_t *o);             /* → BUSY while it verifies */
 void dm_ota_fail(dm_ota_t *o, dm_ota_err_t err, uint32_t esp_err); /* → ERROR */
 void dm_ota_done(dm_ota_t *o);                  /* → DONE */
-void dm_ota_abort(dm_ota_t *o);                 /* → IDLE (unless BUSY: the task finishes first) */
+void dm_ota_abort(dm_ota_t *o);                 /* → IDLE from every state (the task sees the new gen and drops its work) */
+void dm_ota_touch(dm_ota_t *o, uint32_t now_ms);  /* progress or a command: restarts the timeout clock */
+bool dm_ota_expire(dm_ota_t *o, uint32_t now_ms); /* the watchdog: aborts a BUSY / READY update silent for DM_OTA_TIMEOUT_MS */
 
 /* "<BBHIII": state, error, 0, size, written, esp_err. */
 void dm_ota_status_pack(const dm_ota_t *o, uint8_t out[DM_OTA_STATUS_SIZE]);

@@ -12,6 +12,8 @@ pub const BTN_SHORT_MAX_MS: u32 = 500;
 pub const BTN_LONG_MS: u32 = 1000;
 /// Quadrature counts per encoder detent.
 pub const ENC_COUNTS_PER_DETENT: i32 = 4;
+/// The A/B pins unchanged for this long mean the wheel rests (at a detent), ms.
+pub const ENC_REST_MS: u32 = 20;
 
 /// Result of [`Button::update`] (`dm_btn_action_t`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -84,4 +86,53 @@ pub fn encoder_steps(accum: &mut i32, delta_counts: i32) -> i32 {
     let steps = *accum / ENC_COUNTS_PER_DETENT;
     *accum -= steps * ENC_COUNTS_PER_DETENT;
     steps
+}
+
+/// Wheel decoder that re-synchronises at every detent (the PCNT keeps counting; the A/B pin
+/// levels tell when the wheel rests). With [`encoder_steps`] alone a bounce, a missed edge or a
+/// detent that is not at a multiple of 4 counts leaves a remainder that never goes away, and
+/// later detents fire early, late, twice or not at all.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Encoder {
+    accum: i32,
+    pins: u8,
+    since: u32,
+    rested: bool,
+}
+
+impl Encoder {
+    /// A decoder with nothing counted.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            accum: 0,
+            pins: 0,
+            since: 0,
+            rested: false,
+        }
+    }
+
+    /// Call periodically (every 5 ms) with the counter delta since the last call, the raw levels
+    /// of A / B (bit 0 / bit 1) and the time in ms; returns the steps (+ = the counter's
+    /// positive direction). While the wheel moves a step is a full 4 counts; when the pins have
+    /// been stable for [`ENC_REST_MS`] (a rest state: which one it is does not matter, it is
+    /// learned) a leftover of 2 or more counts is one more step and the leftover is dropped, so
+    /// every detent ends on a step boundary and a wobble that returns to its detent emits nothing.
+    pub fn update(&mut self, delta_counts: i32, pins: u8, now_ms: u32) -> i32 {
+        // any movement (a pin change or counted edges) restarts the rest timer
+        if pins != self.pins || delta_counts != 0 {
+            self.pins = pins;
+            self.since = now_ms;
+            self.rested = false;
+        }
+        let mut steps = encoder_steps(&mut self.accum, delta_counts);
+        if !self.rested && now_ms.wrapping_sub(self.since) >= ENC_REST_MS {
+            self.rested = true;
+            if self.accum.abs() >= ENC_COUNTS_PER_DETENT / 2 {
+                steps += self.accum.signum();
+            }
+            self.accum = 0;
+        }
+        steps
+    }
 }

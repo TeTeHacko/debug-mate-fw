@@ -9,6 +9,7 @@
 
 #include "board.h"
 #include "dm_settings.h"
+#include "settings.h"
 #include "driver/gpio.h"
 #include "driver/ledc.h"
 #include "driver/spi_master.h"
@@ -25,6 +26,8 @@ static const char *TAG = "display";
 #define LCD_PCLK_HZ (40 * 1000 * 1000)
 #define LCD_X_GAP 12 /* visible-area offset in landscape — verify on the panel */
 #define LCD_Y_GAP 0
+#define LCD_RAM_W 320 /* the controller's RAM, landscape: the glass shows DISP_HRES x DISP_VRES of it */
+#define LCD_RAM_H 240
 #define LCD_DRAW_LINES 40
 
 typedef struct {
@@ -56,21 +59,56 @@ static const lcd_cmd_t k_panel_regs[] = {
 #define BL_CHANNEL LEDC_CHANNEL_0
 #define BL_BITS LEDC_TIMER_10_BIT
 #define BL_MAX_DUTY ((1u << 10) - 1)
+static esp_lcd_panel_handle_t s_panel;
 static unsigned s_bl_pct = DM_BACKLIGHT_MAX;
-static bool s_bl_on, s_bl_ready;
+static bool s_bl_on, s_bl_ready, s_bl_dark, s_bl_dimmed;
 
 static void bl_apply(void)
 {
     if (!s_bl_ready) {
         return;
     }
-    ledc_set_duty(BL_MODE, BL_CHANNEL, s_bl_on ? dm_backlight_duty(s_bl_pct, BL_MAX_DUTY) : 0);
+    unsigned pct = s_bl_dimmed ? DM_BACKLIGHT_MIN : s_bl_pct; /* the screen saver: dim, the saved % stays */
+    ledc_set_duty(BL_MODE, BL_CHANNEL, s_bl_on && !s_bl_dark ? dm_backlight_duty(pct, BL_MAX_DUTY) : 0);
     ledc_update_duty(BL_MODE, BL_CHANNEL);
 }
 
 void display_backlight(bool on)
 {
     s_bl_on = on;
+    bl_apply();
+}
+
+/* Rotation in the controller, not in the rendering: the frame buffer, the screenshots and the UI's
+ * coordinates stay as they are. Normal = MADCTL MV|MX|BGR (0x68), 180 degrees = MV|MY|BGR (0xA8): both
+ * scan directions flip and the visible window's gap moves to the other end of the RAM (dm_panel_gap). */
+static void rotation_apply(bool flip)
+{
+    ESP_ERROR_CHECK(esp_lcd_panel_mirror(s_panel, !flip, flip));
+    ESP_ERROR_CHECK(esp_lcd_panel_set_gap(s_panel, dm_panel_gap(LCD_RAM_W, DISP_HRES, LCD_X_GAP, flip),
+                                          dm_panel_gap(LCD_RAM_H, DISP_VRES, LCD_Y_GAP, flip)));
+}
+
+void display_set_rotation(bool flip)
+{
+    if (!s_panel) {
+        return;
+    }
+    lvgl_port_lock(0);
+    rotation_apply(flip);
+    lv_obj_invalidate(lv_screen_active()); /* everything is drawn again in the new orientation */
+    lvgl_port_unlock();
+}
+
+void display_set_dark(bool dark)
+{
+    s_bl_dark = dark;
+    bl_apply();
+}
+
+void display_set_dimmed(bool dimmed)
+{
+    s_bl_dimmed = dimmed;
     bl_apply();
 }
 
@@ -83,6 +121,22 @@ void display_set_brightness(unsigned percent)
 unsigned display_get_brightness(void)
 {
     return s_bl_pct;
+}
+
+static volatile uint32_t s_flushes, s_pixels;
+static lv_display_flush_cb_t s_port_flush;
+
+static void counting_flush(lv_display_t *disp, const lv_area_t *area, uint8_t *px_map)
+{
+    s_flushes++;
+    s_pixels += (uint32_t)(lv_area_get_width(area) * lv_area_get_height(area));
+    s_port_flush(disp, area, px_map);
+}
+
+void display_flush_counters(uint32_t *flushes, uint32_t *pixels)
+{
+    *flushes = s_flushes;
+    *pixels = s_pixels;
 }
 
 lv_display_t *display_init(void)
@@ -142,8 +196,8 @@ lv_display_t *display_init(void)
     }
     ESP_ERROR_CHECK(esp_lcd_panel_invert_color(panel, true));
     ESP_ERROR_CHECK(esp_lcd_panel_swap_xy(panel, true));
-    ESP_ERROR_CHECK(esp_lcd_panel_mirror(panel, true, false));
-    ESP_ERROR_CHECK(esp_lcd_panel_set_gap(panel, LCD_X_GAP, LCD_Y_GAP));
+    s_panel = panel;
+    rotation_apply(settings_get_i32("rot", 0) == 1); /* the stored orientation, before the first frame (splash) */
     ESP_ERROR_CHECK(esp_lcd_panel_disp_on_off(panel, true));
 
     lvgl_port_cfg_t port_cfg = ESP_LVGL_PORT_INIT_CONFIG();
@@ -163,6 +217,11 @@ lv_display_t *display_init(void)
     };
     lv_display_t *disp = lvgl_port_add_disp(&disp_cfg);
     ESP_RETURN_ON_FALSE(disp, NULL, TAG, "lvgl_port_add_disp failed");
+    /* lvgl_port_add_disp() has just set the panel's swap / mirror from disp_cfg.rotation, which undid the
+     * stored orientation: this is the last place the rotation is applied at start-up. */
+    rotation_apply(settings_get_i32("rot", 0) == 1);
+    s_port_flush = lv_display_get_flush_cb(disp); /* esp_lvgl_port's: wrapped to count */
+    lv_display_set_flush_cb(disp, counting_flush);
     ESP_LOGI(TAG, "ST7789 %dx%d, gap x=%d y=%d", DISP_HRES, DISP_VRES, LCD_X_GAP, LCD_Y_GAP);
     return disp;
 }

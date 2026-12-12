@@ -43,6 +43,7 @@ fn settings_taken_over() {
             i2c_role: 1,
             pullups: true,
             corner_r: 74,
+            ..Settings::default()
         }
     );
 }
@@ -98,5 +99,36 @@ fn the_newest_write_wins() {
         get_i32(&nvs, "dm", "bl"),
         Some(100),
         "an erased entry is ignored"
+    );
+}
+
+/// The C firmware's keys beyond the generated image: `saver`, `backleds`, `boot`, `lastpg` and `rot` (the display
+/// rotation, an i32 of 0 / 1) are read from an NVS built here.
+#[test]
+fn the_c_firmwares_display_and_saver_keys() {
+    const W: u8 = 0b10;
+    let ns = entry(0, 0x01, "dm", &[1]);
+    let key = |k: &str, v: i32| entry(1, 0x14, k, &v.to_le_bytes());
+    let nvs = page(
+        1,
+        &[
+            (ns, W),
+            (key("saver", 30), W),
+            (key("backleds", 0), W),
+            (key("rot", 1), W),
+            (key("boot", 3), W),
+            (key("lastpg", 2), W),
+        ],
+    );
+    let s = Settings::from_c_nvs(&nvs).expect("settings found");
+    assert_eq!((s.saver_min, s.back_leds, s.rotation), (30, false, 1));
+    assert_eq!((s.boot_screen, s.last_page), (3, 2));
+    let only_rot = page(1, &[(ns, W), (key("rot", 1), W)]);
+    let s = Settings::from_c_nvs(&only_rot).expect("a lone key is enough");
+    assert_eq!(s.rotation, 1);
+    assert_eq!(
+        s.saver_min,
+        Settings::default().saver_min,
+        "the rest: defaults"
     );
 }

@@ -144,7 +144,7 @@ pub struct Model {
     // ── whole screen ──
     /// The firmware's version string (the splash).
     pub version: FixedStr<32>,
-    /// The enclosure cut-out's corner radius (`s_corner_r`, `DISP_CORNER_R` = 80 by default); 0
+    /// The enclosure cut-out's corner radius (`s_corner_r`, `DISP_CORNER_R` = 64 by default); 0
     /// draws no mask.
     pub corner_r: i32,
     /// The calibration frame replaces the page while it is `Some`.
@@ -183,6 +183,7 @@ impl Model {
                 charge_ah: 0.0,
                 energy_wh: 0.0,
                 samples: 0,
+                stopped: false,
             },
             now_us: 0,
             chart_cols: [[Col {
@@ -225,7 +226,7 @@ impl Model {
                 tail: FixedStr::new(),
             },
             version: FixedStr::new(),
-            corner_r: 80,
+            corner_r: 64,
             pattern: None,
             splash: None,
         }

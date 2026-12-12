@@ -1,6 +1,6 @@
 //! OTA order of an update over USB (two receive buffers) and its status — the Rust twin of
 //! `tests/native/test_ota.cpp`.
-use dm_core::ota::{BUFFERS, CHUNK, Error, Ota, STATUS_SIZE, State};
+use dm_core::ota::{BUFFERS, CHUNK, Error, Ota, STATUS_SIZE, State, TIMEOUT_MS};
 
 #[test]
 fn full_update() {
@@ -10,7 +10,8 @@ fn full_update() {
     let size = 3 * CHUNK + 100;
     assert!(o.begin(size, 0x38_0000), "begin");
     assert_eq!(o.state, State::Busy);
-    assert!(!o.begin(size, 0x38_0000), "the task is still erasing");
+    assert!(o.begin(size, 0x38_0000), "a begin while busy starts over");
+    assert_eq!(o.state, State::Busy);
     assert_eq!(o.expect(), 0, "not ready yet");
     o.ready();
     assert_eq!(o.to_write(), 0, "nothing received");
@@ -83,7 +84,127 @@ fn errors() {
     assert_eq!(o.state, State::Idle);
     assert!(o.begin(10, 0x38_0000), "begin");
     o.abort();
-    assert_eq!(o.state, State::Busy, "not aborted while the task works");
+    assert_eq!(
+        o.state,
+        State::Idle,
+        "abort works while the task is busy too"
+    );
+}
+
+#[test]
+fn abort_from_every_state() {
+    let cap = 0x38_0000;
+    // Each setup reaches a state; abort must always bring it to a clean IDLE.
+    let setups: [fn(&mut Ota); 6] = [
+        |_| {},                           // idle
+        |o| _ = o.begin(8192, 0x38_0000), // busy (the task prepares the slot)
+        |o| {
+            o.begin(8192, 0x38_0000);
+            o.ready();
+        }, // ready, nothing received
+        |o| {
+            o.begin(8192, 0x38_0000);
+            o.ready();
+            o.received(4096);
+            o.wrote(4096);
+        }, // between chunks
+        |o| {
+            o.begin(8192, 0x38_0000);
+            o.ready();
+            o.received(8192);
+            o.wrote(8192);
+        }, // all written, before finish
+        |o| {
+            o.begin(4096, 0x38_0000);
+            o.ready();
+            o.received(4096);
+            o.wrote(4096);
+            o.finishing();
+        }, // finishing / verifying
+    ];
+    for (i, f) in setups.iter().enumerate() {
+        let mut o = Ota::new();
+        f(&mut o);
+        o.abort();
+        assert_eq!(o.state, State::Idle, "setup {i}");
+        assert_eq!((o.size, o.received, o.written), (0, 0, 0), "setup {i}");
+        assert!(
+            !o.finish_ok() && o.expect() == 0 && o.to_write() == 0,
+            "setup {i}"
+        );
+        assert!(
+            o.begin(4096, cap),
+            "a new update starts after the abort, setup {i}"
+        );
+        assert_eq!(o.state, State::Busy);
+    }
+    let mut o = Ota::new();
+    o.fail(Error::Write, 1);
+    o.abort();
+    assert_eq!((o.state, o.err), (State::Idle, Error::Ok));
+    o.done();
+    o.abort();
+    assert_eq!(o.state, State::Idle);
+}
+
+#[test]
+fn ready_after_abort_stays_idle() {
+    let mut o = Ota::new();
+    o.begin(4096, 0x38_0000);
+    o.abort(); // while the task erases
+    o.ready(); // the task finishes the erase
+    assert_eq!(o.state, State::Idle);
+}
+
+#[test]
+fn begin_while_busy_restarts() {
+    let mut o = Ota::new();
+    o.begin(8192, 0x38_0000);
+    assert!(o.begin(4096, 0x38_0000), "a stale BUSY update is replaced");
+    assert_eq!((o.state, o.size), (State::Busy, 4096));
+    o.ready();
+    o.received(4096);
+    o.wrote(4096);
+    o.finishing(); // stuck verifying, host gone
+    assert!(o.begin(12288, 0x38_0000));
+    assert_eq!(
+        (o.state, o.size, o.received, o.written),
+        (State::Busy, 12288, 0, 0)
+    );
+    assert!(
+        o.begin(0x38_0001, 0x38_0000),
+        "a bad size is reported, not refused"
+    );
+    assert_eq!(o.state, State::Error);
+}
+
+#[test]
+fn watchdog_aborts_a_silent_update() {
+    let mut o = Ota::new();
+    o.touch(1000);
+    assert!(!o.expire(1000 + TIMEOUT_MS * 2), "idle: nothing to abort");
+    o.begin(4096, 0x38_0000);
+    o.touch(5000);
+    assert!(!o.expire(5000 + TIMEOUT_MS - 1));
+    assert_eq!(o.state, State::Busy);
+    assert!(o.expire(5000 + TIMEOUT_MS), "BUSY, silent for 10 s");
+    assert_eq!(o.state, State::Idle);
+
+    // all written, no FINISH: READY times out too; progress restarts the clock
+    o.begin(4096, 0x38_0000);
+    o.touch(20_000);
+    o.ready();
+    o.received(4096);
+    o.touch(28_000);
+    assert!(!o.expire(30_000));
+    assert!(o.expire(28_000 + TIMEOUT_MS));
+    assert_eq!(o.state, State::Idle);
+
+    // the clock wraps
+    o.begin(4096, 0x38_0000);
+    o.touch(u32::MAX - 100);
+    assert!(!o.expire(u32::MAX));
+    assert!(o.expire(TIMEOUT_MS));
 }
 
 #[test]

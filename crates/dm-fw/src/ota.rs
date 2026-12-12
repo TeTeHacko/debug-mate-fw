@@ -48,6 +48,7 @@ static STATE: Mutex<CriticalSectionRawMutex, RefCell<Ota>> = Mutex::new(RefCell:
     received: 0,
     written: 0,
     esp_err: 0,
+    touched: 0,
 }));
 /// Size of the app slot, set at start (`begin` refuses larger images).
 static SLOT: Mutex<CriticalSectionRawMutex, RefCell<u32>> = Mutex::new(RefCell::new(0));
@@ -71,19 +72,44 @@ enum Cmd {
     Finish,
 }
 
-/// `OTA` OUT, wValue 1: a new update of `size` bytes. False = refused (busy).
+fn now_ms() -> u32 {
+    embassy_time::Instant::now().as_millis() as u32
+}
+
+/// `OTA` OUT, wValue 1: a new update of `size` bytes. It replaces an update in progress (a host
+/// that died mid-update must not block the next one), so it is always accepted.
+///
+/// State, generation and command change in one critical section: the task, seeing the new state,
+/// always finds the command that belongs to it (a command signalled after the state change let
+/// the task take the new BUSY for "nothing to do" and wedge in it).
 pub fn begin(size: u32) -> bool {
     let cap = SLOT.lock(|s| *s.borrow());
-    let (ok, go) = STATE.lock(|o| {
+    STATE.lock(|o| {
         let mut o = o.borrow_mut();
         let ok = o.begin(size, cap);
-        (ok, ok && o.state == State::Busy)
+        o.touch(now_ms());
+        if ok && o.state == State::Busy {
+            GEN.fetch_add(1, Ordering::SeqCst);
+            CMD.signal(Cmd::Begin);
+        }
+        ok
+    })
+}
+
+/// True while update `g` (the value of [`GEN`] when it began) is still the BUSY one the task
+/// prepares or verifies: not aborted, not replaced by a newer begin.
+fn alive(g: u32) -> bool {
+    STATE.lock(|o| o.borrow().state == State::Busy && GEN.load(Ordering::SeqCst) == g)
+}
+
+/// The watchdog: an update with no progress and no command for `dm_core::ota::TIMEOUT_MS` is
+/// aborted. Called from the writer's wait and from the status poll.
+fn watchdog() {
+    STATE.lock(|o| {
+        if o.borrow_mut().expire(now_ms()) {
+            CMD.reset(); // a command meant for the dropped update
+        }
     });
-    if go {
-        GEN.fetch_add(1, Ordering::SeqCst);
-        CMD.signal(Cmd::Begin);
-    }
-    ok
 }
 
 /// 0..=100 while an update runs (written of its size), else `None`: the menu shows it (C
@@ -96,27 +122,32 @@ pub fn percent() -> Option<u32> {
 
 /// `OTA` IN, wValue 2: all written — verify and activate. False = not ready for it.
 pub fn finish() -> bool {
-    let ok = STATE.lock(|o| {
+    STATE.lock(|o| {
         let mut o = o.borrow_mut();
         let ok = o.finish_ok();
         if ok {
             o.finishing();
+            o.touch(now_ms());
+            CMD.signal(Cmd::Finish); // with the state change, see `begin`
         }
         ok
-    });
-    if ok {
-        CMD.signal(Cmd::Finish);
-    }
-    ok
+    })
 }
 
 /// `OTA` IN, wValue 3.
+///
+/// IDLE from every state; the task sees its update is gone ([`alive`]) and does not activate the
+/// slot.
 pub fn abort() {
-    STATE.lock(|o| o.borrow_mut().abort());
+    STATE.lock(|o| {
+        o.borrow_mut().abort();
+        CMD.reset();
+    });
 }
 
 /// The status the host polls (`OTA` IN).
 pub fn status() -> [u8; ota::STATUS_SIZE] {
+    watchdog();
     STATE.lock(|o| o.borrow().status_pack())
 }
 
@@ -127,6 +158,16 @@ pub fn confirm() {
 
 fn fail(err: ota::Error) {
     STATE.lock(|o| o.borrow_mut().fail(err, 0));
+}
+
+/// A failure of update `g` — unless it was aborted or replaced meanwhile (an abort stays IDLE).
+fn fail_gen(g: u32, err: ota::Error) {
+    STATE.lock(|o| {
+        let mut o = o.borrow_mut();
+        if matches!(o.state, State::Busy | State::Ready) && GEN.load(Ordering::SeqCst) == g {
+            o.fail(err, 0);
+        }
+    });
 }
 
 /// SHA-256 for the image check on the chip's SHA accelerator (as C's `esp_ota_end`; the software
@@ -204,6 +245,28 @@ pub fn load(flash: &mut FlashStorage<'static>) {
     SLOT.lock(|s| *s.borrow_mut() = slot);
 }
 
+/// Erases what update `g`'s image needs, one block per flash lock; stops early when the update
+/// is aborted or replaced (the caller checks).
+async fn erase(
+    slot: partitions::PartitionEntry,
+    size: u32,
+    g: u32,
+) -> Result<(), partitions::Error> {
+    let end = size.div_ceil(4096) * 4096;
+    for at in (0..end).step_by(ERASE_STEP) {
+        if !alive(g) {
+            break;
+        }
+        STATE.lock(|o| o.borrow_mut().touch(now_ms()));
+        let to = (at + ERASE_STEP as u32).min(end);
+        flash::with(|flash| slot.as_flash_region(flash).erase(at, to)).await?;
+        // An uncontended lock never suspends: without this the executor runs the whole erase
+        // (11 s for 1 MB) without USB, the UART drain or the watchdog feed (found on HW).
+        yield_now().await;
+    }
+    Ok(())
+}
+
 /// Receives chunks from bulk OUT `0x04` and writes them; verifies and activates on finish.
 #[embassy_executor::task]
 pub async fn task(mut sha: esp_hal::sha::Sha<'static>) -> ! {
@@ -239,7 +302,16 @@ pub async fn task(mut sha: esp_hal::sha::Sha<'static>) -> ! {
         if !matches!(cmd, Cmd::Begin) {
             continue;
         }
-        let size = STATE.lock(|o| o.borrow().size);
+        let (size, state, g) = STATE.lock(|o| {
+            (
+                o.borrow().size,
+                o.borrow().state,
+                GEN.load(Ordering::SeqCst),
+            )
+        });
+        if state != State::Busy {
+            continue; // aborted (or refused: the status says why) before the task got here
+        }
         // Erase what the image needs, rounded to sectors (as esp_ota_begin with a size): 64 KB
         // blocks where aligned, as IDF's esp_partition_erase_range (a block erase takes about
         // what 4 sector erases do, so 1 MB took 11 s sector by sector, C ~4 s), one block per
@@ -247,28 +319,28 @@ pub async fn task(mut sha: esp_hal::sha::Sha<'static>) -> ! {
         // EP0 packets in the USB driver, fixed since (vendor/embassy-usb-synopsys-otg/PATCHED.md);
         // control transfers wait it out (the host's time-outs are seconds).
         let Ok(slot) = flash::with(|flash| next_slot(flash, &mut pt_buf)).await else {
-            fail(ota::Error::Begin);
+            fail_gen(g, ota::Error::Begin);
             continue;
         };
-        let mut erased = Ok(());
-        let end = size.div_ceil(4096) * 4096;
-        for at in (0..end).step_by(ERASE_STEP) {
-            let to = (at + ERASE_STEP as u32).min(end);
-            erased = flash::with(|flash| slot.as_flash_region(flash).erase(at, to)).await;
-            if erased.is_err() {
-                break;
-            }
-            // An uncontended lock never suspends: without this the executor runs the whole erase
-            // (11 s for 1 MB) without USB, the UART drain or the watchdog feed (found on HW).
-            yield_now().await;
-        }
+        let erased = erase(slot, size, g).await;
         if erased.is_err() {
-            fail(ota::Error::Begin);
+            fail_gen(g, ota::Error::Begin);
             continue;
         }
-        STATE.lock(|o| o.borrow_mut().ready());
+        let go = STATE.lock(|o| {
+            let ok = o.borrow().state == State::Busy && GEN.load(Ordering::SeqCst) == g;
+            if ok {
+                let mut o = o.borrow_mut();
+                o.ready();
+                o.touch(now_ms());
+            }
+            ok
+        });
+        if !go {
+            continue; // aborted or replaced while erasing: the slot stays unactivated
+        }
 
-        match receive(slot, &mut chunk).await {
+        match receive(slot, &mut chunk, g).await {
             Outcome::Finish => {}
             Outcome::Restart => {
                 next = Some(Cmd::Begin);
@@ -284,15 +356,23 @@ pub async fn task(mut sha: esp_hal::sha::Sha<'static>) -> ! {
                         let (mut region, _) = u.next_partition().map_err(|_| ota::Error::Image)?;
                         verify(&mut region, size, &mut chunk[..], &mut sha)?;
                     }
+                    if !alive(g) {
+                        return Ok(false); // aborted while verifying: do not activate
+                    }
                     u.activate_next_partition().map_err(|_| ota::Error::Boot)?;
                     u.set_current_ota_state(OtaImageState::New)
-                        .map_err(|_| ota::Error::Boot)
+                        .map_err(|_| ota::Error::Boot)?;
+                    Ok(true)
                 })
         })
         .await;
-        if let Err(e) = activated {
-            fail(e);
-            continue;
+        match activated {
+            Ok(true) => {}
+            Ok(false) => continue,
+            Err(e) => {
+                fail_gen(g, e);
+                continue;
+            }
         }
         STATE.lock(|o| o.borrow_mut().done());
         Timer::after(Duration::from_secs(1)).await; // the host reads DONE first
@@ -311,14 +391,25 @@ enum Outcome {
 }
 
 /// Writes the chunks [`rx_task`] received, until `finish` (or a new `begin`, an abort, an error).
-async fn receive(slot: partitions::PartitionEntry, chunk: &mut [u8; CHUNK as usize]) -> Outcome {
+async fn receive(
+    slot: partitions::PartitionEntry,
+    chunk: &mut [u8; CHUNK as usize],
+    g: u32,
+) -> Outcome {
     loop {
         let (state, len) = STATE.lock(|o| {
             let o = o.borrow();
             (o.state, o.to_write())
         });
         if state != State::Ready {
-            return Outcome::Stop; // abort (IDLE) or an error
+            // Not READY any more: `finish` / a new `begin` made it BUSY together with its command
+            // (this check used to see the BUSY first, return Stop and leave the update BUSY for
+            // good with the command unread), an abort / error left none.
+            return match CMD.try_take() {
+                Some(Cmd::Finish) if state == State::Busy => Outcome::Finish,
+                Some(Cmd::Begin) => Outcome::Restart,
+                _ => Outcome::Stop,
+            };
         }
         if len == 0 {
             // nothing to write yet: a chunk, a command, or a look at the state (an abort)
@@ -329,7 +420,10 @@ async fn receive(slot: partitions::PartitionEntry, chunk: &mut [u8; CHUNK as usi
             match woke.await {
                 Either::Second(Either::First(Cmd::Finish)) => return Outcome::Finish,
                 Either::Second(Either::First(Cmd::Begin)) => return Outcome::Restart,
-                _ => continue,
+                _ => {
+                    watchdog();
+                    continue;
+                }
             }
         }
         // Every chunk received so far in one flash operation: core 1 (the receiver, the samplers)
@@ -350,12 +444,16 @@ async fn receive(slot: partitions::PartitionEntry, chunk: &mut [u8; CHUNK as usi
                         .copy_from_slice(&b.borrow()[((at / CHUNK) % ota::BUFFERS) as usize][..n]);
                 });
                 region.write(at, &chunk[..n])?;
-                STATE.lock(|o| o.borrow_mut().wrote(len));
+                STATE.lock(|o| {
+                    let mut o = o.borrow_mut();
+                    o.wrote(len);
+                    o.touch(now_ms());
+                });
             }
         })
         .await;
         if wrote.is_err() {
-            fail(ota::Error::Write);
+            fail_gen(g, ota::Error::Write);
             return Outcome::Stop;
         }
         yield_now().await;
@@ -388,6 +486,12 @@ pub async fn rx_task(mut ep: EpOut) -> ! {
         let Ok(n) = ep.read(&mut pkt).await else {
             continue; // bus reset: the host starts over
         };
+        STATE.lock(|o| {
+            let mut o = o.borrow_mut();
+            if o.state == State::Ready {
+                o.touch(now_ms()); // the host is still sending
+            }
+        });
         let g = GEN.load(Ordering::SeqCst);
         if g != seen {
             seen = g; // a new update: what was collected belongs to the old one

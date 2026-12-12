@@ -389,3 +389,8 @@ uint32_t dm_target_nrf52_app(uint32_t word0, uint32_t sd_magic, uint32_t sd_size
     }
     return sd_size >= 0x1000u && sd_size < 0x100000u ? sd_size : 0;
 }
+
+bool dm_target_pins_unreadable(bool have_pins, bool probed, bool swd, const char *chip)
+{
+    return !have_pins && probed && !(swd && chip && strncmp(chip, "nRF52840", 8) == 0);
+}

@@ -39,6 +39,19 @@ void dm_nrfpins_decode(const uint32_t *vals, dm_nrf_pin_t out[DM_NRF_PINS]);
  * the length written (truncated to cap - 1). */
 size_t dm_nrfpins_text(const dm_nrf_pin_t pins[DM_NRF_PINS], char *out, size_t cap);
 
+/* What the Board pins view shows for D`d` (0..10): the name, the level ("H" / "L" / "-"), the role (a PWM
+ * owner as "PWM"). A pin not read yet (NULL) has its name and "-" placeholders and `known` false, so the
+ * view's arrangement is the same before and after the first SWD read and only the values change.
+ * level_state: 1 high, 0 low, -1 unknown. */
+typedef struct {
+    char name[4];
+    char level[2];
+    char role[6];
+    int8_t level_state;
+    bool known;
+} dm_pin_cell_t;
+void dm_nrfpins_cell(int d, const dm_nrf_pin_t *pin, dm_pin_cell_t *out);
+
 #ifdef __cplusplus
 }
 #endif

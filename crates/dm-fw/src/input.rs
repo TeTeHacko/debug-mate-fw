@@ -1,8 +1,8 @@
 //! Inputs — the Rust counterpart of `main/input.c`: the encoder wheel through PCNT (x4 quadrature,
-//! glitch filter) and the BOOT button (GPIO0). Debounce, short / long press and counts → detents
+//! glitch filter) and the BOOT button (GPIO0). Debounce, short / long press and counts → detents (re-synchronised at every rest)
 //! are `dm_core::input` (host-tested). Events go to [`EVENTS`]; EP0 `INPUT` injects into it too.
 
-use dm_core::input::{BtnAction, Button, encoder_steps};
+use dm_core::input::{BtnAction, Button, Encoder};
 use dm_core::ui::Ev;
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::channel::Channel;
@@ -25,8 +25,8 @@ pub static EVENTS: Channel<CriticalSectionRawMutex, Ev, 32> = Channel::new();
 pub struct Hw {
     unit: Unit<'static, 0>,
     button: Input<'static>,
-    _a: Input<'static>,
-    _b: Input<'static>,
+    a: Input<'static>,
+    b: Input<'static>,
 }
 
 impl Hw {
@@ -60,12 +60,7 @@ impl Hw {
         ch_b.set_ctrl_mode(CtrlMode::Reverse, CtrlMode::Keep);
         unit.resume();
         let button = Input::new(boot, InputConfig::default());
-        Self {
-            unit,
-            button,
-            _a: a,
-            _b: b,
-        }
+        Self { unit, button, a, b }
     }
 }
 
@@ -79,7 +74,7 @@ pub fn inject(ev: Ev) -> bool {
 pub async fn task(hw: Hw) -> ! {
     let mut btn = Button::new();
     let mut last = hw.unit.value();
-    let mut accum = 0i32;
+    let mut enc = Encoder::new();
     loop {
         let now = hw.unit.value();
         let mut delta = i32::from(now) - i32::from(last);
@@ -90,20 +85,29 @@ pub async fn task(hw: Hw) -> ! {
             delta += lim;
         }
         last = now;
-        let mut steps = encoder_steps(&mut accum, delta);
+        let now_ms = Instant::now().as_millis() as u32;
+        // the raw pin levels tell when the wheel rests: every detent re-synchronises the decoder
+        let pins = u8::from(hw.a.is_high()) | (u8::from(hw.b.is_high()) << 1);
+        let mut steps = enc.update(delta, pins, now_ms);
         if INVERT {
             steps = -steps;
         }
-        for _ in 0..steps.unsigned_abs() {
-            let _ = EVENTS.try_send(if steps > 0 { Ev::Cw } else { Ev::Ccw });
+        // a dimmed screen is only woken by the first input: it does not act
+        if steps != 0 && !crate::ui::local_input() {
+            for _ in 0..steps.unsigned_abs() {
+                let _ = EVENTS.try_send(if steps > 0 { Ev::Cw } else { Ev::Ccw });
+            }
         }
-        let now_ms = Instant::now().as_millis() as u32;
         match btn.update(hw.button.is_low(), now_ms) {
             BtnAction::Short => {
-                let _ = EVENTS.try_send(Ev::Click);
+                if !crate::ui::local_input() {
+                    let _ = EVENTS.try_send(Ev::Click);
+                }
             }
             BtnAction::Long => {
-                let _ = EVENTS.try_send(Ev::Long);
+                if !crate::ui::local_input() {
+                    let _ = EVENTS.try_send(Ev::Long);
+                }
             }
             BtnAction::None => {}
         }

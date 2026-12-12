@@ -23,6 +23,7 @@
  */
 #include "power.h"
 
+#include <stdatomic.h>
 #include <string.h>
 
 #include "board.h"
@@ -63,7 +64,8 @@ static volatile dm_comp_mode_t s_comp_mode = DM_COMP_DEFAULT;
 static dm_calib_t s_calib;
 static power_snapshot_t s_snap;
 static SemaphoreHandle_t s_lock;
-static volatile bool s_reset_req;
+static atomic_bool s_reset_req;
+static atomic_bool s_stop_req; /* the statistics window is stopped (power_stop_stats); a reset clears it */
 
 static TaskHandle_t s_task;
 static volatile uint32_t s_alerts;
@@ -192,9 +194,15 @@ static void sampler_task(void *arg)
         blanked += was_blanked;
         double v = dm_stock_load_voltage_V((float)bus_uV, shunt_mV);
 
-        if (s_reset_req) {
+        if (atomic_exchange(&s_reset_req, false)) {
             dm_stats_reset(&stats);
-            s_reset_req = false;
+        }
+        if (atomic_load(&s_stop_req) && !stats.stopped) {
+            dm_stats_stop(&stats);
+            /* the frozen numbers are on the display at once, not with the next 200 ms window */
+            xSemaphoreTake(s_lock, portMAX_DELAY);
+            s_snap.stats = stats;
+            xSemaphoreGive(s_lock);
         }
         dm_stats_add(&stats, i, v * i, t);
 
@@ -289,7 +297,19 @@ void power_get(power_snapshot_t *out)
 
 void power_reset_stats(void)
 {
-    s_reset_req = true;
+    /* the order matters: the sampler sees the reset only after the stop is gone */
+    atomic_store(&s_stop_req, false);
+    atomic_store(&s_reset_req, true);
+}
+
+void power_stop_stats(void)
+{
+    atomic_store(&s_stop_req, true);
+}
+
+bool power_stats_stopped(void)
+{
+    return atomic_load(&s_stop_req);
 }
 
 size_t power_chart_copy(int tb, dm_chart_col_t *out, size_t max)

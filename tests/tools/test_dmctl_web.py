@@ -23,6 +23,23 @@ import usb.core
 from test_dmctl import ROOT, FakeMate, dmctl
 
 
+class LaMate(FakeMate):
+    """A logic analyzer that records how it was armed (wValue 1)."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.armed: list[int] = []
+
+    def ctrl_transfer(self, req_type, req, w_value=0, w_index=0, data=None):
+        if req != dmctl.LA:
+            return super().ctrl_transfer(req_type, req, w_value, w_index, data)
+        if w_value == 1:
+            self.armed.append(w_index & 0xFF)
+        return struct.pack(
+            dmctl.LA_FMT, 1 if self.armed else 0, 0, 0, 0, 4_000_000, 16384, 1 << 20
+        )
+
+
 class Gone(FakeMate):
     """A Mate that was unplugged / reflashed: every request fails like libusb does."""
 
@@ -30,7 +47,7 @@ class Gone(FakeMate):
         raise usb.core.USBError("No such device", errno=19)
 
 
-class WebServer(unittest.TestCase):
+class WebBase(unittest.TestCase):
     def setUp(self) -> None:
         self.devices: list[FakeMate | None] = []  # what connect() returns, in order
         self.connects = 0
@@ -48,12 +65,28 @@ class WebServer(unittest.TestCase):
         self.srv.server_close()
 
     def get(self, path: str, data: bytes | None = None) -> tuple[int, bytes]:
-        try:
-            with urllib.request.urlopen(self.base + path, data=data, timeout=5) as r:
-                return r.status, r.read()
-        except urllib.error.HTTPError as e:
-            return e.code, e.read()
+        """A request the page itself sends: a POST (data given) carries Origin + X-Dmctl."""
+        headers = {"Origin": self.base, "X-Dmctl": "1"} if data is not None else {}
+        return self.request(path, data, headers)[:2]
 
+    def request(
+        self,
+        path: str,
+        data: bytes | None = None,
+        headers: dict[str, str] | None = None,
+        method: str | None = None,
+    ) -> tuple[int, bytes, dict[str, str]]:
+        req = urllib.request.Request(
+            self.base + path, data=data, headers=headers or {}, method=method
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=5) as r:
+                return r.status, r.read(), dict(r.headers)
+        except urllib.error.HTTPError as e:
+            return e.code, e.read(), dict(e.headers)
+
+
+class WebServer(WebBase):
     def test_page_and_api(self) -> None:
         code, body = self.get("/")
         self.assertEqual(code, 200)
@@ -63,6 +96,19 @@ class WebServer(unittest.TestCase):
         self.assertEqual(json.loads(body)["uart"]["baud"], 115200)
         self.assertEqual(self.get("/nope")[0], 404)
         self.assertEqual(self.get("/api/nope")[0], 404)
+
+    def test_la_arming_is_a_post(self) -> None:
+        mate = LaMate()
+        self.devices = [mate]
+        self.assertEqual(self.get("/api/la")[0], 200)
+        self.assertEqual(self.get("/api/la?arm=now&ms=1")[0], 200)  # a GET only reads
+        self.assertEqual(mate.armed, [])
+        code, body = self.get("/api/la?arm=now&ms=1", b"")
+        self.assertEqual(code, 200)
+        self.assertEqual(json.loads(body)["state"], "armed")
+        self.assertEqual(mate.armed, [dmctl.LA_TRIGGERS.index("now")])
+        self.assertEqual(self.get("/api/la?arm=nope", b"")[0], 400)
+        self.assertEqual(self.get("/api/la", b"")[0], 400, "arm is required")
 
     def test_mate_missing_then_appears(self) -> None:
         self.devices = [None]
@@ -96,6 +142,12 @@ class WebServer(unittest.TestCase):
             "comp=maybe",
             "eol=crcr",
             "pullups=2",
+            "saver=7",
+            "saver=0",
+            "backleds=2",
+            "rotation=90",
+            "boot=never",
+            "wake=0",
         ):
             self.assertEqual(self.get("/api/set?" + query, data=b"")[0], 400, query)
         self.assertEqual(self.get("/api/uart?eol=nope", data=b"x")[0], 400)
@@ -122,6 +174,39 @@ class WebServer(unittest.TestCase):
             ],
         )
 
+    def test_backlight_reply_is_the_applied_value(self) -> None:
+        mate = FakeMate()
+        self.devices = [mate]
+        code, body = self.get("/api/set?backlight=42", data=b"")
+        self.assertEqual(code, 200)
+        self.assertIn(b"backlight=40", body)
+        code, body = self.get("/api/set?reset=1", data=b"")
+        self.assertNotIn(b"backlight", body)
+
+    def test_web_page_backlight_steps_of_five(self) -> None:
+        page = (ROOT / "tools" / "web" / "index.html").read_text()
+        self.assertRegex(page, r'id="bl"[^>]*step="5"')
+        self.assertIn("backlight=(", page, "the slider shows the applied value")
+
+    def test_prefs(self) -> None:
+        mate = FakeMate()
+        self.devices = [mate]
+        self.assertEqual(self.get("/api/set?saver=30", data=b"")[0], 200)
+        self.assertEqual(mate.prefs_req[-1], (0xFF1E, 0))
+        self.assertEqual(self.get("/api/set?saver=off&backleds=0", data=b"")[0], 200)
+        self.assertEqual(mate.prefs_req[-1], (0x0000, 0))
+        self.assertEqual(self.get("/api/set?wake=1", data=b"")[0], 200)
+        self.assertEqual(mate.prefs_req[-1], (0xFFFF, 1))
+        self.assertEqual(self.get("/api/set?rotation=180", data=b"")[0], 200)
+        self.assertEqual(mate.prefs_req[-1], (0xFFFF, 0x0200))
+        self.assertEqual(self.get("/api/set?boot=last", data=b"")[0], 200)
+        self.assertEqual(mate.prefs_req[-1], (0xFFFF, 0x4000))
+        st = json.loads(self.get("/api/status")[1])
+        self.assertEqual(
+            (st["saver"], st["back_leds"], st["dimmed"], st["rotation"], st["boot"]),
+            (0, False, False, 180, "last"),
+        )
+
     def test_body_too_large(self) -> None:
         import http.client
 
@@ -131,6 +216,8 @@ class WebServer(unittest.TestCase):
             "127.0.0.1", self.srv.server_address[1], timeout=5
         )
         conn.putrequest("POST", "/api/uart")
+        conn.putheader("Origin", self.base)
+        conn.putheader("X-Dmctl", "1")
         conn.putheader("Content-Length", str(dmctl.WEB_BODY_MAX + 1))
         conn.endheaders()
         r = conn.getresponse()
@@ -258,7 +345,8 @@ class DisplayApi(unittest.TestCase):
         self.srv.shutdown()
         self.srv.server_close()
 
-    get = WebServer.get
+    get = WebBase.get
+    request = WebBase.request
 
     def post(self, path: str) -> tuple[int, bytes]:
         return self.get(path, b"")
@@ -478,6 +566,101 @@ class Cli(unittest.TestCase):
         ):
             self.assertEqual(dmctl.main(), 0)
         self.assertTrue(run.call_args[0][0][0].endswith("dmtui.py"))
+
+
+class WebOrigin(WebBase):
+    """DNS rebinding / cross-site requests: Host and Origin checks, the custom header, no CORS."""
+
+    post_path = "/api/set?backlight=42"
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.port = self.srv.server_address[1]
+
+    def no_cors(self, headers: dict[str, str]) -> None:
+        self.assertEqual(
+            [k for k in headers if k.lower().startswith("access-control")], []
+        )
+
+    def test_own_page_requests_work(self) -> None:
+        for host in (f"127.0.0.1:{self.port}", f"localhost:{self.port}"):
+            self.assertEqual(self.request("/", headers={"Host": host})[0], 200, host)
+            self.assertEqual(
+                self.request("/api/status", headers={"Host": host})[0], 200
+            )
+            h = {"Host": host, "Origin": f"http://{host}", "X-Dmctl": "1"}
+            code, _, hdrs = self.request(self.post_path, b"", h)
+            self.assertEqual(code, 200, host)
+            self.no_cors(hdrs)
+
+    def test_wrong_host_refused_everywhere(self) -> None:
+        for host in (
+            "evil.example",
+            f"evil.example:{self.port}",
+            f"127.0.0.1:{self.port + 1}",
+            "127.0.0.1",
+            f"127.0.0.1.evil.example:{self.port}",
+            f"[::1]:{self.port}",
+            "",
+        ):
+            for path in ("/", "/api/status", "/api/display/state"):
+                code, _, hdrs = self.request(path, headers={"Host": host})
+                self.assertEqual(code, 403, f"GET {path} Host={host!r}")
+                self.no_cors(hdrs)
+            h = {"Host": host, "Origin": f"http://{host}", "X-Dmctl": "1"}
+            self.assertEqual(self.request(self.post_path, b"", h)[0], 403, host)
+        self.assertEqual(self.connects, 0, "the device was never opened")
+
+    def test_post_needs_own_origin(self) -> None:
+        for origin in (
+            "http://evil.example",
+            f"http://evil.example:{self.port}",
+            "null",
+            f"https://127.0.0.1:{self.port}",
+            f"http://127.0.0.1:{self.port + 1}",
+            f"http://localhost:{self.port}",  # not the Host this request used
+            "",
+        ):
+            h = {"Origin": origin, "X-Dmctl": "1"}
+            code, _, hdrs = self.request(self.post_path, b"", h)
+            self.assertEqual(code, 403, origin)
+            self.no_cors(hdrs)
+        # no Origin at all (curl, a stripped request)
+        self.assertEqual(self.request(self.post_path, b"", {"X-Dmctl": "1"})[0], 403)
+        self.assertEqual(self.connects, 0, "the device was never opened")
+
+    def test_post_needs_custom_header(self) -> None:
+        self.assertEqual(
+            self.request(self.post_path, b"", {"Origin": self.base})[0], 403
+        )
+        h = {"Origin": self.base, "X-Dmctl": "0"}
+        self.assertEqual(self.request(self.post_path, b"", h)[0], 403)
+
+    def test_every_post_endpoint_is_checked(self) -> None:
+        for path in (
+            "/api/set?backlight=42",
+            "/api/uart?eol=lf",
+            "/api/update",
+            "/api/la?arm=now",
+            "/api/display/start",
+            "/api/nope",
+        ):
+            h = {"Origin": "http://evil.example", "X-Dmctl": "1"}
+            self.assertEqual(self.request(path, b"x", h)[0], 403, path)
+
+    def test_no_preflight_answer(self) -> None:
+        h = {"Origin": "http://evil.example", "Access-Control-Request-Method": "POST"}
+        code, _, hdrs = self.request(self.post_path, headers=h, method="OPTIONS")
+        self.assertGreaterEqual(code, 400)
+        self.no_cors(hdrs)
+
+    def test_page_posts_carry_the_header(self) -> None:
+        page = (ROOT / "tools/web/index.html").read_text()
+        self.assertEqual(
+            len(re.findall(r'method: "POST"', page)), 1
+        )  # the shared POST options
+        self.assertIn('headers: {"X-Dmctl": "1"}', page)
+        self.assertNotIn("get(`/api/la?arm", page)
 
 
 if __name__ == "__main__":

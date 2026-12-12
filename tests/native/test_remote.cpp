@@ -52,13 +52,14 @@ static void test_baud()
 
 static void test_sampler_layout()
 {
-    dm_sampler_status_t s = {5000, 4998, 3, 7, 14, 0.0071f, 0.052f, 123456, 9};
+    dm_sampler_status_t s = {5000, 4998, 3, 7, 14, 0.0071f, 0.052f, 123456, 9, 321, 654321};
     uint8_t b[DM_SAMPLER_STATUS_SIZE + 2];
     std::memset(b, 0xAA, sizeof b);
     dm_sampler_status_pack(&s, b);
     CHECK(u32(b) == 5000 && u32(b + 4) == 4998 && u32(b + 8) == 3 && u32(b + 12) == 7 && u32(b + 16) == 14, "u32");
     CHECK(f32(b + 20) == 0.0071f && f32(b + 24) == 0.052f, "f32");
     CHECK(u32(b + 28) == 123456 && u32(b + 32) == 9, "stream counters");
+    CHECK(u32(b + 36) == 321 && u32(b + 40) == 654321, "lcd counters");
     CHECK(b[DM_SAMPLER_STATUS_SIZE] == 0xAA, "size %d", DM_SAMPLER_STATUS_SIZE);
 }
 

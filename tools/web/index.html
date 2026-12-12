@@ -95,7 +95,15 @@ input[type=range]{accent-color:var(--power);flex:1;min-width:120px}
   </section>
   <section id="s-settings">
     <h2>Settings</h2>
-    <div class="row"><label for="bl">Backlight</label><input type="range" id="bl" min="5" max="100"><span id="blv"></span></div>
+    <div class="row"><label for="bl">Backlight</label><input type="range" id="bl" min="5" max="100" step="5"><span id="blv"></span></div>
+    <div class="row"><label for="saver">Screen saver</label>
+      <select id="saver" title="dim the backlight after this long without a touch on the Mate (remote requests do not count)"><option value="off">never</option><option>1</option><option>5</option><option>10</option><option>30</option></select><span class="dim">min</span>
+      <span id="dimmed" class="dim" hidden>dimmed</span><button id="wake" title="restart the idle timer and brighten the display">Wake</button></div>
+    <div class="row"><label for="backleds">Back LEDs</label><input type="checkbox" id="backleds" title="the baud scale and the line on the back of the Mate (the set rate, the rate the board sends, UART activity)"></div>
+    <div class="row"><label for="rotation">Rotation</label>
+      <select id="rotation" title="turn the display 180 degrees (in the controller; the screenshot stays as it is)"><option value="0">0°</option><option value="180">180°</option></select></div>
+    <div class="row"><label for="boot">Boot screen</label>
+      <select id="boot" title="the page the Mate shows after a start; last = the page it was on"><option value="menu">Menu</option><option value="power">Power</option><option value="port">Port</option><option value="last">Last</option></select></div>
     <div class="row"><label>Current conversion</label>
       <button data-c="stock">stock compensation</button><button data-c="raw">raw INA228</button></div>
     <div class="row"><label>Firmware</label><span id="fwv">…</span><button id="fwup" hidden></button><button id="fwcheck" title="ask GitHub for the latest release">Check</button></div>
@@ -185,6 +193,8 @@ function dur(s) {
   const h = Math.floor(s / 3600), m = Math.floor(s / 60) % 60, x = s % 60;
   return (h ? h + ":" : "") + String(m).padStart(2, "0") + ":" + String(x).padStart(2, "0");
 }
+/* every POST carries X-Dmctl: the server requires it (with a matching Origin) */
+const POST = {method: "POST", headers: {"X-Dmctl": "1"}};
 async function get(url, type = "json") {
   const c = new AbortController();
   const t = setTimeout(() => c.abort(), 6000);
@@ -194,9 +204,16 @@ async function get(url, type = "json") {
     return type === "json" ? await r.json() : await r.arrayBuffer();
   } finally { clearTimeout(t); }
 }
+async function post(url) {
+  const r = await fetch(url, POST);
+  if (!r.ok) throw new Error(r.status);
+  return r.json();
+}
 async function set(params) {
-  await fetch("/api/set?" + new URLSearchParams(params), {method: "POST"});
+  const r = await fetch("/api/set?" + new URLSearchParams(params), POST);
+  const text = await r.text();
   pollStatus();
+  return text;
 }
 
 
@@ -278,10 +295,10 @@ async function laCapture() {
   try {
     /* run: short captures (20 ms unless shorter is chosen), an edge or after 0.3 s anyway */
     const ms = run ? Math.min(+$("lams").value || 20, 20) : $("lams").value;
-    let st = await get(`/api/la?arm=${$("latrig").value}&ms=${ms}`);
+    let st = await post(`/api/la?arm=${$("latrig").value}&ms=${ms}`);
     for (let k = 0; k < 120 && st.state !== "done"; k++) {
       await new Promise(r => setTimeout(r, 100));
-      if (run && k === 3 && st.state === "armed") st = await get(`/api/la?arm=now&ms=${ms}`);
+      if (run && k === 3 && st.state === "armed") st = await post(`/api/la?arm=now&ms=${ms}`);
       else st = await get("/api/la");
     }
     if (st.state !== "done") { $("lainfo").textContent = "nothing captured (no trigger in 12 s)"; return; }
@@ -389,6 +406,14 @@ function renderStatus(s) {
   $("abres").textContent = u.autobaud === 1 ? "measuring…" : u.autobaud === 2 ? `measured ~${u.autobaud_measured} Bd` : u.autobaud === 3 ? "no rate found (traffic?)" : "";
   const bl = $("bl");
   if (document.activeElement !== bl) { bl.value = s.backlight; $("blv").textContent = s.backlight + " %"; }
+  for (const id of ["saver", "backleds", "wake", "rotation", "boot"]) $(id).closest(".row").hidden = s.saver === undefined; /* an older firmware */
+  if (s.saver !== undefined) {
+    if (document.activeElement !== $("saver")) $("saver").value = s.saver ? String(s.saver) : "off";
+    if (document.activeElement !== $("backleds")) $("backleds").checked = s.back_leds;
+    if (document.activeElement !== $("boot") && s.boot !== undefined) $("boot").value = s.boot;
+    if (document.activeElement !== $("rotation") && s.rotation !== undefined) $("rotation").value = String(s.rotation);
+    $("dimmed").hidden = !s.dimmed;
+  }
   document.querySelectorAll("button[data-c]").forEach(e => e.classList.toggle("sel", (e.dataset.c === "raw") === s.raw));
   $("dev").textContent = `served over USB by dmctl web · free internal RAM ${Math.round(s.heap_internal / 1024)} KB · last reset: ${s.last_reset}${s.coredump === "ok" || s.coredump === "corrupt" ? " · a crash core dump is stored: dmctl coredump" : ""}`;
 }
@@ -563,7 +588,7 @@ $("console").onsubmit = async ev => {
   $("cmd").value = "";
   $("follow").checked = true;
   try {
-    await fetch("/api/uart?eol=" + $("eol").value, {method: "POST", body: v});
+    await fetch("/api/uart?eol=" + $("eol").value, {...POST, body: v});
   } catch (err) {}
   setTimeout(pollLog, 150); /* show the echo / answer quickly */
 };
@@ -607,7 +632,7 @@ for (let i = 1; i <= 12; i++) HIDKEYS["F" + i] = 0x39 + i;
 const NOPREVENT = new Set(["Tab"]); /* focus must stay leavable; the blur releases it */
 let bdRun = false, bdSeq = -1, bdHeld = new Map(), bdQueue = Promise.resolve(), bdShown = 0, bdT0 = 0, bdLost = 0, bdSize = "";
 function bdPost(path, q) {
-  return fetch("/api/display/" + path + (q ? "?" + new URLSearchParams(q) : ""), {method: "POST"});
+  return fetch("/api/display/" + path + (q ? "?" + new URLSearchParams(q) : ""), POST);
 }
 function bdSend(usage, down) { /* in order, one at a time */
   bdQueue = bdQueue.then(() => bdPost("key", {usage, down: down ? 1 : 0})).catch(() => {});
@@ -794,7 +819,15 @@ $("outlo").onclick = () => set({out: 0});
 document.querySelectorAll("button[data-c]").forEach(e => e.onclick = () => set({comp: e.dataset.c}));
 $("reset").onclick = () => set({reset: 1});
 $("bl").oninput = e => $("blv").textContent = e.target.value + " %";
-$("bl").onchange = e => set({backlight: e.target.value});
+$("bl").onchange = async e => { /* the Mate's reply is the value it applied (steps of 5) */
+  const m = /backlight=(\d+)/.exec(await set({backlight: e.target.value}));
+  if (m) { e.target.value = m[1]; $("blv").textContent = m[1] + " %"; }
+};
+$("saver").onchange = e => set({saver: e.target.value});
+$("backleds").onchange = e => set({backleds: e.target.checked ? 1 : 0});
+$("boot").onchange = e => set({boot: e.target.value});
+$("rotation").onchange = e => set({rotation: e.target.value});
+$("wake").onclick = () => set({wake: 1});
 $("tbs").replaceChildren(...TBS.map(([t, k]) => {
   const b = Object.assign(document.createElement("button"), {textContent: t});
   b.onclick = () => { tb = k; document.querySelectorAll("#tbs button").forEach((x, j) => x.classList.toggle("sel", j === k)); pollChart(); };
@@ -826,7 +859,7 @@ async function fwPoll(check) {
 $("fwcheck").onclick = () => fwPoll(true);
 $("fwup").onclick = async () => {
   $("fwup").disabled = true;
-  const r = await fetch("/api/update", {method: "POST"});
+  const r = await fetch("/api/update", POST);
   if (!r.ok) { $("fwst").hidden = false; $("fwst").textContent = "update failed: " + await r.text(); }
   fwPoll();
 };

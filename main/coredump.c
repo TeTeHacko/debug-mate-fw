@@ -17,6 +17,7 @@
 #include "esp_system.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "usb.h"
 
 static const char *TAG = "coredump";
 
@@ -94,6 +95,7 @@ static void coredump_task(void *arg)
         }
         if (cmd & CMD_CRASH) {
             vTaskDelay(pdMS_TO_TICKS(200)); /* the request's answer gets out first */
+            usb_detach(); /* off the bus before the panic writes its dump: the host sees a clean detach */
             esp_system_abort("crash test (dmctl coredump --crash-test)");
         }
     }

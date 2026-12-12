@@ -1,5 +1,5 @@
 //! Port of `test_button()` / `test_encoder()` in `tests/native/test_ui.cpp`.
-use dm_core::input::{BtnAction, Button, encoder_steps};
+use dm_core::input::{BtnAction, Button, Encoder, encoder_steps};
 
 /// Simulates holding the button, sampling every 5 ms.
 #[derive(Default)]
@@ -90,4 +90,88 @@ fn encoder() {
     assert_eq!(encoder_steps(&mut acc, 2), 0);
     assert_eq!(encoder_steps(&mut acc, -2), 0);
     assert_eq!(acc, 0, "jitter in place");
+}
+
+/// Feeds `(delta, pins)` samples every 5 ms and sums the steps; the trailing quiet time lets a rest happen.
+fn run(enc: &mut Encoder, t: &mut u32, samples: &[(i32, u8)]) -> i32 {
+    let mut steps = 0;
+    for &(d, p) in samples {
+        *t += 5;
+        steps += enc.update(d, p, *t);
+    }
+    steps
+}
+
+/// 30 ms of an unchanged state.
+const REST: [(i32, u8); 6] = [(0, 0); 6];
+
+#[test]
+fn encoder_clean_detents() {
+    let (mut e, mut t) = (Encoder::new(), 0);
+    // four counts through the pin states 1, 3, 2, 0, then rest
+    assert_eq!(run(&mut e, &mut t, &[(1, 1), (1, 3), (1, 2), (1, 0)]), 1);
+    assert_eq!(run(&mut e, &mut t, &REST), 0);
+    assert_eq!(
+        run(&mut e, &mut t, &[(-1, 2), (-1, 3), (-1, 1), (-1, 0)]),
+        -1
+    );
+    assert_eq!(run(&mut e, &mut t, &REST), 0);
+}
+
+#[test]
+fn encoder_bounce_at_a_detent_is_nothing() {
+    let (mut e, mut t) = (Encoder::new(), 0);
+    run(&mut e, &mut t, &REST);
+    for d in [1, -1] {
+        assert_eq!(run(&mut e, &mut t, &[(d, 1), (-d, 0)]), 0);
+        assert_eq!(run(&mut e, &mut t, &REST), 0);
+    }
+    // a half-turn wobble that returns: +1 only, then at rest nothing more
+    assert_eq!(run(&mut e, &mut t, &[(1, 1)]), 0);
+    assert_eq!(run(&mut e, &mut t, &[(-1, 0)]), 0);
+    assert_eq!(run(&mut e, &mut t, &REST), 0);
+}
+
+#[test]
+fn encoder_three_count_detent_is_one_step() {
+    let (mut e, mut t) = (Encoder::new(), 0);
+    assert_eq!(run(&mut e, &mut t, &[(1, 1), (1, 3), (1, 2)]), 0);
+    assert_eq!(run(&mut e, &mut t, &[(0, 2); 6]), 1, "rest completes it");
+    // and the remainder is gone: the next full detent is exactly one step
+    assert_eq!(run(&mut e, &mut t, &[(1, 3), (1, 1), (1, 0), (1, 2)]), 1);
+    assert_eq!(run(&mut e, &mut t, &[(0, 2); 6]), 0);
+}
+
+#[test]
+fn encoder_split_across_a_rest_is_one_step() {
+    let (mut e, mut t) = (Encoder::new(), 0);
+    assert_eq!(run(&mut e, &mut t, &[(1, 1), (1, 3)]), 0);
+    assert_eq!(run(&mut e, &mut t, &[(0, 3); 6]), 1);
+    assert_eq!(run(&mut e, &mut t, &[(1, 2), (1, 0)]), 0);
+    assert_eq!(run(&mut e, &mut t, &REST), 1);
+}
+
+#[test]
+fn encoder_fast_spin_and_reversal() {
+    let (mut e, mut t) = (Encoder::new(), 0);
+    // 5 detents in one burst, wheel never rests: a step per 4 counts
+    let burst: Vec<(i32, u8)> = (0..20).map(|i| (1, (i % 4) as u8)).collect();
+    assert_eq!(run(&mut e, &mut t, &burst), 5);
+    assert_eq!(run(&mut e, &mut t, &REST), 0);
+    // reversal mid-detent: +2 then -2 nets nothing
+    assert_eq!(run(&mut e, &mut t, &[(1, 1), (1, 3), (-1, 1), (-1, 0)]), 0);
+    assert_eq!(run(&mut e, &mut t, &REST), 0);
+    // reversal then full detent back
+    assert_eq!(
+        run(&mut e, &mut t, &[(-1, 2), (-1, 3), (-1, 1), (-1, 0)]),
+        -1
+    );
+}
+
+#[test]
+fn encoder_learns_any_rest_state() {
+    let (mut e, mut t) = (Encoder::new(), 0);
+    // resting in state 3 (a detent between pin transitions) works the same
+    assert_eq!(run(&mut e, &mut t, &[(1, 2), (1, 0), (1, 1), (1, 3)]), 1);
+    assert_eq!(run(&mut e, &mut t, &[(0, 3); 6]), 0);
 }

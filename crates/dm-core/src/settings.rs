@@ -40,7 +40,24 @@ pub struct Settings {
     pub pullups: bool,
     /// The display's calibrated corner radius, px (C: NVS key `corner_r`).
     pub corner_r: u8,
+    /// Idle minutes before the screen dims: one of [`crate::saver::MINUTES`], 0 = never.
+    pub saver_min: u8,
+    /// The LEDs on the back (the baud scale and the line) are on.
+    pub back_leds: bool,
+    /// The display's rotation: 0 = normal, 1 = 180° (C: NVS key `rot`).
+    pub rotation: u8,
+    /// What the Mate shows after the splash: 0 menu, 1 power, 2 port, 3 the last page (C: NVS key
+    /// `boot`).
+    pub boot_screen: u8,
+    /// The page shown when this was last saved (only kept while `boot_screen` is "last"): 0 menu,
+    /// 1 power, 2 port, 3 board (C: NVS key `lastpg`).
+    pub last_page: u8,
 }
+
+/// Values of [`Settings::boot_screen`].
+pub const BOOT_SCREENS: usize = 4;
+/// Values of [`Settings::last_page`].
+pub const LAST_PAGES: usize = 4;
 
 impl Default for Settings {
     /// Port of `dm_settings_defaults()`: Grove (a target XIAO often uses D6/D7 for I²C), 9600 Bd
@@ -55,6 +72,11 @@ impl Default for Settings {
             i2c_role: I2cRole::Master as u8,
             pullups: false,
             corner_r: CORNER_R_DEFAULT,
+            saver_min: crate::saver::DEFAULT_MINUTES,
+            back_leds: true,
+            rotation: 0,
+            boot_screen: 0,
+            last_page: 0,
         }
     }
 }
@@ -62,11 +84,13 @@ impl Default for Settings {
 /// Format version of the stored record (the first byte of [`Settings::to_bytes`]).
 pub const FORMAT_VERSION: u8 = 1;
 /// Size of the stored record, bytes.
-pub const RECORD_SIZE: usize = 12;
-/// A record from before `corner_r` (read with the default radius).
+pub const RECORD_SIZE: usize = 17;
+/// A record from before `corner_r` (read with the default radius), and without the fields after
+/// it: `corner_r`, `saver_min`, `back_leds`, `rotation`, `boot_screen`, `last_page` are each optional at the end of a stored
+/// record.
 const RECORD_SIZE_V1_SHORT: usize = 11;
 /// The display's corner radius without a calibration (`DISP_CORNER_R`).
-pub const CORNER_R_DEFAULT: u8 = 80;
+pub const CORNER_R_DEFAULT: u8 = 64;
 /// Largest corner radius the calibration offers (`CORNER_MAX`).
 pub const CORNER_R_MAX: u8 = 120;
 
@@ -76,8 +100,9 @@ impl Settings {
     /// is there (nothing to take over). Not sanitized yet ([`Settings::sanitize`]).
     #[must_use]
     pub fn from_c_nvs(nvs: &[u8]) -> Option<Self> {
-        const KEYS: [&str; 8] = [
-            "grove", "baud", "pview", "bl", "pmode", "i2crole", "pullup", "corner_r",
+        const KEYS: [&str; 13] = [
+            "grove", "baud", "pview", "bl", "pmode", "i2crole", "pullup", "corner_r", "saver",
+            "backleds", "rot", "boot", "lastpg",
         ];
         let get = |k: &str| crate::nvs::get_i32(nvs, "dm", k);
         if KEYS.iter().all(|k| get(k).is_none()) {
@@ -94,11 +119,16 @@ impl Settings {
             i2c_role: byte("i2crole", d.i2c_role),
             pullups: get("pullup").map_or(d.pullups, |v| v != 0),
             corner_r: byte("corner_r", d.corner_r),
+            saver_min: byte("saver", d.saver_min),
+            back_leds: get("backleds").map_or(d.back_leds, |v| v != 0),
+            rotation: byte("rot", d.rotation),
+            boot_screen: byte("boot", d.boot_screen),
+            last_page: byte("lastpg", d.last_page),
         })
     }
 
     /// The stored record: version, grove, baud (u32 LE), power view, backlight, port mode, I²C
-    /// role, pull-ups, corner radius.
+    /// role, pull-ups, corner radius, screen saver minutes, back LEDs, rotation, boot screen, last page.
     #[must_use]
     pub fn to_bytes(&self) -> [u8; RECORD_SIZE] {
         let b = self.baud.to_le_bytes();
@@ -115,14 +145,26 @@ impl Settings {
             self.i2c_role,
             u8::from(self.pullups),
             self.corner_r,
+            self.saver_min,
+            u8::from(self.back_leds),
+            self.rotation,
+            self.boot_screen,
+            self.last_page,
         ]
     }
 
     /// Reads a record; `None` for a wrong version or a short record (longer = a newer writer's
-    /// extra fields, ignored). Values are not range-checked: call [`Settings::sanitize`].
+    /// extra fields, ignored; a record from before the last fields reads them at their defaults).
+    /// Values are not range-checked: call [`Settings::sanitize`].
     #[must_use]
     pub fn from_bytes(b: &[u8]) -> Option<Self> {
-        let corner_r = b.get(RECORD_SIZE - 1).copied().unwrap_or(CORNER_R_DEFAULT);
+        let d = Self::default();
+        let corner_r = b.get(11).copied().unwrap_or(d.corner_r);
+        let saver_min = b.get(12).copied().unwrap_or(d.saver_min);
+        let back_leds = b.get(13).map_or(d.back_leds, |&v| v != 0);
+        let rotation = b.get(14).copied().unwrap_or(d.rotation);
+        let boot_screen = b.get(15).copied().unwrap_or(d.boot_screen);
+        let last_page = b.get(16).copied().unwrap_or(d.last_page);
         let b = b.get(..RECORD_SIZE_V1_SHORT)?;
         if b[0] != FORMAT_VERSION {
             return None;
@@ -136,6 +178,11 @@ impl Settings {
             i2c_role: b[9],
             pullups: b[10] != 0,
             corner_r,
+            saver_min,
+            back_leds,
+            rotation,
+            boot_screen,
+            last_page,
         })
     }
 
@@ -157,9 +204,28 @@ impl Settings {
         if !(BACKLIGHT_MIN..=BACKLIGHT_MAX).contains(&self.backlight) {
             self.backlight = d.backlight;
             fixed = true;
+        } else if self.backlight != backlight_round(u16::from(self.backlight)) {
+            self.backlight = backlight_round(u16::from(self.backlight)); // an older remote value
+            fixed = true;
         }
         if self.corner_r == 0 || self.corner_r > CORNER_R_MAX {
             self.corner_r = d.corner_r;
+            fixed = true;
+        }
+        if !crate::saver::valid(self.saver_min) {
+            self.saver_min = d.saver_min;
+            fixed = true;
+        }
+        if self.rotation > 1 {
+            self.rotation = d.rotation;
+            fixed = true;
+        }
+        if usize::from(self.boot_screen) >= BOOT_SCREENS {
+            self.boot_screen = d.boot_screen;
+            fixed = true;
+        }
+        if usize::from(self.last_page) >= LAST_PAGES {
+            self.last_page = d.last_page;
             fixed = true;
         }
         if usize::from(self.port_mode) >= PORT_MODES || usize::from(self.i2c_role) >= I2C_ROLES {
@@ -243,4 +309,18 @@ pub fn backlight_duty(percent: u32, max_duty: u32) -> u32 {
     let p = u64::from(percent.clamp(u32::from(BACKLIGHT_MIN), u32::from(BACKLIGHT_MAX)));
     let d = (u64::from(max_duty) * p * p + 5000) / 10000;
     if d == 0 { 1 } else { d as u32 }
+}
+
+/// The step of the backlight setting, % — the Settings row moves in it and every other source
+/// (`dmctl backlight`, the Web UI) is rounded to it.
+pub const BACKLIGHT_STEP: u8 = 5;
+
+/// A requested backlight, %, as it is applied and stored: the nearest multiple of
+/// [`BACKLIGHT_STEP`] (halfway up), at least [`BACKLIGHT_MIN`] and at most [`BACKLIGHT_MAX`].
+/// A remote `42` gives `40`, `43` gives `45`, `0` gives the minimum, `250` the maximum.
+#[must_use]
+pub fn backlight_round(percent: u16) -> u8 {
+    let step = u16::from(BACKLIGHT_STEP);
+    let r = (percent.saturating_add(step / 2) / step).saturating_mul(step);
+    r.clamp(u16::from(BACKLIGHT_MIN), u16::from(BACKLIGHT_MAX)) as u8
 }

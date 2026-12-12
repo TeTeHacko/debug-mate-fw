@@ -8,8 +8,16 @@ void dm_stats_reset(dm_stats_t *s)
     *s = (dm_stats_t){0};
 }
 
+void dm_stats_stop(dm_stats_t *s)
+{
+    s->stopped = true;
+}
+
 void dm_stats_add(dm_stats_t *s, double current_A, double power_W, uint64_t now_us)
 {
+    if (s->stopped) {
+        return;
+    }
     if (!s->started) {
         s->started = true;
         s->start_us = s->last_us = now_us;
@@ -34,6 +42,9 @@ void dm_stats_add(dm_stats_t *s, double current_A, double power_W, uint64_t now_
 
 uint32_t dm_stats_elapsed_s(const dm_stats_t *s, uint64_t now_us)
 {
+    if (s->started && s->stopped) {
+        return (uint32_t)((s->last_us - s->start_us) / 1000000u);
+    }
     return s->started ? (uint32_t)((now_us - s->start_us) / 1000000u) : 0;
 }
 
@@ -43,6 +54,24 @@ double dm_stats_mean_A(const dm_stats_t *s)
         return 0;
     }
     return s->charge_Ah * 3600.0 / ((double)(s->last_us - s->start_us) / 1e6);
+}
+
+void dm_hold_engage(dm_hold_t *h, const dm_readout_t *shown)
+{
+    h->copy = *shown;
+    h->have = true;
+}
+
+dm_readout_t dm_hold_apply(dm_hold_t *h, bool held, const dm_readout_t *live)
+{
+    if (!held) {
+        h->have = false;
+        return *live;
+    }
+    if (!h->have) {
+        dm_hold_engage(h, live);
+    }
+    return h->copy;
 }
 
 double dm_stock_average_current(const double *current_A, size_t n)

@@ -12,7 +12,7 @@ udev rule of OpenOCD (product "*CMSIS-DAP*" → uaccess).
     tools/dmctl.py status --watch 1    # repeatedly every 1 s
     tools/dmctl.py target grove|xiao
     tools/dmctl.py baud 115200         # or: baud auto (measure the target's rate, needs traffic)
-    tools/dmctl.py press ccw click     # remote wheel / button (cw ccw click long; long in MENU = corner calibration!)
+    tools/dmctl.py press ccw click     # remote wheel / button (cw ccw click long)
     tools/dmctl.py screenshot [out.png] # the display as PNG (screen + corner mask)
     tools/dmctl.py comp raw|stock      # current without / with the stock compensation
     tools/dmctl.py log [-n 50] [--ts] [-f]   # UART scrollback from the Mate (timestamps as local time)
@@ -40,7 +40,10 @@ udev rule of OpenOCD (product "*CMSIS-DAP*" → uaccess).
     tools/dmctl.py pins [--watch]      # XIAO nRF52840 pin state over SWD: owner, direction, pull, level
     tools/dmctl.py tui                 # full-screen terminal UI: power, graph, UART log + console
     tools/dmctl.py web [--port 8080]  # the Web UI on http://localhost:8080, served over USB
-    tools/dmctl.py backlight [5-100]   # display backlight in % (saved); without a value prints it
+    tools/dmctl.py backlight [0|5-100] # display backlight in % (saved, steps of 5: 42 gives 40); prints what the Mate applied; 0 = off (not saved)
+    tools/dmctl.py boot [menu|power|port|last]  # the page shown after a start (saved); no value = print
+    tools/dmctl.py rotate [0|180]      # turn the display 180 degrees (saved); no value = print
+    tools/dmctl.py leds [on|off]       # all LEDs under the board / on the baud groups off or on (not saved)
     tools/dmctl.py update [--check] [FILE.zip|FILE.bin]   # firmware update over USB (latest release)
     tools/dmctl.py coredump [-o core.bin] [--elf F] [--erase]  # the last crash: backtrace (+ the dump)
     tools/dmctl.py --serial A1B2C3D4E5F6 status   # a specific unit when there are several
@@ -115,6 +118,13 @@ SCREENSHOT, SCREEN_READ, INPUT, BACKLIGHT, CHART, STATS = (
     0x1C,
     0x1D,
 )
+DARK, DARK_QUERY, DARK_LEDS, DARK_BACKLIGHT = 0x2F, 0xFFFF, 1, 2
+PREFS, PREFS_KEEP = (
+    0x30,
+    0xFF,
+)  # screen saver minutes + back LEDs (wValue low / high byte), wake (wIndex bit 0), rotation (bits 8..9), boot screen (bits 12..14)
+SAVER_MINUTES = (0, 1, 5, 10, 30)  # 0 = never
+BOOT_SCREENS = ("menu", "power", "port", "last")  # DM_REQ_PREFS boot screen, 0..3
 UART_TX, UART_TX_MAX, TARGET_INFO, PINS, PORT = 0x1E, 256, 0x1F, 0x20, 0x21
 PORT_LIVE, I2C, I2C_RESULT, I2C_MAX, IO_OUT, DIAG, EMU = (
     0x22,
@@ -236,7 +246,8 @@ VIEWS = {
     "port": 0xFA,  # the port's live view: the mode's own one
     "log": 0xFA,  # … its log
     "logic": 0xFA,  # … the logic analyzer
-    "settings": 0xF9,  # the port's settings (the number: the selected row, from 0)
+    "settings": 0xF9,  # the Settings page (the number: the selected row of the list, from 0 = the port's first)
+    "prefs": 0xF8,  # the Settings page on its first common row (Backlight, after the port's rows)
     "menu": 0xFF,
     "splash": 0xFE,
 }
@@ -308,6 +319,9 @@ def sampler(dev: usb.core.Device) -> str:
     if len(raw) >= 36:
         frames, dropped = struct.unpack_from("<II", raw, 28)
         out += f"\nstream frames sent {frames}  dropped on device {dropped}"
+    if len(raw) >= 44:
+        flushes, px = struct.unpack_from("<II", raw, 36)
+        out += f"\nlcd {flushes} flushes {px} px"
     return out
 
 
@@ -1173,6 +1187,70 @@ def ota_wait(
         time.sleep(0.002)
 
 
+def dark(dev: Any, value: int) -> int:
+    """DM_REQ_DARK: the flags in effect (bit 0 LEDs off, bit 1 backlight off); value 0xFFFF only reads."""
+    try:
+        return bytes(dev.ctrl_transfer(REQ_IN, DARK, value, 0, 1))[0]
+    except usb.core.USBError:
+        sys.exit(
+            "ERROR: this firmware cannot switch the LEDs or the backlight off: a newer firmware is needed "
+            "(dmctl update)"
+        )
+
+
+def prefs_dict(r: bytes) -> dict:
+    """The "<BBBB" reply of DM_REQ_PREFS: saver minutes, back LEDs, dimmed, rotation (0 / 180 degrees;
+    absent in the older three-byte reply)."""
+    d: dict[str, Any] = {"saver": r[0], "back_leds": bool(r[1]), "dimmed": bool(r[2])}
+    if len(r) > 3:
+        d["rotation"] = 180 if r[3] else 0
+    if len(r) > 4:
+        d["boot"] = BOOT_SCREENS[r[4]] if r[4] < len(BOOT_SCREENS) else "menu"
+    return d
+
+
+def prefs(
+    dev: Any,
+    saver: int | None = None,
+    back_leds: bool | None = None,
+    wake: bool = False,
+    rotation: int | None = None,
+    boot: str | None = None,
+) -> dict:
+    """DM_REQ_PREFS: sets what is given (None = keep) and returns what is in effect now:
+    {"saver": minutes (0 = never), "back_leds": bool, "dimmed": bool, "rotation": 0 | 180,
+    "boot": menu | power | port | last}; the last two are absent on an older firmware."""
+    value = (PREFS_KEEP if back_leds is None else int(back_leds)) << 8 | (
+        PREFS_KEEP if saver is None else saver
+    )
+    index = int(wake) | (0 if rotation is None else (2 if rotation == 180 else 1) << 8)
+    if boot is not None:
+        index |= (BOOT_SCREENS.index(boot) + 1) << 12
+    try:
+        r = bytes(dev.ctrl_transfer(REQ_IN, PREFS, value, index, 5))
+    except usb.core.USBError:
+        sys.exit(
+            "ERROR: this firmware has no screen saver / back-LED setting: a newer firmware is needed "
+            "(dmctl update)"
+        )
+    return prefs_dict(r)
+
+
+def prefs_status(dev: Any) -> dict:
+    """The same for the status JSON; empty on a firmware without it."""
+    try:
+        r = bytes(dev.ctrl_transfer(REQ_IN, PREFS, 0xFFFF, 0, 5))
+    except usb.core.USBError:
+        return {}
+    return prefs_dict(r)
+
+
+def saver_text(p: dict) -> str:
+    return ("off" if p["saver"] == 0 else f"{p['saver']} min") + (
+        " (dimmed)" if p["dimmed"] else ""
+    )
+
+
 def ota_send(
     call: Callable[[Callable[[Any], Any]], Any],
     img: bytes,
@@ -1477,6 +1555,11 @@ def lock_read_only(cmd: str, args: argparse.Namespace) -> bool:
         "coredump": not get("erase") and not get("crash_test"),
         "update": bool(get("check")),
         "backlight": get("percent") is None,
+        "leds": get("state") is None
+        or (get("state") == "back" and get("value") is None),
+        "saver": get("minutes") is None,
+        "rotate": get("degrees") is None,
+        "boot": get("screen") is None,
         "corner": get("radius") is None,
         "display": bool(get("demo") or get("port")),  # not through the Mate
     }.get(cmd, False)
@@ -1863,6 +1946,7 @@ def web_status(dev: usb.core.Device) -> dict:
         ),
         "coredump": coredump_info(dev).get("state", ""),
         "backlight": bytes(dev.ctrl_transfer(REQ_IN, BACKLIGHT, 0, 0, 1))[0],
+        **prefs_status(dev),
         "corner_r": int.from_bytes(
             bytes(dev.ctrl_transfer(REQ_IN, GET_CORNER, 0, 0, 2)), "little"
         ),
@@ -2251,7 +2335,7 @@ def make_web_server(
     display: Callable[[MateLink], WebDisplay] | None = None,
 ) -> WebServer:
     """The Web UI server: tools/web/index.html (re-read per request) and its API
-    (/api/status|chart|log|screen, POST /api/set|uart) mapped to USB vendor requests."""
+    (/api/status|chart|log|screen, POST /api/set|uart) for the page's own origin only (Host and Origin checked) mapped to USB vendor requests."""
     page = Path(__file__).resolve().parent / "web/index.html"
     link = MateLink(connect)
     upd = WebUpdate(link)
@@ -2293,11 +2377,48 @@ def make_web_server(
             except (RuntimeError, ValueError) as e:
                 self.reply(f"{e}\n".encode(), "text/plain", 400)
 
+        def allowed_hosts(self) -> set[str]:
+            """The Host values this server answers to: exactly its bound address and port."""
+            port = self.connection.getsockname()[1]
+            if bind in ("127.0.0.1", "localhost"):
+                return {f"127.0.0.1:{port}", f"localhost:{port}"}
+            if bind in (
+                "",
+                "0.0.0.0",
+                "::",
+            ):  # all interfaces: the address the client reached
+                ip = self.connection.getsockname()[0]
+                return {f"[{ip}]:{port}" if ":" in ip else f"{ip}:{port}"}
+            return {f"[{bind}]:{port}" if ":" in bind else f"{bind}:{port}"}
+
+        def refuse(self, why: str) -> None:
+            self.close_connection = True  # a body that was not read stays unread
+            self.reply(f"forbidden: {why}\n".encode(), "text/plain", 403)
+
+        def trusted(self, post: bool) -> bool:
+            """DNS rebinding and cross-site requests: the Host must be ours; a POST must come
+            from our own page (Origin = our origin, plus the custom header, which a foreign page
+            cannot send without a CORS preflight that this server never allows)."""
+            host = self.headers.get("Host", "")
+            if host not in self.allowed_hosts():
+                self.refuse("unexpected Host")
+                return False
+            if post:
+                if self.headers.get("Origin") != f"http://{host}":
+                    self.refuse("missing or foreign Origin")
+                    return False
+                if self.headers.get("X-Dmctl") != "1":
+                    self.refuse("missing X-Dmctl header")
+                    return False
+            return True
+
         def do_GET(self) -> None:
-            self.guarded(self.get)
+            if self.trusted(False):
+                self.guarded(self.get)
 
         def do_POST(self) -> None:
-            self.guarded(self.post)
+            if self.trusted(True):
+                self.guarded(self.post)
 
         def get(self, path: str, q: dict[str, str]) -> None:
             if path == "/":
@@ -2338,12 +2459,8 @@ def make_web_server(
                     dev, int(q.get("after", -1)), min(int(q.get("max", 100)), 200)
                 )
                 self.reply(json.dumps(lines).encode(), "application/json")
-            elif (
-                path == "/api/la"
-            ):  # the logic analyzer: status, ?arm=edge|start|now&ms=N
-                arm = choice(q, "arm", LA_TRIGGERS)
-                st = la_status(dev, arm, int_param(q, "ms", 0, 0, 1000))
-                self.reply(json.dumps(st).encode(), "application/json")
+            elif path == "/api/la":  # the logic analyzer's status (arming is a POST)
+                self.reply(json.dumps(la_status(dev)).encode(), "application/json")
             elif path == "/api/la/data":
                 n = la_status(dev)["len"]
                 self.reply(la_read(dev, n), "application/octet-stream")
@@ -2398,6 +2515,13 @@ def make_web_server(
             if path.startswith("/api/display/"):
                 self.display_post(path, q)
                 return
+            if path == "/api/la":  # arm a capture: ?arm=edge|start|now&ms=N
+                arm = choice(q, "arm", LA_TRIGGERS)
+                if arm is None:
+                    raise ValueError("arm is required")
+                st = la_status(link.get(), arm, int_param(q, "ms", 0, 0, 1000))
+                self.reply(json.dumps(st).encode(), "application/json")
+                return
             if path not in ("/api/uart", "/api/set"):
                 self.reply(b"not found\n", "text/plain", 404)
                 return
@@ -2423,6 +2547,11 @@ def make_web_server(
             choice(q, "out", ("0", "1"))
             choice(q, "pullups", ("0", "1"))
             choice(q, "comp", ("raw", "stock"))
+            choice(q, "saver", ("off", *(str(m) for m in SAVER_MINUTES if m)))
+            choice(q, "backleds", ("0", "1"))
+            choice(q, "rotation", ("0", "180"))
+            choice(q, "boot", BOOT_SCREENS)
+            choice(q, "wake", ("1",))
             eol = EOL[choice(q, "eol", tuple(EOL)) or "lf"]
             baud = (
                 None
@@ -2433,6 +2562,7 @@ def make_web_server(
                 int_param(q, "backlight", 100, 5, 100) if "backlight" in q else None
             )
             dev = link.get()
+            applied = None  # the backlight the Mate applied (steps of 5)
             if path == "/api/uart":
                 uart_send(dev, body + eol)
             else:
@@ -2466,8 +2596,30 @@ def make_web_server(
                 if "comp" in q:
                     dev.ctrl_transfer(REQ_OUT, COMP, int(q["comp"] == "raw"), 0)
                 if backlight is not None:
-                    dev.ctrl_transfer(REQ_IN, BACKLIGHT, backlight, 0, 1)
-            self.reply(b"OK\n", "text/plain")
+                    applied = bytes(
+                        dev.ctrl_transfer(REQ_IN, BACKLIGHT, backlight, 0, 1)
+                    )[0]
+                if (
+                    "saver" in q
+                    or "backleds" in q
+                    or "wake" in q
+                    or "rotation" in q
+                    or "boot" in q
+                ):
+                    prefs(
+                        dev,
+                        saver=(0 if q["saver"] == "off" else int(q["saver"]))
+                        if "saver" in q
+                        else None,
+                        back_leds=q["backleds"] == "1" if "backleds" in q else None,
+                        wake="wake" in q,
+                        rotation=int(q["rotation"]) if "rotation" in q else None,
+                        boot=q.get("boot"),
+                    )
+            self.reply(
+                b"OK\n" + (b"" if applied is None else b"backlight=%d\n" % applied),
+                "text/plain",
+            )
 
     return WebServer((bind, port), Handler)
 
@@ -2608,7 +2760,8 @@ def build_parser() -> argparse.ArgumentParser:
         "-f", "--follow", action="store_true", help="keep printing new lines"
     )
     sub.add_parser(
-        "reset-stats", help="start a new statistics session (charge, energy, min/max)"
+        "reset-stats",
+        help="start a new statistics window, running (charge, energy, min/max; also after STOP on the Mate)",
     )
     sub.add_parser("monitor", help="the last ≤ 512 characters the target sent")
     sub.add_parser(
@@ -2747,9 +2900,51 @@ def build_parser() -> argparse.ArgumentParser:
         "--force", action="store_true", help="install even the same version"
     )
     bl = sub.add_parser(
-        "backlight", help="display backlight in percent (saved in the Mate)"
+        "backlight",
+        help="display backlight in percent, steps of 5 (saved in the Mate)",
     )
-    bl.add_argument("percent", type=int, nargs="?", help="5-100; no value = print")
+    bl.add_argument(
+        "percent",
+        type=int,
+        nargs="?",
+        help="5-100 (rounded to a multiple of 5; prints the value the Mate applied), "
+        "or 0 = backlight off (back on with a percent); no value = print",
+    )
+    ld = sub.add_parser(
+        "leds",
+        help="switch all LEDs off or on (not saved; a wheel turn or click lights them again); "
+        "`leds back on|off` = the LEDs on the back for good (saved)",
+    )
+    ld.add_argument(
+        "state", nargs="?", choices=("on", "off", "back"), help="no value = print"
+    )
+    ld.add_argument(
+        "value", nargs="?", choices=("on", "off"), help="back: on / off (none = print)"
+    )
+    sv = sub.add_parser(
+        "saver",
+        help="screen saver: the backlight dims after N idle minutes (saved); the first touch only wakes it",
+    )
+    sv.add_argument(
+        "minutes",
+        nargs="?",
+        choices=("off", *(str(m) for m in SAVER_MINUTES if m)),
+        help="idle minutes, or off = never dim; no value = print",
+    )
+    rt = sub.add_parser(
+        "rotate",
+        help="turn the display 180 degrees in the controller (saved; the screenshots and the UI are unchanged)",
+    )
+    rt.add_argument("degrees", nargs="?", choices=("0", "180"), help="no value = print")
+    bt = sub.add_parser(
+        "boot",
+        help="the page the Mate shows after a start: menu, power, port or last (the page it was on; saved)",
+    )
+    bt.add_argument("screen", nargs="?", choices=BOOT_SCREENS, help="no value = print")
+    sub.add_parser(
+        "wake",
+        help="restart the screen saver's idle timer and brighten the display (remote requests alone never do)",
+    )
     vw = sub.add_parser(
         "view", help="show a Power page view, a port page, the board page or the menu"
     )
@@ -2796,6 +2991,11 @@ def cli_markdown(ap: argparse.ArgumentParser) -> str:
             "view",
             "screenshot",
             "backlight",
+            "leds",
+            "saver",
+            "rotate",
+            "boot",
+            "wake",
         ],
         "Sharing the Mate between sessions": ["lock"],
         "Firmware, crashes, recovery": [
@@ -3161,10 +3361,60 @@ def main() -> int:
     elif cmd == "plot":
         return plot(dev, args)
     elif cmd == "backlight":
-        if args.percent is not None and not 5 <= args.percent <= 100:
-            sys.exit("ERROR: backlight 5-100 %")
-        v = dev.ctrl_transfer(REQ_IN, BACKLIGHT, args.percent or 0, 0, 1)
-        print(f"{bytes(v)[0]} %")
+        if (
+            args.percent is not None
+            and args.percent != 0
+            and not 5 <= args.percent <= 100
+        ):
+            sys.exit("ERROR: backlight 0 (off) or 5-100 %")
+        if args.percent == 0:  # off: keep the LEDs' flag as it is
+            flags = dark(dev, DARK_QUERY)
+            dark(dev, (flags & DARK_LEDS) | DARK_BACKLIGHT)
+            print("off")
+        else:
+            v = dev.ctrl_transfer(REQ_IN, BACKLIGHT, args.percent or 0, 0, 1)
+            print(f"{bytes(v)[0]} %")  # a set also brings the backlight back
+            if args.percent is None and dark(dev, DARK_QUERY) & DARK_BACKLIGHT:
+                print("(switched off: dmctl backlight N brings it back)")
+    elif cmd == "saver":
+        if args.minutes is None:
+            print(saver_text(prefs(dev)))
+        else:
+            print(
+                saver_text(
+                    prefs(dev, saver=0 if args.minutes == "off" else int(args.minutes))
+                )
+            )
+    elif cmd == "rotate":
+        p = prefs(dev, rotation=None if args.degrees is None else int(args.degrees))
+        if "rotation" not in p:
+            sys.exit(
+                "ERROR: this firmware cannot rotate the display: a newer firmware is needed (dmctl update)"
+            )
+        print(f"{p['rotation']} degrees")
+    elif cmd == "boot":
+        p = prefs(dev, boot=args.screen)
+        if "boot" not in p:
+            sys.exit(
+                "ERROR: this firmware has no boot screen setting: a newer firmware is needed (dmctl update)"
+            )
+        print(p["boot"])
+    elif cmd == "wake":
+        was_dimmed = prefs(dev)["dimmed"]
+        prefs(dev, wake=True)
+        print("awake" + (" (was dimmed)" if was_dimmed else ""))
+    elif cmd == "leds" and args.state == "back":
+        p = prefs(dev, back_leds=None if args.value is None else args.value == "on")
+        print("on" if p["back_leds"] else "off")
+    elif cmd == "leds":
+        if args.value is not None:
+            sys.exit("ERROR: leds on|off, or leds back on|off")
+        if args.state is None:
+            print("off" if dark(dev, DARK_QUERY) & DARK_LEDS else "on")
+        else:
+            flags = dark(dev, DARK_QUERY) & DARK_BACKLIGHT  # keep the backlight's flag
+            dark(dev, flags | (DARK_LEDS if args.state == "off" else 0))
+            print(args.state)
     elif cmd == "bootloader":
         try:
             dev.ctrl_transfer(REQ_OUT, BOOTLOADER, 0, 0)

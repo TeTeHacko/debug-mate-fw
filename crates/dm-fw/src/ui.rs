@@ -6,10 +6,14 @@
 //! Every tick (100 ms, 10 ms in the fast views) renders the whole screen into the PSRAM frame and
 //! flushes it (~28 ms of SPI DMA at 40 MHz, the CPU free meanwhile).
 
-use core::cell::RefCell;
-use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
+use core::cell::{Cell, RefCell};
+use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU32, Ordering};
 
 use dm_core::bridge::Activity;
+use dm_core::dark::Dark;
+use dm_core::leds::{View, back_frame};
+use dm_core::power::{Hold, Readout};
+use dm_core::saver::ScreenSaver;
 use dm_core::target::FixedStr;
 use dm_core::targetprobe::{Info, State};
 use dm_core::ui::{Act, Ev, Page, PortView, Ui};
@@ -32,7 +36,6 @@ const FAST_TICK_MS: u64 = 10;
 const SPLASH_MS: u64 = 1200;
 const GRAPH_REFRESH_MS: u64 = 200;
 const PINS_REFRESH_MS: u64 = 1000;
-const BAUD_BLINK_MS: u64 = 250;
 const CORNER_STEP: i32 = 2;
 const CORNER_MAX: i32 = 120;
 /// The corner radius until the stored one is loaded (`DISP_CORNER_R`).
@@ -72,17 +75,25 @@ static POWER_VIEW: AtomicU32 = AtomicU32::new(0);
 pub fn persisted(s: &mut dm_core::settings::Settings) {
     s.power_view = POWER_VIEW.load(Ordering::Relaxed) as u8;
     s.backlight = BACKLIGHT.load(Ordering::Relaxed) as u8;
+    s.saver_min = SAVER.lock(|c| c.get().minutes());
+    s.back_leds = BACK_LEDS.load(Ordering::Relaxed);
+    s.rotation = ROTATION.load(Ordering::Relaxed);
+    s.boot_screen = BOOT_SCREEN.load(Ordering::Relaxed);
+    s.last_page = LAST_PAGE.load(Ordering::Relaxed);
     s.corner_r = CORNER
         .load(Ordering::Relaxed)
         .clamp(1, i32::from(dm_core::settings::CORNER_R_MAX)) as u8;
 }
 
-/// `dmctl view`: 0..3 the Power views, 0xFB display, 0xFC pins, 0xFD board, 0xFE splash, 0xFF menu.
+/// `dmctl view`: 0..3 the Power views, 0xF8 settings, 0xFB display, 0xFC pins, 0xFD board, 0xFE splash, 0xFF menu.
 const VIEW_DISPLAY: i32 = 0xFB;
 /// The port's live view; the argument a `PortView` index (C `UI_VIEW_PORT`).
 const VIEW_PORT: i32 = 0xFA;
-/// The port's settings; the argument the selected row (C `UI_VIEW_SETTINGS`).
+/// The Settings list; the argument the selected row, counted over the whole list (C
+/// `UI_VIEW_SETTINGS`).
 const VIEW_SETTINGS: i32 = 0xF9;
+/// The Settings list on its first row (C `UI_VIEW_PREFS`).
+const VIEW_PREFS: i32 = 0xF8;
 const VIEW_PINS: i32 = 0xFC;
 const VIEW_BOARD: i32 = 0xFD;
 const VIEW_SPLASH: i32 = 0xFE;
@@ -131,10 +142,108 @@ pub fn request_screenshot() {
     WAKE.signal(());
 }
 
-/// `BACKLIGHT` with a value (clamped by the display).
-pub fn request_backlight(percent: u16) {
-    REQ_BACKLIGHT.store(i32::from(percent.min(100)), Ordering::Relaxed);
+/// The dark flags (`DARK`): shared by the USB handler, the input task and the UI task.
+static DARK: Mutex<CriticalSectionRawMutex, Cell<Dark>> = Mutex::new(Cell::new(Dark::new()));
+
+fn dark() -> Dark {
+    DARK.lock(Cell::get)
+}
+
+/// `DARK` request: sets the flags from `w_value` (or only queries); returns the flags in effect.
+pub fn request_dark(w_value: u16) -> u8 {
+    let flags = DARK.lock(|c| {
+        let mut d = c.get();
+        let f = d.request(w_value);
+        c.set(d);
+        f
+    });
     WAKE.signal(());
+    flags
+}
+
+/// The screen saver's idle timer and dimmed flag (`PREFS`, the settings page, the input task).
+static SAVER: Mutex<CriticalSectionRawMutex, Cell<ScreenSaver>> = Mutex::new(Cell::new(
+    ScreenSaver::new(dm_core::saver::DEFAULT_MINUTES, 0),
+));
+/// The LEDs on the back are on (persisted).
+static BACK_LEDS: AtomicBool = AtomicBool::new(true);
+/// The display's rotation, 0 = normal, 1 = 180° (persisted); the UI task turns the panel to it.
+static ROTATION: AtomicU8 = AtomicU8::new(0);
+/// What the Mate shows after the splash: 0 menu, 1 power, 2 port, 3 the last page (persisted).
+static BOOT_SCREEN: AtomicU8 = AtomicU8::new(0);
+/// The page shown last (`Ui::page_code`); only followed while the boot screen is "last", so
+/// navigating costs no flash writes otherwise (persisted).
+static LAST_PAGE: AtomicU8 = AtomicU8::new(0);
+
+/// A local input event (wheel, click, long press): no dark Mate nobody can explain, and it
+/// restarts the screen saver's idle timer. Returns true when the input only woke a dimmed screen
+/// and must not act (the caller drops the event).
+pub fn local_input() -> bool {
+    let was = DARK.lock(|c| c.replace(Dark::new()));
+    let now = Instant::now().as_millis();
+    let swallow = SAVER.lock(|c| {
+        let mut s = c.get();
+        let swallow = s.local_input(now);
+        c.set(s);
+        swallow
+    });
+    if swallow || was != Dark::new() {
+        WAKE.signal(());
+    }
+    swallow
+}
+
+/// `PREFS`: sets the screen saver minutes (low byte) and the back LEDs (high byte) from
+/// `w_value`, keeping what is 0xFF or invalid (0xFFFF only queries); `w_index` bit 0 wakes the
+/// screen, bits 8..9 set the rotation (0 keep, 1 = 0°, 2 = 180°). Returns "saver minutes, back
+/// LEDs, dimmed, rotation" in effect.
+pub fn request_prefs(w_value: u16, w_index: u16) -> [u8; 5] {
+    BOOT_SCREEN.store(
+        dm_core::saver::prefs_boot(w_index, BOOT_SCREEN.load(Ordering::Relaxed)),
+        Ordering::Relaxed,
+    );
+    ROTATION.store(
+        dm_core::saver::prefs_rotation(w_index, ROTATION.load(Ordering::Relaxed)),
+        Ordering::Relaxed,
+    );
+    let now = Instant::now().as_millis();
+    let out = SAVER.lock(|c| {
+        let mut s = c.get();
+        let (min, back) =
+            dm_core::saver::prefs(w_value, s.minutes(), BACK_LEDS.load(Ordering::Relaxed));
+        s.set_minutes(min, now);
+        BACK_LEDS.store(back, Ordering::Relaxed);
+        if w_index & 1 == 1 {
+            s.wake(now);
+        }
+        s.tick(now);
+        c.set(s);
+        [
+            s.minutes(),
+            u8::from(back),
+            u8::from(s.dimmed()),
+            ROTATION.load(Ordering::Relaxed),
+            BOOT_SCREEN.load(Ordering::Relaxed),
+        ]
+    });
+    WAKE.signal(());
+    out
+}
+
+/// `BACKLIGHT` with a value: rounded to the nearest 5 % (5 ... 100, like the Settings row) before
+/// it is applied and stored; brings a dark backlight back. Returns the value that applies.
+pub fn request_backlight(percent: u16) -> u8 {
+    let percent = dm_core::settings::backlight_round(percent);
+    DARK.lock(|c| {
+        let mut d = c.get();
+        d.backlight_set();
+        c.set(d);
+    });
+    REQ_BACKLIGHT.store(i32::from(percent), Ordering::Relaxed);
+    // the reply must not wait for the UI task to apply it
+    BACKLIGHT.store(i32::from(percent), Ordering::Relaxed);
+    WAKE.signal(());
+    percent
 }
 
 /// The backlight in % (`BACKLIGHT` reply).
@@ -227,6 +336,12 @@ struct Runner {
     sent_ok: bool,
     leds: Leds<'static>,
     bar: i32,
+    /// The backlight is currently switched off by the dark flag.
+    bl_dark: bool,
+    /// The backlight is currently dimmed by the screen saver.
+    bl_dimmed: bool,
+    /// The back LEDs' line: UART activity of the bridge.
+    traffic: dm_core::leds::Traffic,
     rx: Activity,
     tx: Activity,
     /// The SWD throughput (the menu's status line).
@@ -236,6 +351,8 @@ struct Runner {
     logic: Logic,
     /// The port's view before the board's frames switched it to the display (`dm_core::rxsense`).
     auto_prev_view: Option<PortView>,
+    /// The Power page's HOLD: the readout copied when it was engaged.
+    hold: Hold,
 }
 
 /// The logic view's state between ticks (C `update_logic`'s statics).
@@ -273,8 +390,36 @@ impl Runner {
                 );
                 port::set_pullup(self.ui.pullups);
             }
+            Act::SettingsChanged => {
+                // the wheel changed a value on the settings page: live, saved by the settings task
+                let now = Instant::now().as_millis();
+                SAVER.lock(|c| {
+                    let mut s = c.get();
+                    s.set_minutes(self.ui.saver_min, now);
+                    c.set(s);
+                });
+                BACK_LEDS.store(self.ui.back_leds, Ordering::Relaxed);
+                ROTATION.store(self.ui.rotation, Ordering::Relaxed);
+                BOOT_SCREEN.store(self.ui.boot_screen, Ordering::Relaxed);
+                CORNER.store(i32::from(self.ui.corner_r), Ordering::Relaxed);
+                // the same persisted value as `dmctl backlight`
+                self.display.set_brightness(self.ui.backlight);
+                BACKLIGHT.store(i32::from(self.display.brightness()), Ordering::Relaxed);
+            }
             Act::IoOut => port::io_out(self.ui.io_out),
             Act::PowerReset => power::reset_stats(),
+            Act::PowerStop => power::stop_stats(),
+            // HOLD engaged: a copy of what is on the screen at the click (releasing needs nothing,
+            // the readout is live again once `power_hold` is off)
+            Act::PowerHold if self.ui.power_hold => {
+                let m = &*self.model;
+                self.hold.engage(Readout {
+                    current_a: m.current_a,
+                    voltage_v: m.disp_voltage_v,
+                    disp_current_a: m.disp_current_a,
+                    power_w: m.disp_power_w,
+                });
+            }
             Act::TargetProbe => target::request_probe(),
             Act::PinsRead => target::request_pins(),
             Act::EmuKind => crate::emu::set(
@@ -299,16 +444,11 @@ impl Runner {
         }
     }
 
-    /// The corner calibration owns the wheel while its pattern is shown (C `handle_calibration`).
+    /// The corner calibration owns the wheel while `dmctl pattern` shows its pattern (C
+    /// `handle_calibration`); the menu's long press no longer starts it, the Settings list's corner
+    /// radius row does the job.
     fn calibration(&mut self, ev: Ev) -> bool {
         let Some(p) = self.model.pattern else {
-            if ev == Ev::Long && self.ui.page == Page::Menu {
-                self.model.pattern = Some(Pattern {
-                    radius: corner(),
-                    inset: 0,
-                });
-                return true;
-            }
             return false;
         };
         match ev {
@@ -333,6 +473,21 @@ impl Runner {
         true
     }
 
+    /// The screen saver: the backlight at its minimum while idle (a DARK-off backlight stays off).
+    fn screen_saver(&mut self) {
+        let now = Instant::now().as_millis();
+        let dim = SAVER.lock(|c| {
+            let mut s = c.get();
+            let d = s.tick(now);
+            c.set(s);
+            d
+        });
+        if dim != self.bl_dimmed {
+            self.bl_dimmed = dim;
+            self.display.set_dimmed(dim);
+        }
+    }
+
     fn remote_requests(&mut self) {
         let r = REQ_CORNER.swap(-1, Ordering::Relaxed);
         if r >= 0 {
@@ -350,10 +505,18 @@ impl Runner {
             self.display.set_brightness(b as u8);
             BACKLIGHT.store(i32::from(self.display.brightness()), Ordering::Relaxed);
         }
+        // dark mode: PWM duty 0 while the flag is set (the display keeps running)
+        let bl_off = dark().backlight_off();
+        if bl_off != self.bl_dark {
+            self.bl_dark = bl_off;
+            self.display.backlight(!bl_off);
+        }
+        self.screen_saver();
         let v = REQ_VIEW.swap(-1, Ordering::Relaxed);
         if v < 0 {
             return;
         }
+        self.ui.power_hold = false; // another view asked for: a hold ends with its view
         self.model.splash = None;
         let tb = REQ_TB.swap(-1, Ordering::Relaxed);
         match v {
@@ -388,9 +551,13 @@ impl Runner {
                     self.ui.port_view = pv;
                 }
                 if v == VIEW_SETTINGS {
-                    let (_, n) = self.ui.port_rows();
-                    self.ui.port_sel = if (0..n as i32).contains(&tb) { tb } else { 0 };
+                    let row = usize::try_from(tb).unwrap_or(0);
+                    self.ui.open_settings(row);
                 }
+            }
+            VIEW_PREFS => {
+                // the first common row (Backlight), after the port rows
+                self.ui.open_settings(self.ui.common_start());
             }
             VIEW_BOARD | VIEW_PINS => {
                 self.ui.page = Page::Board;
@@ -404,7 +571,7 @@ impl Runner {
                 }
             }
             v if (0..dm_core::ui::POWER_VIEWS as i32).contains(&v) => {
-                if self.ui.page != Page::Power {
+                if self.ui.page != Page::Power && self.ui.power_entry_resets() {
                     power::reset_stats(); // as entering the page by hand
                 }
                 self.ui.page = Page::Power;
@@ -419,14 +586,30 @@ impl Runner {
 
     /// External changes (dmctl / the host's line coding) reflected in the UI state, as C's loop.
     fn sync(&mut self) {
-        // dmctl / the Web UI may have changed the port
-        let (grove, mode, io, role) = port::get();
-        self.ui.grove = grove;
-        self.ui.port_mode = mode;
-        self.ui.io_type = io;
-        self.ui.i2c_role = role;
-        self.ui.pullups = port::pullup();
-        self.ui.i2c_emu = crate::emu::kind().index();
+        // dmctl / the Web UI may have changed the port; not while a port row is being edited (the
+        // state in the UI is then a draft that only the click applies)
+        if !self.ui.editing_port() {
+            let (grove, mode, io, role) = port::get();
+            self.ui.grove = grove;
+            self.ui.port_mode = mode;
+            self.ui.io_type = io;
+            self.ui.i2c_role = role;
+            self.ui.pullups = port::pullup();
+            self.ui.i2c_emu = crate::emu::kind().index();
+        }
+        // the statistics window may have been restarted from the host (`dmctl reset-stats`)
+        self.ui.stats_stopped = power::stats_stopped();
+        self.ui.saver_min = SAVER.lock(|c| c.get().minutes());
+        self.ui.back_leds = BACK_LEDS.load(Ordering::Relaxed);
+        self.ui.rotation = ROTATION.load(Ordering::Relaxed);
+        self.ui.boot_screen = BOOT_SCREEN.load(Ordering::Relaxed);
+        self.ui.backlight = BACKLIGHT.load(Ordering::Relaxed).clamp(0, 100) as u8;
+        self.ui.corner_r = CORNER
+            .load(Ordering::Relaxed)
+            .clamp(1, i32::from(dm_core::settings::CORNER_R_MAX)) as u8;
+        if BOOT_SCREEN.load(Ordering::Relaxed) == 3 {
+            LAST_PAGE.store(self.ui.page_code(), Ordering::Relaxed);
+        }
         // The board started sending display frames, or text again (`dm_core::rxsense`): the
         // port's view follows by itself, once per change; a view picked by hand afterwards stays.
         if self.ui.port_mode == dm_core::ui::PortMode::Uart {
@@ -447,7 +630,7 @@ impl Runner {
         }
         if let Some(i) = dm_core::leds::baud_index(bridge::baud())
             && i != self.ui.baud_idx
-            && self.ui.page != Page::Baud
+            && !self.ui.baud_editing()
         {
             self.ui.baud_idx = i;
             self.ui.baud_cursor = i;
@@ -459,10 +642,20 @@ impl Runner {
         let m = &mut *self.model;
         m.ina_ok = p.ina_ok;
         m.calib_ok = p.calib_ok;
-        m.current_a = p.current_a;
-        m.disp_voltage_v = p.disp_voltage_v;
-        m.disp_current_a = p.disp_current_a;
-        m.disp_power_w = p.disp_power_w;
+        // HOLD shows the copy taken at the click instead of the live readout
+        let shown = self.hold.apply(
+            self.ui.page == Page::Power && self.ui.power_hold,
+            Readout {
+                current_a: p.current_a,
+                voltage_v: p.disp_voltage_v,
+                disp_current_a: p.disp_current_a,
+                power_w: p.disp_power_w,
+            },
+        );
+        m.current_a = shown.current_a;
+        m.disp_voltage_v = shown.voltage_v;
+        m.disp_current_a = shown.disp_current_a;
+        m.disp_power_w = shown.power_w;
         m.range = p.range;
         m.stats = p.stats;
         m.now_us = p.now_us;
@@ -574,7 +767,21 @@ impl Runner {
     }
 
     fn leds(&mut self, now_ms: u64) {
-        let frame = match self.ui.page {
+        let t = now_ms as u32;
+        let (rx, tx, _) = bridge::stats();
+        let active = self.traffic.update(rx.wrapping_add(tx), t);
+        // the rate the board really sends: only meaningful on the UART
+        let measured = if self.ui.port_mode == dm_core::ui::PortMode::Uart {
+            dm_core::leds::group_of_baud(bridge::measured_baud())
+        } else {
+            bridge::forget_measured();
+            None
+        };
+        let view = match self.ui.page {
+            _ if self.ui.baud_editing() => {
+                self.bar = 0;
+                View::Baud(self.ui.baud_cursor as i32)
+            }
             Page::Power => {
                 // Log bar graph (1 µA … 0.5 A over 9 groups) from the last tick's peak, falling back
                 // one group per tick so short spikes stay visible.
@@ -584,19 +791,35 @@ impl Runner {
                 } else {
                     self.bar - 1
                 };
-                dm_core::leds::bar_frame(self.bar, true)
-            }
-            Page::Baud => {
-                self.bar = 0;
-                let on = (now_ms / BAUD_BLINK_MS).is_multiple_of(2);
-                dm_core::leds::baud_frame(self.ui.baud_cursor as i32, on)
+                View::Power(self.bar)
             }
             _ => {
                 self.bar = 0;
-                dm_core::leds::baud_frame(self.ui.baud_idx as i32, true)
+                View::Other
             }
         };
-        self.leds.write(frame);
+        let frame = back_frame(
+            view,
+            self.ui.baud_idx as i32,
+            measured,
+            active,
+            t,
+            BACK_LEDS.load(Ordering::Relaxed),
+        );
+        // dark: the outputs write 0, the UI's own LED state keeps running for the restore
+        self.leds.write(if dark().leds_off() { 0 } else { frame });
+    }
+
+    /// The rotation setting changed (the wheel, `PREFS`): the panel turns at once and gets the
+    /// whole picture again.
+    async fn turn_panel(&mut self) {
+        let want = ROTATION.load(Ordering::Relaxed);
+        if want != self.display.rotation() {
+            match self.display.set_rotation(want).await {
+                Ok(()) => self.sent_ok = false,
+                Err(e) => failed(3, e),
+            }
+        }
     }
 
     async fn draw(&mut self) {
@@ -661,8 +884,23 @@ impl Runner {
     }
 }
 
+/// The screen saver and the back LEDs from the stored settings.
+fn apply_stored(stored: &dm_core::settings::Settings) {
+    BACK_LEDS.store(stored.back_leds, Ordering::Relaxed);
+    ROTATION.store(stored.rotation, Ordering::Relaxed);
+    BOOT_SCREEN.store(stored.boot_screen, Ordering::Relaxed);
+    LAST_PAGE.store(stored.last_page, Ordering::Relaxed);
+    SAVER.lock(|c| {
+        c.set(ScreenSaver::new(
+            stored.saver_min,
+            Instant::now().as_millis(),
+        ));
+    });
+}
+
 /// Runs the display UI.
 #[embassy_executor::task]
+#[allow(clippy::too_many_lines)] // setup, the splash, the loop
 pub async fn task(
     mut display: Display,
     leds: Leds<'static>,
@@ -673,6 +911,8 @@ pub async fn task(
     STATE.store(1, Ordering::Relaxed);
     CORNER.store(i32::from(stored.corner_r), Ordering::Relaxed);
     POWER_VIEW.store(u32::from(stored.power_view), Ordering::Relaxed);
+    apply_stored(&stored);
+    display.preset_rotation(stored.rotation);
     display.set_brightness(stored.backlight);
     BACKLIGHT.store(i32::from(display.brightness()), Ordering::Relaxed);
     display.backlight(true);
@@ -695,12 +935,16 @@ pub async fn task(
         sent_ok: false,
         leds,
         bar: 0,
+        bl_dark: false,
+        bl_dimmed: false,
+        traffic: dm_core::leds::Traffic::new(),
         rx: Activity::new(),
         tx: Activity::new(),
         swd_rate: dm_core::pcbar::Rate::new(),
         last_graph: 0,
         last_pins: 0,
         auto_prev_view: None,
+        hold: Hold::new(),
         logic: Logic {
             armed_ms: None,
             shown_zoom: -1,
@@ -728,6 +972,12 @@ pub async fn task(
         Timer::after(Duration::from_millis(30)).await;
     }
     r.model.splash = None;
+    // after the splash: the page the boot screen setting chooses
+    if r.ui
+        .show_page(dm_core::ui::boot_page(stored.boot_screen, stored.last_page))
+    {
+        power::reset_stats();
+    }
 
     loop {
         let live = r.ui.page == Page::Port && r.ui.port_live;
@@ -765,6 +1015,7 @@ pub async fn task(
         crate::dispview::set_active(dm_ui::pages::port::display_view(&r.ui));
         crate::dispview::tick().await;
         let now_ms = Instant::now().as_millis();
+        r.turn_panel().await;
         r.fill(now_ms);
         r.leds(now_ms);
         POWER_VIEW.store(r.ui.power_view as u32, Ordering::Relaxed);

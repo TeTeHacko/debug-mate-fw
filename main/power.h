@@ -27,7 +27,9 @@ typedef struct {
 /* Loads the calibration (read-only), starts the fast INA228 sampler. */
 void power_start(void);
 void power_get(power_snapshot_t *out);
-void power_reset_stats(void);
+void power_reset_stats(void); /* a new statistics window (with the next sample), running */
+void power_stop_stats(void);  /* stop the window: it keeps what it has until power_reset_stats */
+bool power_stats_stopped(void); /* as the UI and the host set it, at once, before the sampler has seen it */
 
 /* Current history for the graph: time base 0..DM_CHART_TIMEBASES-1, columns oldest → newest. */
 size_t power_chart_copy(int tb, dm_chart_col_t *out, size_t max);

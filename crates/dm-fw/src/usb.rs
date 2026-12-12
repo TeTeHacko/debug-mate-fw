@@ -493,11 +493,16 @@ impl Handler for Remote {
                 }
             }
             req::BACKLIGHT => {
-                if r.value != 0 {
-                    ui::request_backlight(r.value);
-                }
-                reply(buf, want, &[ui::backlight()])
+                // the reply is the value that applies: the request rounded to 5 %
+                let now = if r.value != 0 {
+                    ui::request_backlight(r.value)
+                } else {
+                    ui::backlight()
+                };
+                reply(buf, want, &[now])
             }
+            req::DARK => reply(buf, want, &[ui::request_dark(r.value)]),
+            req::PREFS => reply(buf, want, &ui::request_prefs(r.value, r.index)),
             req::AUTOBAUD => {
                 if r.value == 1 {
                     bridge::autobaud_start();

@@ -28,7 +28,7 @@ const LABEL: &str = "storage";
 /// The map key of the settings record.
 const KEY: u8 = 0;
 /// Scratch for one item: key + header + record, rounded up to the flash word (see the crate docs).
-const SCRATCH: usize = 32;
+const SCRATCH: usize = 48;
 const _: () = assert!(RECORD_SIZE + 16 <= SCRATCH);
 
 /// Why a save failed.

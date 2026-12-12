@@ -39,7 +39,7 @@ tools/dmctl.py status          # measurement + UART status via USB vendor reques
 tools/dmctl.py target grove|xiao / baud N|auto / reset-stats / log / send TEXT / bootloader
 tools/dmctl.py stream [--csv F] [--plot] [--duration S]   # raw ~5 kS/s sample stream (bulk IN 0x84)
 tools/dmctl.py plot --duration 10 [-o F.png]   # record the stream + render a PNG (tools/dmplot.py)
-tools/dmctl.py screenshot F.png / press cw|ccw|click|long   # see and drive the UI remotely (`long` in MENU = corner calibration)
+tools/dmctl.py screenshot F.png / press cw|ccw|click|long   # see and drive the UI remotely (`long` goes one level up)
 tools/dmctl.py backlight [5-100]               # display backlight %, persisted in NVS
 tools/dmctl.py board [--probe] / pins [--watch] # the board in the XIAO socket; nRF52840 pin state over SWD (reads only)
 tools/dmctl.py port uart|i2c|io / i2c scan|read|write / io levels|dht|ultrasonic|output   # bridge pins' mode (port.c)
@@ -95,6 +95,7 @@ short one (`--soak 5`) and leave the long ones to run overnight; do not hold a s
 version). After a release the bench runs the released builds of both: `dmctl update` (the Mate, from the published release) and
 `TARGET_DEVICEID="…" tools/xiao-console/run.sh --release` (the test XIAO's console, the release's `.hex`) — each then
 identifies itself with the release's version, not a local build's.
+C against Rust (the README table) on one Mate, images alternated, power from the USB meter's exporter: `TARGET_DEVICEID="…" tools/fwcompare.py --release [--rounds 4] [--dark]` (or `--a C=FILE --b Rust=FILE`; `--table run.jsonl` re-renders a run).
 
 The firmware identifies itself as `XIAO Debug Mate` (`/dev/serial/by-id/usb-*_XIAO_Debug_Mate_<MAC>-if00`, CDC = UART
 bridge to the target); the ROM bootloader as `usb-Espressif_USB_JTAG_serial_debug_unit_<MAC with colons>-if00`.
@@ -119,8 +120,7 @@ simulated device drive D6 / D7 and are explicit choices only (`dm_port_enter`: a
 as the sniffer; never restored at boot). Pins are only ever driven low (open drain); Grove's level shifter has
 10 kΩ pull-ups to 5 V; on XIAO the master switches the ESP's internal pull-ups on.
 
-**Display layout:** the red rounded frame of the calibration pattern (`dmctl pattern <radius>`, long press in the
-menu) outlines exactly the visible area of the enclosure cut-out (radius = calibrated `corner_r`, `dmctl corner`);
+**Display layout:** the red rounded frame of the calibration pattern (`dmctl pattern <radius>`, or the Settings page's Corner radius row while it is edited) outlines exactly the visible area of the enclosure cut-out (radius = calibrated `corner_r`, `dmctl corner`);
 whatever is inside it is visible. `dmctl view splash` shows the boot splash; each release carries it as `splash.gif` (the README shows the latest one), rendered by the Rust port's `dm-ui` example on branch `rust` and assembled by `tools/splash-gif.sh`.
 The README's screenshots (shown from the latest release's assets, not committed) come the same way: `tools/screens.py capture` takes them from a real Mate (the test XIAO
 running the console) together with the data they show, `tools/screens.py rust` writes that data for `dm-ui`'s `screens`

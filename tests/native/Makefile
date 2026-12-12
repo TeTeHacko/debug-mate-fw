@@ -24,7 +24,7 @@ INC      := -I$(CORE)/include
 CORE_SRCS := $(wildcard $(CORE)/src/*.c)
 CORE_OBJS := $(patsubst $(CORE)/src/%.c,$(BUILD)/core_%.o,$(CORE_SRCS))
 
-TESTS := $(BUILD)/test_current $(BUILD)/test_ui $(BUILD)/test_power $(BUILD)/test_bridge $(BUILD)/test_remote $(BUILD)/test_settings $(BUILD)/test_sampler $(BUILD)/test_stream $(BUILD)/test_chart $(BUILD)/test_uartlog $(BUILD)/test_target $(BUILD)/test_nrfpins $(BUILD)/test_i2c $(BUILD)/test_io $(BUILD)/test_i2csniff $(BUILD)/test_i2cemu $(BUILD)/test_i2ccensus $(BUILD)/test_la $(BUILD)/test_i2cwatch $(BUILD)/test_uartrx $(BUILD)/test_ota $(BUILD)/test_coredump $(BUILD)/test_display $(BUILD)/test_dispenc $(BUILD)/test_cmsis_dap $(BUILD)/test_usbwatch $(BUILD)/test_pcbar $(BUILD)/test_rxsense
+TESTS := $(BUILD)/test_current $(BUILD)/test_ui $(BUILD)/test_power $(BUILD)/test_bridge $(BUILD)/test_remote $(BUILD)/test_settings $(BUILD)/test_sampler $(BUILD)/test_stream $(BUILD)/test_chart $(BUILD)/test_uartlog $(BUILD)/test_target $(BUILD)/test_nrfpins $(BUILD)/test_i2c $(BUILD)/test_io $(BUILD)/test_i2csniff $(BUILD)/test_i2cemu $(BUILD)/test_i2ccensus $(BUILD)/test_la $(BUILD)/test_i2cwatch $(BUILD)/test_uartrx $(BUILD)/test_ota $(BUILD)/test_coredump $(BUILD)/test_display $(BUILD)/test_dispenc $(BUILD)/test_cmsis_dap $(BUILD)/test_usbwatch $(BUILD)/test_pcbar $(BUILD)/test_rxsense $(BUILD)/test_dark $(BUILD)/test_saver
 
 .PHONY: all test clean
 all: $(TESTS)

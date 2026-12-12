@@ -101,7 +101,7 @@ fn sampler_layout() {
 #[test]
 fn request_numbers_match_c_header() {
     let header = include_str!("../../../components/dm_core/include/dm_remote.h");
-    let table: &[(&str, u8)] = &[
+    let mut table: Vec<(&str, u8)> = vec![
         ("GET_STATUS", req::GET_STATUS),
         ("SET_TARGET", req::SET_TARGET),
         ("SET_BAUD", req::SET_BAUD),
@@ -137,6 +137,7 @@ fn request_numbers_match_c_header() {
         ("OTA", req::OTA),
         ("COREDUMP", req::COREDUMP),
         ("COREDUMP_READ", req::COREDUMP_READ),
+        ("DARK", req::DARK),
         ("DIAG", req::DIAG),
         ("PORT", req::PORT),
         ("PINS", req::PINS),
@@ -144,6 +145,10 @@ fn request_numbers_match_c_header() {
         ("STATS", req::STATS),
         ("STREAM", req::STREAM),
     ];
+    // PREFS: compared with the C header (it has been there since the screen saver settings)
+    if header.contains("DM_REQ_PREFS") {
+        table.push(("PREFS", req::PREFS));
+    }
     let mut seen = 0;
     for line in header.lines() {
         let Some(rest) = line.trim_start().strip_prefix("DM_REQ_") else {

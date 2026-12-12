@@ -14,8 +14,9 @@ use common::buffer;
 use dm_core::chart::{COLS, Col};
 use dm_core::current::Range;
 use dm_core::pcbar::{PcAct, PcBar};
-use dm_core::ui::{BOARD_VIEW_PINS, I2cRole, IoType, Page, PortMode, PortView, Ui};
+use dm_core::ui::{BOARD_VIEW_PINS, I2cRole, Page, PortMode, PortView, Ui};
 use dm_ui::model::{Pattern, Splash};
+use dm_ui::pages::power::{stats_hint, status_tag};
 use dm_ui::pages::splash::TRACE_POINTS;
 use dm_ui::{Canvas, HEIGHT, Model, Rect, WIDTH, render};
 use std::path::{Path, PathBuf};
@@ -251,8 +252,8 @@ fn power_stats() {
         ("title", r(30, 0, 240, 24)),
         ("keys", r(40, 30, 50, 160)),
         ("values", r(90, 30, 170, 160)),
-        ("status", r(60, 212, 180, 24)),
     ];
+    // the status line and the hint are new (the window's RUN / STOP), tested below
     check("power2", "c-stats.png", &ui, &m, &regions, 2);
 }
 
@@ -524,50 +525,150 @@ fn pins() {
         ("status", r(40, 208, 220, 24)),
     ];
     check("pins", "c-pins.png", &ui, &pins_model(), &regions, 2);
-    // no SWD: the power labels stay, the explanation appears
-    let mut m = pins_model();
-    m.pins = None;
-    let mut px = buffer();
-    let mut c = Canvas::screen(&mut px).unwrap();
-    render(&ui, &m, &mut c);
-    common::write_png(&out_dir().join("pins-none.png"), c.pixels(), WIDTH, HEIGHT);
-    assert!(common::ink_bbox_in(&c, r(40, 108, 220, 24)).is_some());
+}
+
+/// The cell of pin `d`'s `line`, as the display shows it, drawn with `pins` (the pixels).
+fn pin_px(m: &Model, rotation: u8) -> Vec<u16> {
+    let ui = Ui {
+        page: Page::Board,
+        board_view: BOARD_VIEW_PINS,
+        rotation,
+        ..ui_xiao()
+    };
+    render_px(&ui, m)
+}
+
+fn patch(px: &[u16], c: Rect) -> Vec<u16> {
+    (0..c.h)
+        .flat_map(|y| (0..c.w).map(move |x| (x, y)))
+        .map(|(x, y)| px[((c.y + y) * WIDTH as i32 + c.x + x) as usize])
+        .collect()
 }
 
 #[test]
-fn baud() {
-    let ui = Ui {
-        page: Page::Baud,
-        baud_cursor: 5,
-        ..ui_xiao()
-    };
+fn pins_first_frame_has_the_whole_arrangement() {
+    use dm_ui::pages::board::{arranged, cell_rect, pin_slot, supply_field};
+    // before the first SWD read: every pin's name is there, in the place it keeps, the values are
+    // "-"; the read only changes the values (the level and role lines), nothing moves or goes
+    let mut before = pins_model();
+    before.pins = None;
+    before.target = board_model().target; // probed, an nRF52840 on SWD, the pins not read yet
+    let after = pins_model();
+    for rotation in [0, 1] {
+        let (a, b) = (pin_px(&before, rotation), pin_px(&after, rotation));
+        common::write_png(
+            &out_dir().join(format!("pins-before-r{rotation}.png")),
+            &a,
+            WIDTH,
+            HEIGHT,
+        );
+        common::write_png(
+            &out_dir().join(format!("pins-after-r{rotation}.png")),
+            &b,
+            WIDTH,
+            HEIGHT,
+        );
+        for d in 0..11 {
+            let name = arranged(cell_rect(pin_slot(d), 0), rotation == 1);
+            assert!(
+                patch(&a, name).iter().any(|&p| p != 0),
+                "D{d}: the name is drawn before the first read"
+            );
+            assert_eq!(
+                patch(&a, name),
+                patch(&b, name),
+                "D{d}: the name does not move"
+            );
+            // the value cells have ink before the read too (the placeholder), in the same box
+            for line in 1..3 {
+                let c = arranged(cell_rect(pin_slot(d), line), rotation == 1);
+                assert!(
+                    patch(&a, c).iter().any(|&p| p != 0),
+                    "D{d} line {line}: placeholder"
+                );
+            }
+        }
+        // the outline, the USB connector, the label and the status line are the same
+        for region in [r(10, 76, 270, 70), r(40, 208, 220, 24)] {
+            assert_eq!(patch(&a, region), patch(&b, region));
+        }
+        // the supply field is the same in both: it does not depend on the pins
+        let f = arranged(supply_field(), rotation == 1);
+        assert_eq!(patch(&a, f), patch(&b, f));
+    }
+}
+
+#[test]
+fn pins_none_hint_only_after_the_probe() {
+    use dm_core::targetprobe::State;
+    use dm_ui::pages::board::pins_unreadable;
+    let mut m = pins_model();
+    m.pins = None;
+    for state in [State::Idle, State::Probing, State::Busy] {
+        m.target.state = state;
+        assert!(
+            !pins_unreadable(&m),
+            "{state:?}: still waiting for the first read"
+        );
+    }
+    m.target.state = State::Done;
+    assert!(pins_unreadable(&m), "probed, nothing on SWD");
+    m.target = board_model().target;
+    assert!(
+        !pins_unreadable(&m),
+        "an nRF52840 on SWD: the read is coming"
+    );
+    m.target.probe.chip = fixed("ESP32-S3");
+    assert!(pins_unreadable(&m), "another chip");
+    m.pins = pins_model().pins;
+    assert!(!pins_unreadable(&m), "pins read");
+}
+
+#[test]
+fn pins_supply_field() {
+    use dm_ui::pages::board::{arranged, cell_rect, supply_field};
+    let f = supply_field();
+    // three pin columns wide, the two lines above the pin names of the top row
+    assert_eq!((f.x, f.w, f.h), (32, 3 * 34, 32));
+    assert_eq!(f.y + f.h, cell_rect(7, 0).y, "ends where the names start");
+    let m = pins_model();
+    let (a, b) = (pin_px(&m, 0), pin_px(&m, 1));
+    let (fa, fb) = (arranged(f, false), arranged(f, true));
+    assert!(fb.y > 140, "turned: below the board {fb:?}");
+    // the field turns with the pins, its text stays upright: the same picture, moved
+    assert_eq!(patch(&a, fa), patch(&b, fb));
+    // both lines have ink and sit inside the field
     let mut px = buffer();
     let mut c = Canvas::screen(&mut px).unwrap();
-    render(&ui, &model(), &mut c);
-    common::write_png(&out_dir().join("baud.png"), c.pixels(), WIDTH, HEIGHT);
-    // 48 px cursor value centered, a 20 px neighbour 52 px above and below, the hint at the bottom
-    let cur = common::ink_bbox_in(&c, r(0, 90, 296, 60)).unwrap();
-    assert!(
-        (cur.x + cur.w / 2 - 148).abs() <= 3 && cur.h > 30,
-        "{cur:?}"
-    );
-    assert!(common::ink_bbox_in(&c, r(0, 50, 296, 30)).is_some());
-    assert!(common::ink_bbox_in(&c, r(0, 150, 296, 40)).is_some());
-    assert!(common::ink_bbox_in(&c, r(0, 215, 296, 25)).is_some());
-    // the ends of the list have one neighbour only
-    for (cursor, empty) in [
-        (0, r(0, 50, 296, 30)),
-        (dm_core::leds::BAUD_COUNT - 1, r(0, 160, 296, 40)),
-    ] {
-        let ui = Ui {
-            baud_cursor: cursor,
-            ..ui
-        };
-        let mut px = buffer();
-        let mut c = Canvas::screen(&mut px).unwrap();
-        render(&ui, &model(), &mut c);
-        assert!(common::ink_bbox_in(&c, empty).is_none(), "cursor {cursor}");
+    let ui = Ui {
+        page: Page::Board,
+        board_view: BOARD_VIEW_PINS,
+        ..ui_xiao()
+    };
+    render(&ui, &m, &mut c);
+    for line in 0..2 {
+        let row = r(f.x, f.y + 16 * line, f.w, 16);
+        assert!(common::ink_bbox_in(&c, row).is_some(), "line {line}");
     }
+    // a changing value does not move the unit or the right edge of the number
+    let mut m2 = pins_model();
+    m2.disp_voltage_v = 4.992;
+    m2.disp_current_a = 12.5e-6;
+    let c2 = pin_px(&m2, 0);
+    let unit_col = r(f.x + 68, f.y, 34, 32); // right of the number column
+    assert!(patch(&c2, unit_col).iter().any(|&p| p != 0));
+    // the field has the Power page's text: "5.020 V" / "3.508 mA" (4 digits, SI prefix)
+    let power = |v: f64, u: &str| dm_ui::model::si(v, u);
+    assert_eq!(power(5.020, "V").as_str(), "5.020 V");
+    assert_eq!(power(3.508e-3, "A").as_str(), "3.508 mA");
+    // no INA228 reading: "-" and nothing of the numbers
+    let mut bad = pins_model();
+    bad.ina_ok = false;
+    let e = pin_px(&bad, 0);
+    assert!(patch(&e, f) != patch(&a, f));
+    let ink = patch(&e, f).iter().filter(|&&p| p != 0).count();
+    assert!(ink > 0 && ink < patch(&a, f).iter().filter(|&&p| p != 0).count() / 2);
+    common::write_png(&out_dir().join("pins-supply-bad.png"), &e, WIDTH, HEIGHT);
 }
 
 fn port_ui(mode: PortMode) -> Ui {
@@ -581,94 +682,268 @@ fn port_ui(mode: PortMode) -> Ui {
     }
 }
 
-#[test]
-fn port_settings() {
-    // UART, display view, "Fit" selected: the reference
-    let regions = [
-        ("title", r(30, 0, 240, 40)),
-        ("row 0", r(24, 38, 248, 38)),
-        ("row 1", r(24, 72, 248, 38)),
-        ("row 2", r(24, 106, 248, 38)),
-        ("row 3", r(24, 140, 248, 38)),
-        ("row 4", r(24, 174, 248, 40)),
-        ("hint", r(40, 214, 220, 24)),
-    ];
-    check(
-        "port-settings",
-        "c-port-settings.png",
-        &port_ui(PortMode::Uart),
-        &model(),
-        &regions,
-        2,
-    );
+/// The Settings list opened on row `sel`, scrolled to `top`.
+fn settings_ui(sel: i32, top: usize, edit: bool) -> Ui {
+    Ui {
+        page: Page::Port,
+        port_live: false,
+        port_sel: sel,
+        port_top: top,
+        row_edit: edit,
+        saver_min: 10,
+        back_leds: true,
+        ..ui_xiao()
+    }
 }
 
+/// The list row of the first common row (Backlight): the port's rows come before it.
+fn cs() -> usize {
+    ui_xiao().common_start()
+}
+
+/// Which of the three visible rows (0..3) list row `sel` is drawn in: the list scrolls by itself
+/// to keep the selected row in the middle.
+fn slot(sel: usize) -> usize {
+    sel - dm_core::ui::scroll_top(sel, ui_xiao().settings_rows().1)
+}
+
+type Change = &'static dyn Fn(&mut Ui);
+
+fn render_px(ui: &Ui, m: &Model) -> Vec<u16> {
+    let mut px = buffer();
+    let mut c = Canvas::screen(&mut px).unwrap();
+    render(ui, m, &mut c);
+    px
+}
+
+/// The colour of the left border of the `k`-th visible settings row (0..3).
+fn frame_at(px: &[u16], k: usize) -> u16 {
+    px[(56 + 48 * k + 20) * WIDTH + 21]
+}
+
+/// Pixels of colour `c` in the rows `y0..y1`.
+fn count(px: &[u16], c: u16, (y0, y1): (usize, usize)) -> usize {
+    (y0..y1)
+        .flat_map(|y| (0..WIDTH).map(move |x| (x, y)))
+        .filter(|&(x, y)| px[y * WIDTH + x] == c)
+        .count()
+}
+
+// The Settings page: the common rows first, a border on the selected row (white; the accent colour
+// while its value is edited, then the value turns accent too), the hint changing with it.
 #[test]
-fn port_settings_modes() {
-    // every mode's rows draw: their number and the selected one's frame
-    for (name, ui, rows) in [
+fn settings_page_common_rows() {
+    let accent = dm_ui::draw::COL_ACCENT;
+    let m = model();
+    // rows are y 56..96, 104..144, 152..192; the first visible one is Backlight
+    let c = cs();
+    let browse = render_px(&settings_ui(c as i32, c, false), &m);
+    common::write_png(&out_dir().join("settings.png"), &browse, WIDTH, HEIGHT);
+    let k = slot(c);
+    let band = (56 + 48 * k, 96 + 48 * k);
+    assert_eq!(frame_at(&browse, k), 0xFFFF, "white border");
+    assert_ne!(frame_at(&browse, (k + 1) % 3), 0xFFFF);
+    assert_eq!(count(&browse, accent, band), 0);
+    let edit = render_px(&settings_ui(c as i32, c, true), &m);
+    common::write_png(&out_dir().join("settings-edit.png"), &edit, WIDTH, HEIGHT);
+    assert_eq!(frame_at(&edit, k), accent, "accent border");
+    assert!(count(&edit, accent, band) > 300 + 100, "border and value");
+    // every common row's value shows: changing it changes the picture of the page showing the row
+    let rows: [(usize, Change); 6] = [
+        (0, &|u| u.backlight = 50),
+        (1, &|u| u.saver_min = 0),
+        (2, &|u| u.back_leds = false),
+        (3, &|u| u.rotation = 1),
+        (4, &|u| u.corner_r = 100),
+        (5, &|u| u.boot_screen = 3),
+    ];
+    for (row, f) in rows {
+        let row = c + row;
+        let base = settings_ui(row as i32, 0, false);
+        let mut changed = base.clone();
+        f(&mut changed);
+        let (a, b) = (render_px(&base, &m), render_px(&changed, &m));
+        assert!(a != b, "row {row}'s value is drawn");
+        assert_eq!(frame_at(&a, slot(row)), 0xFFFF, "row {row} selected");
+    }
+    // the third row's border when it is selected
+    let third = render_px(&settings_ui(c as i32 + 2, 0, false), &m);
+    assert_eq!(frame_at(&third, slot(c + 2)), 0xFFFF);
+    assert_ne!(frame_at(&third, (slot(c + 2) + 1) % 3), 0xFFFF);
+}
+
+// The corner radius row: while its value is edited the calibration frame is drawn over the page
+// (the red frame at the edge, the markers on the corners' arcs); it goes with the edit.
+#[test]
+fn settings_corner_row_shows_the_frame() {
+    let m = model();
+    let red = dm_ui::draw::COL_RED;
+    let ui = |edit: bool, r: u8| Ui {
+        corner_r: r,
+        ..settings_ui(cs() as i32 + 4, 0, edit)
+    };
+    let browse = render_px(&ui(false, 80), &m);
+    let edit = render_px(&ui(true, 80), &m);
+    common::write_png(
+        &out_dir().join("settings-corner-edit.png"),
+        &edit,
+        WIDTH,
+        HEIGHT,
+    );
+    // the frame's straight top edge: red along the top at y 0..2 in the middle
+    let at = |px: &[u16], x: usize, y: usize| px[y * WIDTH + x];
+    assert_ne!(at(&browse, WIDTH / 2, 0), red, "no frame while browsing");
+    assert_eq!(at(&edit, WIDTH / 2, 0), red, "frame while editing");
+    assert_eq!(at(&edit, WIDTH / 2, HEIGHT - 1), red);
+    assert_eq!(at(&edit, 0, HEIGHT / 2), red);
+    // the row labels are still there
+    assert_eq!(
+        frame_at(&edit, slot(cs() + 4)),
+        accent_of(&edit),
+        "the row's own accent border"
+    );
+    // the radius is the edited value: another radius draws another frame
+    assert!(render_px(&ui(true, 60), &m) != edit);
+    // other rows' edits show no frame
+    let other = render_px(&settings_ui(cs() as i32 + 1, cs(), true), &m);
+    assert_ne!(at(&other, WIDTH / 2, 0), red);
+}
+
+fn accent_of(_: &[u16]) -> u16 {
+    dm_ui::draw::COL_ACCENT
+}
+
+// The list scrolls by whole rows with the selected row always shown; the title and the hint stay
+// put, and the port's rows follow the common ones.
+#[test]
+fn settings_page_scrolls() {
+    let m = model();
+    let top = render_px(&settings_ui(0, 0, false), &m);
+    common::write_png(&out_dir().join("settings-top.png"), &top, WIDTH, HEIGHT);
+    // UART grove list (11 rows): the last row (view) selected → rows 8, 9, 10 are shown
+    let end_ui = settings_ui(10, 8, false);
+    let end = render_px(&end_ui, &m);
+    common::write_png(
+        &out_dir().join("settings-scrolled.png"),
+        &end,
+        WIDTH,
+        HEIGHT,
+    );
+    // the selected row is the third visible one
+    assert_eq!(frame_at(&end, 2), 0xFFFF);
+    assert_ne!(frame_at(&end, 0), 0xFFFF);
+    assert_ne!(frame_at(&end, 1), 0xFFFF);
+    // the title and the hint rows are the same as on the first screen
+    let band = |px: &[u16], y0: usize, y1: usize| px[y0 * WIDTH..y1 * WIDTH].to_vec();
+    assert!(band(&top, 0, 50) == band(&end, 0, 50), "title stays");
+    assert!(band(&top, 200, 240) == band(&end, 200, 240), "hint stays");
+    assert!(band(&top, 56, 196) != band(&end, 56, 196), "rows moved");
+    // a state without a scroll position still shows the selected row
+    let lazy = render_px(&settings_ui(10, 0, false), &m);
+    assert!(lazy == end);
+    // the rows (not the title, not the hint) sit inside the visible area: the corner mask does
+    // not touch them
+    let masked = render_px(&end_ui, &{
+        let mut m = model();
+        m.corner_r = 80;
+        m
+    });
+    let unmasked = render_px(&end_ui, &{
+        let mut m = model();
+        m.corner_r = 0;
+        m
+    });
+    assert!(band(&masked, 52, 200) == band(&unmasked, 52, 200));
+}
+
+// The port rows by mode (labels and values), the baud row while it is edited, the display view's
+// rows.
+#[test]
+fn settings_page_port_rows() {
+    let accent = dm_ui::draw::COL_ACCENT;
+    // the port's `Mode` row is the second one of the list
+    let mode = render_px(&settings_ui(1, 0, false), &model());
+    assert_eq!(frame_at(&mode, 1), 0xFFFF, "selected, second visible row");
+    // baud: shown as in effect; while edited the draft, bracketed, in accent
+    let base = Ui {
+        baud_idx: 5,
+        baud_cursor: 5,
+        ..settings_ui(2, 0, false)
+    };
+    let mut m = model();
+    m.baud = dm_core::leds::BAUD_RATES[5];
+    let browse = render_px(&base, &m);
+    let editing = Ui {
+        row_edit: true,
+        baud_cursor: 7,
+        ..base.clone()
+    };
+    let e = render_px(&editing, &m);
+    common::write_png(&out_dir().join("settings-baud.png"), &e, WIDTH, HEIGHT);
+    assert_eq!(
+        count(&browse, accent, (56, 200)),
+        0,
+        "no accent while browsing"
+    );
+    assert!(count(&e, accent, (56, 200)) > 300 + 100);
+    let other = Ui {
+        baud_cursor: 8,
+        ..editing.clone()
+    };
+    assert!(render_px(&other, &m) != e, "the draft is what is shown");
+    // the hint of an edited port row: apply / cancel, unlike a common row's
+    let common_edit = render_px(
+        &Ui {
+            port_sel: cs() as i32,
+            port_top: cs(),
+            ..editing.clone()
+        },
+        &m,
+    );
+    assert!(
+        e[205 * WIDTH..236 * WIDTH] != common_edit[205 * WIDTH..236 * WIDTH],
+        "the port row's hint differs from a common row's"
+    );
+    // every mode's list draws, its last row selected and framed
+    for (name, ui) in [
         (
             "uart-log",
             Ui {
-                port_view: PortView::Main,
                 uart_ts: true,
-                port_sel: 1,
                 ..port_ui(PortMode::Uart)
             },
-            5,
         ),
         (
             "io-xiao",
             Ui {
-                port_view: PortView::Main,
-                port_sel: 0,
+                grove: false,
                 ..port_ui(PortMode::Io)
             },
-            3,
-        ),
-        (
-            "io-grove",
-            Ui {
-                grove: true,
-                port_view: PortView::Main,
-                io_type: IoType::Dht,
-                port_sel: 2,
-                ..port_ui(PortMode::Io)
-            },
-            4,
         ),
         (
             "i2c-device",
             Ui {
                 i2c_role: I2cRole::Device,
                 i2c_emu: 3,
-                port_view: PortView::Log,
-                port_sel: 3,
                 ..port_ui(PortMode::I2c)
             },
-            5,
         ),
     ] {
-        let mut px = buffer();
-        let mut c = Canvas::screen(&mut px).unwrap();
-        render(&ui, &model(), &mut c);
+        let (_, n) = ui.settings_rows();
+        let ui = Ui {
+            port_view: PortView::Main,
+            port_sel: n as i32 - 1,
+            port_top: n - 3,
+            ..ui
+        };
+        let px = render_px(&ui, &model());
         common::write_png(
-            &out_dir().join(format!("port-settings-{name}.png")),
-            c.pixels(),
+            &out_dir().join(format!("settings-{name}.png")),
+            &px,
             WIDTH,
             HEIGHT,
         );
-        // each row is a bordered box: its border is lit on a column inside the box's left edge
-        let lit = (0..6)
-            .filter(|i| c.get(40, 42 + 34 * i + 16) != Some(0))
-            .count();
-        assert_eq!(lit, rows, "{name}");
-        let sel = ui.port_sel;
-        assert_eq!(
-            c.get(31, 42 + 34 * sel + 16),
-            Some(dm_ui::draw::COL_ACCENT),
-            "{name}: selected frame"
-        );
+        assert_eq!(frame_at(&px, 2), 0xFFFF, "{name}: selected frame");
     }
 }
 
@@ -928,4 +1203,263 @@ fn logic_tail_newest_three_whole_lines() {
         t.as_str(),
         "0x40 INA226: config\n0x77 BMP280: data -> 1013.2x hPa\nplain uart text that is longer th"
     );
+}
+
+// -- the Power page's HOLD and measured window --
+
+/// The status line's band and the hint line's.
+const STATUS_BAND: (usize, usize) = (212, 240);
+const HINT_BAND: (usize, usize) = (192, 212);
+
+fn band(px: &[u16], (y0, y1): (usize, usize)) -> Vec<u16> {
+    px[y0 * WIDTH..y1 * WIDTH].to_vec()
+}
+
+fn power_ui(view: usize) -> Ui {
+    Ui {
+        page: Page::Power,
+        power_view: view,
+        ..ui_xiao()
+    }
+}
+
+#[test]
+fn power_hold_tag_in_the_status_line() {
+    let accent = dm_ui::draw::COL_ACCENT;
+    let m = model();
+    for view in [0, 1] {
+        let held_ui = Ui {
+            power_hold: true,
+            ..power_ui(view)
+        };
+        let live = render_px(&power_ui(view), &m);
+        let held = render_px(&held_ui, &m);
+        common::write_png(
+            &out_dir().join(format!("power{view}-hold.png")),
+            &held,
+            WIDTH,
+            HEIGHT,
+        );
+        assert_eq!(
+            band(&live, (0, STATUS_BAND.0)),
+            band(&held, (0, STATUS_BAND.0)),
+            "view {view}: the values and the title are the model's, the tag only joins the status"
+        );
+        assert!(band(&live, STATUS_BAND) != band(&held, STATUS_BAND));
+        assert_eq!(count(&live, accent, STATUS_BAND), 0, "no tag live");
+        assert!(count(&held, accent, STATUS_BAND) > 20, "HOLD in the accent");
+        // the status and the tag stay inside the visible area of the rounded corners
+        let mut with_mask = m.clone();
+        with_mask.corner_r = 80;
+        let masked = render_px(&held_ui, &with_mask);
+        assert!(band(&masked, STATUS_BAND) == band(&held, STATUS_BAND));
+    }
+    // the graph has no hold: a stray flag shows nothing
+    let g = Ui {
+        power_hold: true,
+        ..power_ui(3)
+    };
+    assert_eq!(status_tag(&g), None);
+    assert!(render_px(&g, &m) == render_px(&power_ui(3), &m));
+}
+
+#[test]
+fn power_statistics_window_status_and_hint() {
+    let accent = dm_ui::draw::COL_ACCENT;
+    let mut m = model();
+    m.stats.started = true;
+    m.stats.last_us = 5_000_000;
+    m.now_us = 5_000_000;
+    let ui = |stopped: bool| Ui {
+        stats_stopped: stopped,
+        ..power_ui(2)
+    };
+    let run = render_px(&ui(false), &m);
+    let stop = render_px(&ui(true), &m);
+    common::write_png(&out_dir().join("power2-run.png"), &run, WIDTH, HEIGHT);
+    common::write_png(&out_dir().join("power2-stop.png"), &stop, WIDTH, HEIGHT);
+    assert_eq!(status_tag(&ui(false)), Some("RUN"));
+    assert_eq!(status_tag(&ui(true)), Some("STOP"));
+    assert_eq!(stats_hint(&ui(false), &m), "click = stop");
+    assert_eq!(stats_hint(&ui(true), &m), "click = new");
+    // nothing sampled yet: the first click starts it
+    let mut empty = m.clone();
+    empty.stats.started = false;
+    assert_eq!(stats_hint(&ui(false), &empty), "click = start");
+    // the table is the same, the tag and the hint differ
+    assert!(band(&run, (0, HINT_BAND.0)) == band(&stop, (0, HINT_BAND.0)));
+    assert!(band(&run, HINT_BAND) != band(&stop, HINT_BAND), "the hint");
+    assert!(
+        band(&run, STATUS_BAND) != band(&stop, STATUS_BAND),
+        "the tag"
+    );
+    assert!(count(&run, accent, STATUS_BAND) > 10);
+    assert!(count(&stop, accent, STATUS_BAND) > 10);
+    // the hint and the tag are inside the visible area (the corner mask leaves them alone)
+    let mut masked_m = m.clone();
+    masked_m.corner_r = 80;
+    let masked = render_px(&ui(true), &masked_m);
+    assert!(band(&masked, (HINT_BAND.0, 240)) == band(&stop, (HINT_BAND.0, 240)));
+    // the other views have no window tag
+    assert_eq!(status_tag(&power_ui(0)), None);
+    assert_eq!(status_tag(&power_ui(3)), None);
+}
+
+// -- the Settings page's version line and the scrolling --
+
+#[test]
+fn settings_version_line() {
+    let mut m = model();
+    m.version = fixed("v0.4.1-rust.9");
+    let ui = settings_ui(cs() as i32, 0, false);
+    let with = render_px(&ui, &m);
+    common::write_png(
+        &out_dir().join("settings-version.png"),
+        &with,
+        WIDTH,
+        HEIGHT,
+    );
+    let mut none = m.clone();
+    none.version = fixed("");
+    let without = render_px(&ui, &none);
+    // the ink the version adds: between the last row (ends 192) and the hint, centred
+    let mut diff = buffer();
+    let mut cv = Canvas::screen(&mut diff).unwrap();
+    for y in 0..HEIGHT {
+        for x in 0..WIDTH {
+            let (a, b) = (with[y * WIDTH + x], without[y * WIDTH + x]);
+            cv.set(x as i32, y as i32, if a == b { 0 } else { 0xFFFF });
+        }
+    }
+    let ink = common::ink_bbox(&cv, 0).expect("the version is drawn");
+    assert!(
+        ink.y >= 192 && ink.y + ink.h <= 212,
+        "{ink:?}: under the rows, above the hint"
+    );
+    assert!(
+        (ink.x + ink.w / 2 - WIDTH as i32 / 2).abs() <= 2,
+        "{ink:?}: centred"
+    );
+    // inside the visible area: the corner mask (80 px) does not touch it
+    m.corner_r = 80;
+    assert!(band(&render_px(&ui, &m), (192, 212)) == band(&with, (192, 212)));
+    // dim, like the hint
+    assert_eq!(
+        count(&with, 0xFFFF, (192, 212)),
+        0,
+        "never the bright colour"
+    );
+}
+
+#[test]
+fn settings_selected_row_in_the_middle() {
+    let m = model();
+    // a long list: from the second row on the selected row is the middle one, down to the end
+    for (sel, want_slot) in [(0, 0), (1, 1), (2, 1), (5, 1), (8, 1), (9, 1), (10, 2)] {
+        let px = render_px(&settings_ui(sel, 0, false), &m);
+        assert_eq!(
+            frame_at(&px, want_slot),
+            0xFFFF,
+            "row {sel} in slot {want_slot}"
+        );
+        assert_eq!(slot(sel as usize), want_slot);
+    }
+}
+
+// -- the arrangements turn with the display's rotation --
+
+#[test]
+fn pins_arrangement_turns_with_the_rotation() {
+    use dm_ui::pages::board::{arranged, cell_rect, pin_slot};
+    // the mapping: an involution that keeps the rectangles, in the drawing's own box
+    for slot in 0..14 {
+        for line in 0..3 {
+            let c = cell_rect(slot, line);
+            let t = arranged(c, true);
+            assert_eq!((t.w, t.h), (c.w, c.h));
+            assert_eq!(arranged(t, true), c, "turning twice is nothing");
+            assert_eq!(arranged(c, false), c);
+        }
+    }
+    // D0 is the bottom row's first pin next to the USB connector: bottom left as drawn, top
+    // right when the Mate stands the other way round
+    let d0 = cell_rect(pin_slot(0), 0);
+    let flipped = arranged(d0, true);
+    assert!(d0.x < 60 && d0.y > 140, "{d0:?}");
+    assert!(flipped.x > 200 && flipped.y < 80, "{flipped:?}");
+    // a top row pin goes to the bottom row
+    let d10 = cell_rect(pin_slot(10), 0);
+    assert!(d10.y < 80 && arranged(d10, true).y > 140);
+    // the pictures: the same box, the USB connector changes sides, the glyphs are upright (a
+    // cell is the same picture, only moved)
+    let m = pins_model();
+    let ui = |rotation: u8| Ui {
+        page: Page::Board,
+        board_view: BOARD_VIEW_PINS,
+        rotation,
+        ..ui_xiao()
+    };
+    let (a, b) = (render_px(&ui(0), &m), render_px(&ui(1), &m));
+    common::write_png(&out_dir().join("pins-rotated.png"), &b, WIDTH, HEIGHT);
+    assert!(a != b);
+    let patch = |px: &[u16], c: Rect| -> Vec<u16> {
+        (0..c.h)
+            .flat_map(|y| (0..c.w).map(move |x| (x, y)))
+            .map(|(x, y)| px[((c.y + y) * WIDTH as i32 + c.x + x) as usize])
+            .collect()
+    };
+    for slot in 0..14 {
+        for line in 0..3 {
+            if (7..10).contains(&slot) && line > 0 {
+                continue; // the supply field's cells, tested on their own
+            }
+            let c = cell_rect(slot, line);
+            assert!(
+                patch(&a, c) == patch(&b, arranged(c, true)),
+                "slot {slot} line {line}: the same text, only moved"
+            );
+        }
+    }
+    // the USB connector box (x 18..34 as drawn): on the left, then on the right
+    let usb_left = |px: &[u16]| px[110 * WIDTH + 19] != 0;
+    let usb_right = |px: &[u16]| px[110 * WIDTH + 268] != 0;
+    assert!(usb_left(&a) && !usb_left(&b));
+    assert!(usb_right(&b) && !usb_right(&a));
+}
+
+#[test]
+fn rotation_leaves_the_other_views_alone() {
+    // the views that draw no physical arrangement are the same with the display turned: the
+    // menu, every Power view, the Board summary, the Port page's live views (the logic view's
+    // two traces are signals in a list, not the connector's pins)
+    let m = board_model();
+    let mut uis = vec![Ui {
+        page: Page::Menu,
+        ..ui_xiao()
+    }];
+    uis.extend((0..4).map(power_ui));
+    uis.push(Ui {
+        page: Page::Board,
+        ..ui_xiao()
+    });
+    for view in [PortView::Main, PortView::Log, PortView::Logic] {
+        uis.push(Ui {
+            page: Page::Port,
+            port_live: true,
+            port_view: view,
+            ..ui_xiao()
+        });
+    }
+    for ui in uis {
+        let turned = Ui {
+            rotation: 1,
+            ..ui.clone()
+        };
+        assert!(
+            render_px(&ui, &m) == render_px(&turned, &m),
+            "{:?} view {} differs with the rotation",
+            ui.page,
+            ui.power_view
+        );
+    }
 }

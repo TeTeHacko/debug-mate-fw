@@ -1,4 +1,5 @@
 // Host tests: LED frame (vs. stock updateBaudLED), button, encoder, UI navigation.
+#include <cstring>
 #include <cstdint>
 #include <initializer_list>
 #include <string>
@@ -119,19 +120,110 @@ static void test_button()
     }
 }
 
+// A wheel: move(count delta, A/B state) = one poll of 5 ms; rest(ms) = polls with nothing changing.
+struct Wheel {
+    dm_encoder_t e;
+    uint32_t t = 1000;
+    unsigned ab = 0;
+    int steps = 0;
+    Wheel() { dm_encoder_init(&e); }
+    void move(int delta, unsigned new_ab)
+    {
+        ab = new_ab;
+        steps += dm_encoder_update(&e, delta, ab, t);
+        t += 5;
+    }
+    void rest(int ms = 30)
+    {
+        for (int i = 0; i < ms / 5; i++) {
+            steps += dm_encoder_update(&e, 0, ab, t);
+            t += 5;
+        }
+    }
+};
+
 static void test_encoder()
 {
-    int32_t acc = 0;
-    CHECK(dm_encoder_steps(&acc, 3) == 0 && acc == 3, "incomplete step");
-    CHECK(dm_encoder_steps(&acc, 1) == 1 && acc == 0, "completed step");
-    CHECK(dm_encoder_steps(&acc, -9) == -2 && acc == -1, "two back + remainder: acc=%d", acc);
-    CHECK(dm_encoder_steps(&acc, 1) == 0 && acc == 0, "remainder cancels out");
-    CHECK(dm_encoder_steps(&acc, 2) == 0 && dm_encoder_steps(&acc, -2) == 0 && acc == 0, "jitter in place");
+    {
+        Wheel w; // clean detents: 4 counts then rest
+        for (int i = 0; i < 3; i++) {
+            w.move(1, 1), w.move(1, 3), w.move(1, 2), w.move(1, 0);
+            w.rest();
+        }
+        CHECK(w.steps == 3 && w.e.accum == 0, "clean detents: %d", w.steps);
+    }
+    {
+        Wheel w; // bounce at a detent: +1 -1 +1 -1 and rest -> nothing
+        w.move(1, 1), w.move(-1, 0), w.move(1, 1), w.move(-1, 0);
+        w.rest();
+        CHECK(w.steps == 0 && w.e.accum == 0, "bounce: %d", w.steps);
+    }
+    {
+        Wheel w; // a detent of 3 counts (a missed edge) is still one step, and nothing is left behind
+        w.move(1, 1), w.move(1, 3), w.move(1, 2);
+        w.rest();
+        CHECK(w.steps == 1 && w.e.accum == 0, "3-count detent: %d", w.steps);
+        w.move(1, 0), w.move(1, 1), w.move(1, 3), w.move(1, 2);
+        w.rest();
+        CHECK(w.steps == 2 && w.e.accum == 0, "the next one is not early: %d", w.steps);
+    }
+    {
+        Wheel w; // a half detent (1 count) and back is nothing; 2 counts count as a step
+        w.move(1, 1);
+        w.rest();
+        CHECK(w.steps == 0 && w.e.accum == 0, "1 count: %d", w.steps);
+        w.move(-1, 0), w.move(-1, 2);
+        w.rest();
+        CHECK(w.steps == -1, "2 counts back: %d", w.steps);
+    }
+    {
+        Wheel w; // 2 + 2 split across a rest: each half is a step by itself (2 counts each) -> 2 steps
+        w.move(1, 1), w.move(1, 3);
+        w.rest();
+        w.move(1, 2), w.move(1, 0);
+        w.rest();
+        CHECK(w.steps == 2 && w.e.accum == 0, "2+2 split: %d", w.steps);
+    }
+    {
+        Wheel w; // fast spinning: states change every poll, steps come per 4 counts, the rest settles the rest
+        for (int i = 0; i < 41; i++) {
+            w.move(1, (unsigned)(i & 3));
+        }
+        CHECK(w.steps == 10 && w.e.accum == 1, "spinning: %d acc %d", w.steps, w.e.accum);
+        w.rest();
+        CHECK(w.steps == 10 && w.e.accum == 0, "1 leftover is dropped: %d", w.steps);
+    }
+    {
+        Wheel w; // direction reversal: 3 forward, 3 back within one movement -> 0; then a full back detent
+        w.move(1, 1), w.move(1, 3), w.move(1, 2);
+        w.move(-1, 3), w.move(-1, 1), w.move(-1, 0);
+        w.rest();
+        CHECK(w.steps == 0 && w.e.accum == 0, "reversal: %d", w.steps);
+        w.move(-1, 2), w.move(-1, 3), w.move(-1, 1), w.move(-1, 0);
+        w.rest();
+        CHECK(w.steps == -1, "back detent: %d", w.steps);
+    }
+    {
+        Wheel w; // a rest is handled once: holding still emits nothing more
+        w.move(1, 1), w.move(1, 3), w.move(1, 2);
+        w.rest(30);
+        int s = w.steps;
+        w.rest(200);
+        CHECK(s == 1 && w.steps == 1, "once: %d", w.steps);
+    }
+    {
+        Wheel w; // a short pause (< 20 ms) between the edges of one detent does not rest early
+        w.move(1, 1), w.move(1, 3);
+        w.rest(10);
+        w.move(1, 2), w.move(1, 0);
+        w.rest();
+        CHECK(w.steps == 1 && w.e.accum == 0, "short pause: %d", w.steps);
+    }
 }
 
 static std::string rows_of(const dm_ui_t &ui)
 {
-    static const char *names[] = {"port", "mode", "baud", "time", "type", "role", "device", "view", "fit"};
+    static const char *names[] = {"port", "mode", "baud", "time", "type", "role", "device", "view", "fit", "pullups"};
     dm_port_row_t r[DM_PORT_ROWS_MAX];
     int n = dm_ui_port_rows(&ui, r);
     std::string s;
@@ -139,71 +231,83 @@ static std::string rows_of(const dm_ui_t &ui)
     return s;
 }
 
+// Settings helpers: the index of a row in the whole list, and "edit a row to a value": the row is selected, a
+// click enters it, the wheel walks to the value, a click confirms. Returns the confirming click's action.
+static int set_index(const dm_ui_t &ui, dm_port_row_t row)
+{
+    dm_port_row_t r[DM_SET_ROWS_MAX];
+    int n = dm_ui_set_rows(&ui, r);
+    for (int i = 0; i < n; i++) {
+        if (r[i] == row) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+static dm_ui_act_t set_row(dm_ui_t *ui, dm_port_row_t row, int value)
+{
+    ui->set_edit = false;
+    ui->port_sel = set_index(*ui, row);
+    dm_ui_handle(ui, DM_EV_CLICK);
+    for (int guard = 0; guard < 40 && ui->set_val != value; guard++) {
+        int before = ui->set_val;
+        dm_ui_handle(ui, ui->set_val < value ? DM_EV_CW : DM_EV_CCW);
+        if (ui->set_val == before) {
+            break; // the value is not reachable (not allowed here)
+        }
+    }
+    return dm_ui_handle(ui, DM_EV_CLICK);
+}
+
 static void test_port_modes()
 {
     dm_ui_t ui;
     dm_ui_init(&ui);
     CHECK(ui.port_mode == DM_PORT_UART && ui.grove, "boot: UART on Grove");
-    CHECK(rows_of(ui) == "port,mode,baud,time,view", "%s", rows_of(ui).c_str());
+    CHECK(rows_of(ui) == "port,mode,baud,view,time", "%s", rows_of(ui).c_str());
     dm_ui_handle(&ui, DM_EV_CLICK); // menu → port live
     dm_ui_handle(&ui, DM_EV_CLICK); // → settings
-    dm_ui_handle(&ui, DM_EV_CW);    // mode row
     // Grove: UART → I2C → IO → UART.
-    CHECK(dm_ui_handle(&ui, DM_EV_CLICK) == DM_ACT_PORT_CHANGED && ui.port_mode == DM_PORT_I2C, "I2C");
+    CHECK(set_row(&ui, DM_ROW_MODE, DM_PORT_I2C) == DM_ACT_PORT_CHANGED && ui.port_mode == DM_PORT_I2C, "I2C");
     CHECK(rows_of(ui) == "port,mode,role,view" && ui.i2c_role == DM_I2C_MASTER, "%s", rows_of(ui).c_str());
-    dm_ui_handle(&ui, DM_EV_CLICK);
-    CHECK(ui.port_mode == DM_PORT_IO && rows_of(ui) == "port,mode,type,view", "IO: %s", rows_of(ui).c_str());
-    // IO type cycles levels → DHT → ultrasonic → output → levels.
-    dm_ui_handle(&ui, DM_EV_CW);
-    CHECK(ui.port_sel == 2, "type row");
-    dm_ui_handle(&ui, DM_EV_CLICK);
-    dm_ui_handle(&ui, DM_EV_CLICK);
+    set_row(&ui, DM_ROW_MODE, DM_PORT_IO);
+    CHECK(ui.port_mode == DM_PORT_IO && rows_of(ui) == "port,mode,type,view", "IO on Grove: %s", rows_of(ui).c_str());
+    // IO type: levels → DHT → ultrasonic → output.
+    set_row(&ui, DM_ROW_IO_TYPE, DM_IO_ULTRASONIC);
     CHECK(ui.io_type == DM_IO_ULTRASONIC, "ultrasonic");
     // Output: in the live view the wheel sets pin 1 (CW high, CCW low); click still opens the settings.
-    dm_ui_handle(&ui, DM_EV_CLICK);
+    set_row(&ui, DM_ROW_IO_TYPE, DM_IO_OUTPUT);
     CHECK(ui.io_type == DM_IO_OUTPUT && ui.io_out, "output starts high (released)");
     dm_ui_handle(&ui, DM_EV_LONG);
     CHECK(dm_ui_handle(&ui, DM_EV_CCW) == DM_ACT_IO_OUT && !ui.io_out && ui.port_live, "CCW = low");
     CHECK(dm_ui_handle(&ui, DM_EV_CW) == DM_ACT_IO_OUT && ui.io_out, "CW = high");
     dm_ui_handle(&ui, DM_EV_CLICK);
     CHECK(!ui.port_live && ui.port_sel == 0, "click = settings");
-    dm_ui_handle(&ui, DM_EV_CW);
-    dm_ui_handle(&ui, DM_EV_CW);
-    dm_ui_handle(&ui, DM_EV_CLICK);
-    dm_ui_handle(&ui, DM_EV_CLICK);
-    dm_ui_handle(&ui, DM_EV_CLICK);
+    set_row(&ui, DM_ROW_IO_TYPE, DM_IO_ULTRASONIC);
     CHECK(ui.io_type == DM_IO_ULTRASONIC, "back to ultrasonic: %d", ui.io_type);
     // Switching to the XIAO port: an active IO type falls back to the passive levels and the
     // type row disappears.
-    dm_ui_handle(&ui, DM_EV_CW); // the view row
-    dm_ui_handle(&ui, DM_EV_CW);
-    CHECK(ui.port_sel == 0, "wraps to the port row");
-    CHECK(dm_ui_handle(&ui, DM_EV_CLICK) == DM_ACT_PORT_CHANGED && !ui.grove && ui.port_mode == DM_PORT_IO &&
-              ui.io_type == DM_IO_LEVELS && rows_of(ui) == "port,mode,view",
+    CHECK(set_row(&ui, DM_ROW_PORT, 0) == DM_ACT_PORT_CHANGED && !ui.grove && ui.port_mode == DM_PORT_IO &&
+              ui.io_type == DM_IO_LEVELS && rows_of(ui) == "port,mode,pullups,view",
           "XIAO: IO levels only (%s)", rows_of(ui).c_str());
     // On XIAO: IO → UART → I2C (always arriving as the sniffer: nothing driven) → IO.
-    dm_ui_handle(&ui, DM_EV_CW);
-    dm_ui_handle(&ui, DM_EV_CLICK);
+    set_row(&ui, DM_ROW_MODE, DM_PORT_UART);
     CHECK(ui.port_mode == DM_PORT_UART, "IO → UART");
-    dm_ui_handle(&ui, DM_EV_CLICK);
+    set_row(&ui, DM_ROW_MODE, DM_PORT_I2C);
     CHECK(ui.port_mode == DM_PORT_I2C && ui.i2c_role == DM_I2C_SNIFF, "UART → I2C sniff on XIAO (%d)", ui.i2c_role);
     // the role row: sniff → device → master (explicit choices on XIAO) → sniff
-    dm_ui_handle(&ui, DM_EV_CW);
-    dm_ui_handle(&ui, DM_EV_CLICK);
-    CHECK(ui.i2c_role == DM_I2C_DEVICE && rows_of(ui) == "port,mode,role,device,view", "device: %s", rows_of(ui).c_str());
-    dm_ui_handle(&ui, DM_EV_CW);
-    CHECK(dm_ui_handle(&ui, DM_EV_CLICK) == DM_ACT_EMU_KIND && ui.i2c_emu == 1, "device kind → AHT20");
-    dm_ui_handle(&ui, DM_EV_CCW);
-    dm_ui_handle(&ui, DM_EV_CLICK);
+    set_row(&ui, DM_ROW_I2C_ROLE, DM_I2C_DEVICE);
+    CHECK(ui.i2c_role == DM_I2C_DEVICE && rows_of(ui) == "port,mode,pullups,role,device,view", "device: %s", rows_of(ui).c_str());
+    CHECK(set_row(&ui, DM_ROW_I2C_EMU, 1) == DM_ACT_EMU_KIND && ui.i2c_emu == 1, "device kind → AHT20");
+    set_row(&ui, DM_ROW_I2C_ROLE, DM_I2C_MASTER);
     CHECK(ui.i2c_role == DM_I2C_MASTER, "master on XIAO as an explicit choice (%d)", ui.i2c_role);
     // leaving I2C and coming back: the sniffer again, not the master
-    dm_ui_handle(&ui, DM_EV_CCW);
-    dm_ui_handle(&ui, DM_EV_CLICK);
+    set_row(&ui, DM_ROW_MODE, DM_PORT_IO);
     CHECK(ui.port_mode == DM_PORT_IO, "I2C → IO");
-    dm_ui_handle(&ui, DM_EV_CLICK);
-    dm_ui_handle(&ui, DM_EV_CLICK);
+    set_row(&ui, DM_ROW_MODE, DM_PORT_I2C);
     CHECK(ui.port_mode == DM_PORT_I2C && ui.i2c_role == DM_I2C_SNIFF, "back in I2C on XIAO: sniff (%d)", ui.i2c_role);
-    dm_ui_handle(&ui, DM_EV_CLICK);
+    set_row(&ui, DM_ROW_MODE, DM_PORT_IO);
     CHECK(ui.port_mode == DM_PORT_IO, "I2C → IO");
     // Grove I2C master, then the port goes to XIAO (e.g. dmctl target xiao): normalize → sniff.
     dm_port_mode_t m = DM_PORT_I2C;
@@ -223,15 +327,16 @@ static void test_port_modes()
     CHECK(dm_port_normalize(false, &m, &io, &role) && m == DM_PORT_IO && io == DM_IO_LEVELS, "output on XIAO → levels");
     CHECK(!dm_port_normalize(true, &m, &io, &role), "Grove allows everything");
     // A row index past the rows of a shorter mode is clamped.
-    ui.port_sel = 5;
+    ui.set_edit = false;
+    ui.port_sel = 20;
     ui.port_mode = DM_PORT_I2C;
     ui.grove = true;
     dm_ui_handle(&ui, DM_EV_CW);
     CHECK(ui.port_sel == 1, "clamped then moved: %d", ui.port_sel);
 }
 
-// The port row on XIAO in I2C / IO: XIAO → XIAO+PU (the Mate's pull-ups) → Grove → XIAO; in UART
-// there is no pull-up step, and leaving I2C / IO for UART drops them.
+// The Pull-ups row: only on the XIAO port in I2C / IO; the port row is just XIAO / Grove; the stored value
+// survives the row disappearing; a confirm applies, a long press cancels.
 static void test_pullups()
 {
     dm_ui_t ui;
@@ -242,19 +347,33 @@ static void test_pullups()
     ui.grove = false;
     ui.port_mode = DM_PORT_I2C;
     ui.i2c_role = DM_I2C_SNIFF;
-    CHECK(!ui.pullups, "off by default");
-    CHECK(dm_ui_handle(&ui, DM_EV_CLICK) == DM_ACT_PORT_CHANGED && !ui.grove && ui.pullups, "XIAO → XIAO+PU");
-    CHECK(dm_ui_handle(&ui, DM_EV_CLICK) == DM_ACT_PORT_CHANGED && ui.grove && !ui.pullups, "XIAO+PU → Grove");
-    CHECK(dm_ui_handle(&ui, DM_EV_CLICK) == DM_ACT_PORT_CHANGED && !ui.grove && !ui.pullups, "Grove → XIAO");
+    CHECK(dm_ui_row_count(DM_ROW_PORT) == 2 && dm_ui_row_count(DM_ROW_PULLUPS) == 2, "port: XIAO / Grove; pull-ups: off / on");
+    CHECK(!ui.pullups && rows_of(ui) == "port,mode,pullups,role,view", "off by default: %s", rows_of(ui).c_str());
+    CHECK(set_row(&ui, DM_ROW_PULLUPS, 1) == DM_ACT_PORT_CHANGED && !ui.grove && ui.pullups, "confirm: on");
+    CHECK(set_row(&ui, DM_ROW_PULLUPS, 1) == DM_ACT_NONE, "same value = no action");
+    // cancel keeps the value
+    ui.port_sel = set_index(ui, DM_ROW_PULLUPS);
+    ui.set_edit = false;
     dm_ui_handle(&ui, DM_EV_CLICK);
-    CHECK(ui.pullups, "XIAO+PU again");
-    dm_ui_handle(&ui, DM_EV_CW); // the mode row: I2C → IO keeps them, IO → UART drops them
-    dm_ui_handle(&ui, DM_EV_CLICK);
-    CHECK(ui.port_mode == DM_PORT_IO && ui.pullups, "IO levels keeps the pull-ups");
-    dm_ui_handle(&ui, DM_EV_CLICK);
-    CHECK(ui.port_mode == DM_PORT_UART && !ui.pullups, "UART: no pull-ups");
-    dm_ui_handle(&ui, DM_EV_CCW); // the port row in UART: straight to Grove
-    CHECK(dm_ui_handle(&ui, DM_EV_CLICK) == DM_ACT_PORT_CHANGED && ui.grove && !ui.pullups, "UART: XIAO → Grove");
+    CHECK(ui.set_val == 1, "editing: on");
+    dm_ui_handle(&ui, DM_EV_CCW);
+    CHECK(ui.set_val == 0 && ui.pullups, "off picked, not applied");
+    CHECK(dm_ui_handle(&ui, DM_EV_LONG) == DM_ACT_NONE && !ui.set_edit && ui.pullups, "long cancels");
+    // the IO mode (XIAO: the passive levels) has the row too
+    set_row(&ui, DM_ROW_MODE, DM_PORT_IO);
+    CHECK(ui.pullups && rows_of(ui) == "port,mode,pullups,view", "IO: %s", rows_of(ui).c_str());
+    // UART and Grove: no row, the value is kept
+    set_row(&ui, DM_ROW_MODE, DM_PORT_UART);
+    CHECK(ui.pullups && rows_of(ui) == "port,mode,baud,view,time", "UART: no row, value kept: %s", rows_of(ui).c_str());
+    set_row(&ui, DM_ROW_MODE, DM_PORT_I2C);
+    CHECK(ui.pullups && rows_of(ui).find("pullups") != std::string::npos, "back in I2C: the row and its value");
+    CHECK(set_row(&ui, DM_ROW_PORT, 1) == DM_ACT_PORT_CHANGED && ui.grove && ui.pullups &&
+              rows_of(ui).find("pullups") == std::string::npos, "Grove: no row, value kept: %s", rows_of(ui).c_str());
+    CHECK(set_row(&ui, DM_ROW_PORT, 0) == DM_ACT_PORT_CHANGED && !ui.grove && ui.pullups, "back on XIAO");
+    // the longest list fits
+    set_row(&ui, DM_ROW_I2C_ROLE, DM_I2C_DEVICE);
+    dm_port_row_t r[DM_SET_ROWS_MAX];
+    CHECK(dm_ui_port_rows(&ui, r) == 6 && DM_PORT_ROWS_MAX >= 6, "XIAO I2C device: 6 rows (%s)", rows_of(ui).c_str());
 }
 
 static void test_port_views()
@@ -264,20 +383,19 @@ static void test_port_views()
     CHECK(ui.port_view == DM_VIEW_MAIN && std::string(dm_ui_view_name(&ui)) == "log", "UART: the log");
     dm_ui_handle(&ui, DM_EV_CLICK); // live
     dm_ui_handle(&ui, DM_EV_CLICK); // settings, port row
-    dm_ui_handle(&ui, DM_EV_CCW);   // the view row (last)
-    dm_ui_handle(&ui, DM_EV_CLICK);
+    set_row(&ui, DM_ROW_VIEW, DM_VIEW_LOGIC);
     CHECK(ui.port_view == DM_VIEW_LOGIC, "UART: main → logic (no separate raw log)");
-    dm_ui_handle(&ui, DM_EV_CLICK);
+    CHECK(rows_of(ui) == "port,mode,baud,view", "the logic view has no timestamps row: %s", rows_of(ui).c_str());
+    set_row(&ui, DM_ROW_VIEW, DM_VIEW_DISPLAY);
     CHECK(ui.port_view == DM_VIEW_DISPLAY && std::string(dm_ui_view_name(&ui)) == "display", "→ display");
-    // the display view's fit replaces the timestamps row (the screen has room for 5 rows)
-    CHECK(rows_of(ui) == "port,mode,baud,fit,view", "%s", rows_of(ui).c_str());
+    // the view comes before its own properties: the display view's fit replaces the log's timestamps
+    CHECK(rows_of(ui) == "port,mode,baud,view,fit", "%s", rows_of(ui).c_str());
     CHECK(!ui.disp_inside, "fills by default");
-    ui.port_sel = 3;
-    dm_ui_handle(&ui, DM_EV_CLICK);
+    set_row(&ui, DM_ROW_DISP_FIT, 1);
     CHECK(ui.disp_inside, "fit: inside");
-    dm_ui_handle(&ui, DM_EV_CLICK);
+    set_row(&ui, DM_ROW_DISP_FIT, 0);
     CHECK(!ui.disp_inside, "fit: fill again");
-    ui.port_sel = 4;
+    ui.port_sel = set_index(ui, DM_ROW_VIEW);
     // the display view: the wheel and the click belong to the board's game; the game is the innermost
     // level: long → the settings, their long → the menu, the menu's Port → the game again
     int sel = ui.port_sel;
@@ -296,15 +414,14 @@ static void test_port_views()
     ui.page = DM_PAGE_PORT;
     ui.port_live = false;
     ui.port_sel = sel;
-    dm_ui_handle(&ui, DM_EV_CLICK);
+    set_row(&ui, DM_ROW_VIEW, DM_VIEW_MAIN);
     CHECK(ui.port_view == DM_VIEW_MAIN, "→ main");
     // I2C sniff: devices → log → logic
     ui.port_mode = DM_PORT_I2C, ui.i2c_role = DM_I2C_SNIFF;
     CHECK(std::string(dm_ui_view_name(&ui)) == "devices", "I2C: devices");
-    ui.port_sel = 3; // port, mode, role, view
-    dm_ui_handle(&ui, DM_EV_CLICK);
+    set_row(&ui, DM_ROW_VIEW, DM_VIEW_LOG);
     CHECK(ui.port_view == DM_VIEW_LOG && std::string(dm_ui_view_name(&ui)) == "log", "the raw transactions");
-    dm_ui_handle(&ui, DM_EV_CLICK);
+    set_row(&ui, DM_ROW_VIEW, DM_VIEW_LOGIC);
     CHECK(ui.port_view == DM_VIEW_LOGIC, "logic");
     CHECK(!dm_ui_view_allowed(&ui, DM_VIEW_DISPLAY), "no display view outside UART");
     // the logic view: the wheel picks the time base (CW longer), clamped
@@ -320,8 +437,7 @@ static void test_port_views()
     // a mode without the raw log falls back to the main view
     ui.port_view = DM_VIEW_LOG;
     dm_ui_handle(&ui, DM_EV_CLICK); // settings
-    ui.port_sel = 1;                // mode: I2C → IO
-    dm_ui_handle(&ui, DM_EV_CLICK);
+    set_row(&ui, DM_ROW_MODE, DM_PORT_IO); // I2C → IO
     CHECK(ui.port_mode == DM_PORT_IO && ui.port_view == DM_VIEW_MAIN, "IO has no raw log: main");
 }
 
@@ -349,6 +465,363 @@ static void test_ui_board()
     CHECK(ui.page == DM_PAGE_BOARD, "wheel never leaves the page");
     CHECK(dm_ui_handle(&ui, DM_EV_LONG) == DM_ACT_NONE && ui.page == DM_PAGE_MENU && ui.menu_sel == DM_MENU_BOARD,
           "long = back, board stays selected");
+}
+
+// Opens the Settings list from the menu: Port → click (live view) → click (Settings).
+static void open_settings(dm_ui_t *ui)
+{
+    ui->page = DM_PAGE_MENU;
+    ui->menu_sel = DM_MENU_PORT;
+    dm_ui_handle(ui, DM_EV_CLICK);
+    dm_ui_handle(ui, DM_EV_CLICK);
+}
+
+// Moves the wheel (not editing) until `row` is selected.
+static void select_row(dm_ui_t *ui, dm_port_row_t row)
+{
+    for (int guard = 0; guard < 20 && ui->port_sel != set_index(*ui, row); guard++) {
+        dm_ui_handle(ui, DM_EV_CW);
+    }
+}
+
+static void test_ui_settings()
+{
+    dm_ui_t ui;
+    dm_ui_init(&ui);
+    CHECK(ui.saver_min == 10 && ui.back_leds && ui.rotation == 0, "defaults: saver 10 min, back LEDs on, rotation 0");
+    CHECK(ui.backlight == 100 && ui.corner_r == 64 && ui.boot_screen == DM_BOOT_MENU, "defaults: 100 %%, corner 64, boot menu");
+    open_settings(&ui);
+    CHECK(ui.page == DM_PAGE_PORT && !ui.port_live && ui.port_sel == 0 && !ui.set_edit, "Settings on the first row (the port)");
+    dm_port_row_t rows[DM_SET_ROWS_MAX];
+    int n = dm_ui_set_rows(&ui, rows);
+    const dm_port_row_t expect[] = {DM_ROW_PORT,   DM_ROW_MODE,      DM_ROW_BAUD,     DM_ROW_VIEW,
+                                    DM_ROW_TIME,   DM_ROW_BACKLIGHT, DM_ROW_SAVER,    DM_ROW_BACK_LEDS,
+                                    DM_ROW_ROTATION, DM_ROW_CORNER,  DM_ROW_BOOT};
+    bool same = n == 11;
+    for (int i = 0; same && i < n; i++) {
+        same = rows[i] == expect[i];
+    }
+    CHECK(same, "UART on Grove: the port's rows, then the six common ones (%d)", n);
+
+    // the wheel moves over the rows and stops at both ends; it never leaves the page
+    dm_ui_handle(&ui, DM_EV_CW);
+    CHECK(ui.port_sel == 1, "cw → mode");
+    dm_ui_handle(&ui, DM_EV_CCW);
+    CHECK(dm_ui_handle(&ui, DM_EV_CCW) == DM_ACT_NONE && ui.port_sel == 0 && ui.page == DM_PAGE_PORT && !ui.port_live,
+          "ccw on the first row does nothing");
+    for (int i = 0; i < n + 3; i++) {
+        dm_ui_handle(&ui, DM_EV_CW);
+    }
+    CHECK(ui.port_sel == n - 1 && ui.page == DM_PAGE_PORT && !ui.port_live, "cw stops at the last row");
+    CHECK(dm_ui_handle(&ui, DM_EV_CW) == DM_ACT_NONE && ui.port_sel == n - 1, "cw on the last row does nothing");
+    ui.port_sel = set_index(ui, DM_ROW_BACKLIGHT);
+
+    // backlight: 5 .. 100 % in steps of 5, at once
+    dm_ui_handle(&ui, DM_EV_CLICK);
+    CHECK(ui.set_edit && ui.set_val == 19, "backlight 100 %% = the last value");
+    CHECK(dm_ui_handle(&ui, DM_EV_CW) == DM_ACT_NONE && ui.backlight == 100, "clamped at 100");
+    CHECK(dm_ui_handle(&ui, DM_EV_CCW) == DM_ACT_PREFS_CHANGED && ui.backlight == 95, "100 → 95");
+    for (int i = 0; i < 30; i++) {
+        dm_ui_handle(&ui, DM_EV_CCW);
+    }
+    CHECK(ui.backlight == 5, "clamped at 5 %%");
+    dm_ui_handle(&ui, DM_EV_CLICK);
+    ui.backlight = 37; // set remotely: shown as the nearest step
+    CHECK(dm_ui_row_cur(&ui, DM_ROW_BACKLIGHT) == 6, "37 %% shows as 35 %%");
+    CHECK(dm_ui_row_is_common(DM_ROW_BACKLIGHT) && !dm_ui_row_is_common(DM_ROW_BAUD), "common rows apply at once");
+    ui.backlight = 100;
+
+    // screen saver value: click enters, the wheel steps never / 1 / 5 / 10 / 30 at once and clamps
+    dm_ui_handle(&ui, DM_EV_CW);
+    dm_ui_handle(&ui, DM_EV_CLICK);
+    CHECK(ui.set_edit, "click enters the value");
+    CHECK(dm_ui_handle(&ui, DM_EV_CW) == DM_ACT_PREFS_CHANGED && ui.saver_min == 30, "10 → 30");
+    CHECK(dm_ui_handle(&ui, DM_EV_CW) == DM_ACT_NONE && ui.saver_min == 30, "clamped at 30");
+    CHECK(dm_ui_handle(&ui, DM_EV_CCW) == DM_ACT_PREFS_CHANGED && ui.saver_min == 10, "30 → 10");
+    for (int i = 0; i < 3; i++) {
+        dm_ui_handle(&ui, DM_EV_CCW);
+    }
+    CHECK(ui.saver_min == 0, "→ never");
+    CHECK(dm_ui_handle(&ui, DM_EV_CCW) == DM_ACT_NONE && ui.saver_min == 0, "clamped at never");
+    CHECK(ui.set_edit && ui.port_sel == set_index(ui, DM_ROW_SAVER), "the wheel stayed in the value");
+    CHECK(dm_ui_handle(&ui, DM_EV_CLICK) == DM_ACT_NONE && !ui.set_edit && ui.saver_min == 0, "click confirms, value kept");
+
+    // back LEDs: CW = on, CCW = off; a long press leaves the value and keeps what was applied
+    dm_ui_handle(&ui, DM_EV_CW);
+    dm_ui_handle(&ui, DM_EV_CLICK);
+    CHECK(dm_ui_handle(&ui, DM_EV_CCW) == DM_ACT_PREFS_CHANGED && !ui.back_leds, "ccw = off");
+    CHECK(dm_ui_handle(&ui, DM_EV_CCW) == DM_ACT_NONE && !ui.back_leds, "already off");
+    CHECK(dm_ui_handle(&ui, DM_EV_CW) == DM_ACT_PREFS_CHANGED && ui.back_leds, "cw = on");
+    dm_ui_handle(&ui, DM_EV_CCW);
+    CHECK(dm_ui_handle(&ui, DM_EV_LONG) == DM_ACT_NONE && !ui.set_edit && !ui.back_leds && !ui.port_live,
+          "long leaves the value only; the common rows had applied");
+
+    // rotation: CW = 180, CCW = 0, applied at once
+    dm_ui_handle(&ui, DM_EV_CW);
+    dm_ui_handle(&ui, DM_EV_CLICK);
+    CHECK(dm_ui_handle(&ui, DM_EV_CW) == DM_ACT_PREFS_CHANGED && ui.rotation == 1, "cw = 180");
+    CHECK(dm_ui_handle(&ui, DM_EV_CW) == DM_ACT_NONE && ui.rotation == 1, "clamped");
+    CHECK(dm_ui_handle(&ui, DM_EV_CCW) == DM_ACT_PREFS_CHANGED && ui.rotation == 0, "ccw = 0");
+    dm_ui_handle(&ui, DM_EV_CLICK);
+
+    // corner radius: 2 .. 120 px in steps of 2, at once; the calibration frame belongs to the edit
+    dm_ui_handle(&ui, DM_EV_CW);
+    CHECK(dm_ui_set_rows(&ui, rows) > 0 && rows[ui.port_sel] == DM_ROW_CORNER && !dm_ui_editing_corner(&ui), "corner row");
+    dm_ui_handle(&ui, DM_EV_CLICK);
+    CHECK(dm_ui_editing_corner(&ui) && !dm_ui_editing_baud(&ui), "editing the corner radius: the frame is shown");
+    CHECK(dm_ui_handle(&ui, DM_EV_CW) == DM_ACT_PREFS_CHANGED && ui.corner_r == 66, "64 → 66");
+    CHECK(dm_ui_handle(&ui, DM_EV_CCW) == DM_ACT_PREFS_CHANGED && ui.corner_r == 64, "→ 64");
+    for (int i = 0; i < 80; i++) {
+        dm_ui_handle(&ui, DM_EV_CW);
+    }
+    CHECK(ui.corner_r == DM_CORNER_MAX, "clamped at %d", DM_CORNER_MAX);
+    for (int i = 0; i < 80; i++) {
+        dm_ui_handle(&ui, DM_EV_CCW);
+    }
+    CHECK(ui.corner_r == DM_CORNER_MIN, "clamped at %d", DM_CORNER_MIN);
+    dm_ui_handle(&ui, DM_EV_LONG);
+    CHECK(!dm_ui_editing_corner(&ui) && ui.corner_r == DM_CORNER_MIN, "the frame goes with the edit; the value stays");
+    ui.corner_r = 81; // an odd value (dmctl corner) shows as the nearest step
+    CHECK(dm_ui_row_cur(&ui, DM_ROW_CORNER) == 39 || dm_ui_row_cur(&ui, DM_ROW_CORNER) == 40, "odd radius → a step");
+
+    // boot screen: menu / power / port / last, at once
+    dm_ui_handle(&ui, DM_EV_CW);
+    dm_ui_handle(&ui, DM_EV_CLICK);
+    CHECK(dm_ui_handle(&ui, DM_EV_CW) == DM_ACT_PREFS_CHANGED && ui.boot_screen == DM_BOOT_POWER, "menu → power");
+    dm_ui_handle(&ui, DM_EV_CW);
+    dm_ui_handle(&ui, DM_EV_CW);
+    CHECK(ui.boot_screen == DM_BOOT_LAST, "→ last");
+    CHECK(dm_ui_handle(&ui, DM_EV_CW) == DM_ACT_NONE && ui.boot_screen == DM_BOOT_LAST, "clamped");
+    dm_ui_handle(&ui, DM_EV_CLICK);
+
+    // long on the rows → the live view, again → the menu; re-entering starts on the first row
+    CHECK(dm_ui_handle(&ui, DM_EV_LONG) == DM_ACT_NONE && ui.port_live && ui.page == DM_PAGE_PORT, "long → live view");
+    dm_ui_handle(&ui, DM_EV_LONG);
+    CHECK(ui.page == DM_PAGE_MENU && ui.menu_sel == DM_MENU_PORT, "long → menu");
+    // a long press in the menu opens the settings on row 0; their long press returns to the menu
+    CHECK(dm_ui_handle(&ui, DM_EV_LONG) == DM_ACT_NONE && ui.page == DM_PAGE_PORT && !ui.port_live && ui.port_sel == 0 &&
+              !ui.set_edit,
+          "long in the menu opens the settings on row 0");
+    CHECK(dm_ui_handle(&ui, DM_EV_LONG) == DM_ACT_NONE && ui.page == DM_PAGE_MENU && ui.port_live && !ui.settings_from_menu,
+          "their long press returns to the menu");
+    dm_ui_handle(&ui, DM_EV_CLICK);
+    dm_ui_handle(&ui, DM_EV_CLICK);
+    CHECK(ui.port_sel == 0 && !ui.set_edit, "re-entering starts on the first row, edit off");
+}
+
+static void test_ui_boot()
+{
+    dm_ui_t ui;
+    dm_ui_init(&ui);
+    CHECK(dm_ui_last_page(&ui) == DM_LAST_MENU, "menu");
+    ui.page = DM_PAGE_POWER;
+    CHECK(dm_ui_last_page(&ui) == DM_LAST_POWER, "power");
+    ui.page = DM_PAGE_BOARD;
+    CHECK(dm_ui_last_page(&ui) == DM_LAST_BOARD, "board");
+    ui.page = DM_PAGE_PORT;
+    ui.port_live = false;
+    CHECK(dm_ui_last_page(&ui) == DM_LAST_PORT, "the Settings page counts as the port");
+    ui.port_live = true;
+    CHECK(dm_ui_last_page(&ui) == DM_LAST_PORT, "the port");
+
+    struct {
+        uint8_t boot, last;
+        dm_page_t page;
+    } cases[] = {{DM_BOOT_MENU, DM_LAST_BOARD, DM_PAGE_MENU}, {DM_BOOT_POWER, 0, DM_PAGE_POWER},
+                 {DM_BOOT_PORT, 0, DM_PAGE_PORT},             {DM_BOOT_LAST, DM_LAST_MENU, DM_PAGE_MENU},
+                 {DM_BOOT_LAST, DM_LAST_POWER, DM_PAGE_POWER}, {DM_BOOT_LAST, DM_LAST_PORT, DM_PAGE_PORT},
+                 {DM_BOOT_LAST, DM_LAST_BOARD, DM_PAGE_BOARD}};
+    for (auto &c : cases) {
+        dm_ui_t u;
+        dm_ui_init(&u);
+        dm_ui_boot(&u, c.boot, c.last);
+        CHECK(u.page == c.page && u.port_live && !u.set_edit, "boot %u / last %u → page %d", c.boot, c.last, (int)u.page);
+    }
+}
+
+static void test_ui_scroll()
+{
+    // the visible window: the selection in the middle where it can be, never past the ends
+    CHECK(dm_ui_set_top(0, 11) == 0 && dm_ui_set_top(1, 11) == 0, "top rows: no scroll");
+    CHECK(dm_ui_set_top(2, 11) == 1 && dm_ui_set_top(6, 11) == 5 && dm_ui_set_top(9, 11) == 8 && dm_ui_set_top(10, 11) == 8,
+          "the long list: the middle, then pinned to the end");
+    CHECK(dm_ui_set_top(0, 8) == 0 && dm_ui_set_top(1, 8) == 0, "8 rows: no scroll at the top");
+    CHECK(dm_ui_set_top(2, 8) == 1 && dm_ui_set_top(3, 8) == 2 && dm_ui_set_top(5, 8) == 4, "the selection in the middle");
+    CHECK(dm_ui_set_top(6, 8) == 5 && dm_ui_set_top(7, 8) == 5, "never past the last row");
+    CHECK(dm_ui_set_top(0, 2) == 0 && dm_ui_set_top(1, 3) == 0, "a short list does not scroll");
+    for (int n = 1; n <= DM_SET_ROWS_MAX; n++) {
+        for (int sel = 0; sel < n; sel++) {
+            int top = dm_ui_set_top(sel, n);
+            CHECK(sel >= top && sel < top + DM_SET_VISIBLE && top >= 0, "the selected row is visible (%d of %d)", sel, n);
+        }
+    }
+}
+
+static void test_ui_port_rows_apply_on_confirm()
+{
+    dm_ui_t ui;
+    dm_ui_init(&ui); // Grove, UART, 9600
+    open_settings(&ui);
+    select_row(&ui, DM_ROW_PORT);
+    CHECK(ui.port_sel == 0, "on the port row");
+    // browsing a value changes nothing until the click
+    dm_ui_handle(&ui, DM_EV_CLICK);
+    CHECK(ui.set_edit && ui.set_val == 1, "editing: Grove");
+    CHECK(dm_ui_handle(&ui, DM_EV_CCW) == DM_ACT_NONE && ui.set_val == 0 && ui.grove, "a passing value is not applied");
+    CHECK(dm_ui_handle(&ui, DM_EV_CLICK) == DM_ACT_PORT_CHANGED && !ui.grove && !ui.pullups, "click applies: XIAO");
+    // cancel: the old value stays
+    dm_ui_handle(&ui, DM_EV_CLICK);
+    dm_ui_handle(&ui, DM_EV_CW);
+    CHECK(ui.set_val == 1 && !ui.grove, "Grove picked, not applied");
+    CHECK(dm_ui_handle(&ui, DM_EV_LONG) == DM_ACT_NONE && !ui.set_edit && !ui.grove && !ui.port_live, "long cancels");
+    // the same value confirmed = no action
+    dm_ui_handle(&ui, DM_EV_CLICK);
+    CHECK(dm_ui_handle(&ui, DM_EV_CLICK) == DM_ACT_NONE, "same value = no action");
+
+    // mode: UART → I2C on a click only; 
+    dm_ui_handle(&ui, DM_EV_CW);
+    CHECK(ui.port_sel == 1, "mode row");
+    dm_ui_handle(&ui, DM_EV_CLICK);
+    dm_ui_handle(&ui, DM_EV_CW);
+    CHECK(ui.set_val == DM_PORT_I2C && ui.port_mode == DM_PORT_UART, "I2C picked, still UART");
+    CHECK(dm_ui_handle(&ui, DM_EV_CLICK) == DM_ACT_PORT_CHANGED && ui.port_mode == DM_PORT_I2C, "click enters I2C");
+    open_settings(&ui);
+    select_row(&ui, DM_ROW_PORT);
+    dm_ui_handle(&ui, DM_EV_CLICK); // the port row, now I2C on XIAO
+    CHECK(ui.set_val == 0, "XIAO");
+    CHECK(dm_ui_handle(&ui, DM_EV_CW) == DM_ACT_NONE && ui.set_val == 1 && dm_ui_handle(&ui, DM_EV_CW) == DM_ACT_NONE &&
+              ui.set_val == 1, "the port row has two values");
+}
+
+static void test_ui_baud_inline()
+{
+    dm_ui_t ui;
+    dm_ui_init(&ui);
+    open_settings(&ui);
+    select_row(&ui, DM_ROW_BAUD);
+    CHECK(ui.port_sel == 2 && !dm_ui_editing_baud(&ui), "on the baud row, not editing");
+    dm_ui_handle(&ui, DM_EV_CLICK);
+    CHECK(dm_ui_editing_baud(&ui) && ui.set_val == 1, "editing the baud rate (the LEDs show the cursor)");
+    dm_ui_handle(&ui, DM_EV_CCW);
+    dm_ui_handle(&ui, DM_EV_CCW);
+    CHECK(ui.set_val == 0 && ui.baud_idx == 1, "clamp at the lowest (CCW = lower), not applied");
+    CHECK(dm_ui_handle(&ui, DM_EV_LONG) == DM_ACT_NONE && ui.baud_idx == 1 && !dm_ui_editing_baud(&ui), "cancel");
+    dm_ui_handle(&ui, DM_EV_CLICK);
+    for (int i = 0; i < 20; i++) {
+        dm_ui_handle(&ui, DM_EV_CW);
+    }
+    CHECK(ui.set_val == DM_BAUD_COUNT - 1, "clamp at the highest (CW = higher)");
+    CHECK(dm_ui_handle(&ui, DM_EV_CLICK) == DM_ACT_BAUD_CHANGED && ui.baud_idx == DM_BAUD_COUNT - 1, "confirm");
+    dm_ui_handle(&ui, DM_EV_CLICK);
+    CHECK(dm_ui_handle(&ui, DM_EV_CLICK) == DM_ACT_NONE, "same baud = no action");
+}
+
+// Enters the Power page from the menu (the menu starts on Port).
+static dm_ui_act_t enter_power(dm_ui_t *ui)
+{
+    ui->page = DM_PAGE_MENU;
+    ui->menu_sel = DM_MENU_POWER;
+    return dm_ui_handle(ui, DM_EV_CLICK);
+}
+
+static void test_power_hold()
+{
+    dm_ui_t ui;
+    dm_ui_init(&ui);
+    CHECK(enter_power(&ui) == DM_ACT_POWER_RESET, "entering resets");
+    for (int view = 0; view <= 1; view++) {
+        ui.power_view = view;
+        ui.power_hold = false;
+        CHECK(dm_ui_handle(&ui, DM_EV_CLICK) == DM_ACT_POWER_HOLD && ui.power_hold, "view %d: freeze", view);
+        CHECK(dm_ui_handle(&ui, DM_EV_CLICK) == DM_ACT_POWER_HOLD && !ui.power_hold, "view %d: release", view);
+        CHECK(!ui.stats_stopped, "the click leaves the statistics alone");
+    }
+    // a hold ends with the view
+    ui.power_view = 0;
+    dm_ui_handle(&ui, DM_EV_CLICK);
+    CHECK(ui.power_hold, "held");
+    dm_ui_handle(&ui, DM_EV_CW);
+    CHECK(!ui.power_hold, "wheel: another view");
+    ui.power_view = 1;
+    dm_ui_handle(&ui, DM_EV_CLICK);
+    dm_ui_handle(&ui, DM_EV_CCW);
+    CHECK(!ui.power_hold, "wheel the other way");
+    // ... and with the page
+    ui.power_view = 0;
+    dm_ui_handle(&ui, DM_EV_CLICK);
+    dm_ui_handle(&ui, DM_EV_LONG);
+    CHECK(!ui.power_hold && ui.page == DM_PAGE_MENU, "long press leaves");
+    ui.power_hold = true;
+    enter_power(&ui);
+    CHECK(!ui.power_hold, "entering never starts frozen");
+    ui.power_hold = true;
+    dm_ui_boot(&ui, DM_BOOT_POWER, 0);
+    CHECK(!ui.power_hold, "nor does the boot screen");
+}
+
+static void test_power_window()
+{
+    dm_ui_t ui;
+    dm_ui_init(&ui);
+    enter_power(&ui);
+    ui.power_view = DM_POWER_VIEW_STATS;
+    CHECK(!ui.stats_stopped, "the window runs from entering the page");
+    CHECK(dm_ui_handle(&ui, DM_EV_CLICK) == DM_ACT_POWER_STOP && ui.stats_stopped, "RUN -> STOP");
+    CHECK(dm_ui_handle(&ui, DM_EV_CLICK) == DM_ACT_POWER_RESET && !ui.stats_stopped, "STOP -> a new window");
+    CHECK(dm_ui_handle(&ui, DM_EV_CLICK) == DM_ACT_POWER_STOP, "stop again");
+    // a stopped window stays on screen: other views, leaving and coming back
+    dm_ui_handle(&ui, DM_EV_CW);
+    CHECK(ui.stats_stopped, "another view");
+    dm_ui_handle(&ui, DM_EV_CLICK); // the graph: the time base
+    dm_ui_handle(&ui, DM_EV_CW);
+    dm_ui_handle(&ui, DM_EV_CW);
+    CHECK(ui.power_view == 1, "view 1");
+    CHECK(dm_ui_handle(&ui, DM_EV_CLICK) == DM_ACT_POWER_HOLD && ui.stats_stopped, "no window action here");
+    ui.power_view = DM_POWER_VIEW_STATS;
+    CHECK(dm_ui_handle(&ui, DM_EV_LONG) == DM_ACT_NONE, "leaving keeps it");
+    CHECK(enter_power(&ui) == DM_ACT_NONE && ui.stats_stopped && ui.page == DM_PAGE_POWER, "entering keeps it");
+    CHECK(!dm_ui_power_entry_resets(&ui), "a remote view change keeps it too");
+    // the next click starts a new one; then leaving and entering reset as before
+    CHECK(dm_ui_handle(&ui, DM_EV_CLICK) == DM_ACT_POWER_RESET, "new window");
+    CHECK(!ui.stats_stopped && dm_ui_power_entry_resets(&ui), "running again");
+    CHECK(dm_ui_handle(&ui, DM_EV_LONG) == DM_ACT_POWER_RESET, "leaving resets");
+    CHECK(enter_power(&ui) == DM_ACT_POWER_RESET, "entering resets");
+    // the graph's click is unchanged
+    ui.power_view = DM_POWER_VIEW_GRAPH;
+    ui.chart_tb = 0;
+    CHECK(dm_ui_handle(&ui, DM_EV_CLICK) == DM_ACT_NONE && ui.chart_tb == 1 && !ui.power_hold && !ui.stats_stopped,
+          "graph: time base");
+}
+
+static void test_pins_arrangement()
+{
+    // the whole drawing turns about its box: an involution, the size stays
+    for (int slot = 0; slot < 14; slot++) {
+        for (int line = 0; line < DM_PINS_CELL_LINES; line++) {
+            dm_rect_t r = dm_ui_pins_cell(slot, line);
+            dm_rect_t n = dm_ui_pins_arranged(r, false);
+            CHECK(n.x == r.x && n.y == r.y && n.w == r.w && n.h == r.h, "normal: unchanged");
+            dm_rect_t t = dm_ui_pins_arranged(r, true);
+            CHECK(t.w == r.w && t.h == r.h, "size stays");
+            dm_rect_t back = dm_ui_pins_arranged(t, true);
+            CHECK(back.x == r.x && back.y == r.y, "twice = as laid out (slot %d line %d)", slot, line);
+        }
+    }
+    // the bottom row's first pin (D0, next to the USB connector) goes to the top-right, the top row to the bottom
+    dm_rect_t d0 = dm_ui_pins_cell(0, 0), d0r = dm_ui_pins_arranged(d0, true);
+    dm_rect_t d6r = dm_ui_pins_arranged(dm_ui_pins_cell(6, 0), true);
+    CHECK(d0r.x > d6r.x && d0r.y < d0.y, "D0 name: the USB side is on the right, the row moved up");
+    dm_rect_t p5v = dm_ui_pins_cell(7, 0), p5vr = dm_ui_pins_arranged(p5v, true);
+    CHECK(p5v.y < d0.y && p5vr.y > d0r.y, "top and bottom rows swap");
+    // the name keeps its place relative to the board edge: bottom row names are just under the edge, turned just over
+    dm_rect_t usb = {DM_PINS_X0 - 14, DM_PINS_EDGE_TOP + 16, 16, DM_PINS_EDGE_BOT - DM_PINS_EDGE_TOP - 32};
+    dm_rect_t usbr = dm_ui_pins_arranged(usb, true);
+    CHECK(usbr.x > DM_PINS_X0 + 6 * DM_PINS_W, "the USB connector on the right: x=%d", usbr.x);
+    // no cell leaves the visible area when turned
+    for (int slot = 0; slot < 14; slot++) {
+        dm_rect_t t = dm_ui_pins_arranged(dm_ui_pins_cell(slot, 0), true);
+        CHECK(t.x >= 0 && t.x + t.w <= 296 && t.y >= 0 && t.y + t.h <= 240, "slot %d inside the screen", slot);
+    }
 }
 
 static void test_ui_nav()
@@ -379,10 +852,11 @@ static void test_ui_nav()
     CHECK(ui.page == DM_PAGE_POWER && ui.power_view == 1, "view kept on re-entry: %d", ui.power_view);
     dm_ui_handle(&ui, DM_EV_LONG);
 
-    // POWER: click in a non-graph view = a new statistics session, the page stays.
+    // POWER: click on U/I/P and low power = HOLD, the page stays.
     dm_ui_handle(&ui, DM_EV_CLICK);
     CHECK(ui.page == DM_PAGE_POWER && ui.power_view == 1, "back on power");
-    CHECK(dm_ui_handle(&ui, DM_EV_CLICK) == DM_ACT_POWER_RESET && ui.page == DM_PAGE_POWER, "click = reset, stays");
+    CHECK(dm_ui_handle(&ui, DM_EV_CLICK) == DM_ACT_POWER_HOLD && ui.page == DM_PAGE_POWER && ui.power_hold,
+          "click = hold, stays");
     dm_ui_handle(&ui, DM_EV_LONG);
 
     // MENU → UART opens the live view (monitor) following the newest line.
@@ -398,17 +872,26 @@ static void test_ui_nav()
     dm_ui_handle(&ui, DM_EV_CW);
     dm_ui_handle(&ui, DM_EV_CW);
     CHECK(ui.uart_scroll == 0, "clamped at newest");
-    // Click = deeper: settings with the port row selected; UART has 4 rows (port, mode, baud, timestamps).
+    // Click = deeper: Settings on its first row, the port (UART has port, mode, baud, the view and its timestamps,
+    // then the six common rows).
     CHECK(dm_ui_handle(&ui, DM_EV_CLICK) == DM_ACT_NONE && !ui.port_live && ui.port_sel == 0,
           "click opens the settings");
     dm_ui_handle(&ui, DM_EV_CCW);
-    CHECK(ui.port_sel == 4, "ccw wraps to the view row");
-    dm_ui_handle(&ui, DM_EV_CCW);
-    CHECK(ui.port_sel == 3, "then timestamps");
+    CHECK(ui.port_sel == 0, "ccw stops at the first row");
+    for (int i = 0; i < 4; i++) {
+        dm_ui_handle(&ui, DM_EV_CW);
+    }
+    CHECK(ui.port_sel == 4, "timestamps");
+    dm_ui_handle(&ui, DM_EV_CLICK);
+    CHECK(dm_ui_handle(&ui, DM_EV_CW) == DM_ACT_NONE && !ui.uart_ts, "the value is picked, not applied yet");
     CHECK(dm_ui_handle(&ui, DM_EV_CLICK) == DM_ACT_NONE && ui.uart_ts && !ui.port_live, "click = timestamps on");
-    dm_ui_handle(&ui, DM_EV_CW);
-    dm_ui_handle(&ui, DM_EV_CW);
-    CHECK(ui.port_sel == 0, "cw wraps to the port row");
+    for (int i = 0; i < 4; i++) {
+        dm_ui_handle(&ui, DM_EV_CCW);
+    }
+    CHECK(ui.port_sel == 0, "back on the port row");
+    dm_ui_handle(&ui, DM_EV_CLICK);
+    dm_ui_handle(&ui, DM_EV_CCW);
+    dm_ui_handle(&ui, DM_EV_CCW);
     CHECK(dm_ui_handle(&ui, DM_EV_CLICK) == DM_ACT_PORT_CHANGED && !ui.grove, "switch to XIAO");
     // Long = up: back to the live view, again to the menu.
     dm_ui_handle(&ui, DM_EV_LONG);
@@ -416,42 +899,99 @@ static void test_ui_nav()
     dm_ui_handle(&ui, DM_EV_CCW);
     dm_ui_handle(&ui, DM_EV_LONG);
     CHECK(ui.page == DM_PAGE_MENU && ui.uart_scroll == 0, "long: live → menu");
-    dm_ui_handle(&ui, DM_EV_CLICK);
-    dm_ui_handle(&ui, DM_EV_CLICK);
-
-    // BAUD: cursor, clamping, cancel and confirm
-    dm_ui_handle(&ui, DM_EV_CW);
-    dm_ui_handle(&ui, DM_EV_CW);
-    CHECK(ui.port_sel == 2, "sel baud");
-    dm_ui_handle(&ui, DM_EV_CLICK);
-    CHECK(ui.page == DM_PAGE_BAUD && ui.baud_cursor == 1, "baud page");
-    dm_ui_handle(&ui, DM_EV_CCW);
-    dm_ui_handle(&ui, DM_EV_CCW);
-    CHECK(ui.baud_cursor == 0, "clamp at the lowest (CCW = lower)");
-    CHECK(dm_ui_handle(&ui, DM_EV_LONG) == DM_ACT_NONE && ui.baud_idx == 1 && ui.page == DM_PAGE_PORT, "cancel");
-    dm_ui_handle(&ui, DM_EV_CLICK);
-    for (int i = 0; i < 20; i++) {
-        dm_ui_handle(&ui, DM_EV_CW);
-    }
-    CHECK(ui.baud_cursor == DM_BAUD_COUNT - 1, "clamp at the highest (CW = right = higher)");
-    CHECK(dm_ui_handle(&ui, DM_EV_CLICK) == DM_ACT_BAUD_CHANGED && ui.baud_idx == DM_BAUD_COUNT - 1, "confirm");
-    dm_ui_handle(&ui, DM_EV_CLICK);
-    CHECK(dm_ui_handle(&ui, DM_EV_CLICK) == DM_ACT_NONE, "same baud = no action");
-
-    CHECK(ui.page == DM_PAGE_PORT && !ui.port_live && ui.port_sel == 2, "back in the settings");
+    open_settings(&ui);
+    CHECK(ui.page == DM_PAGE_PORT && !ui.port_live && ui.port_sel == 0, "back in the settings");
     dm_ui_handle(&ui, DM_EV_LONG);
     CHECK(dm_ui_handle(&ui, DM_EV_LONG) == DM_ACT_NONE && ui.page == DM_PAGE_MENU, "uart back");
-    CHECK(dm_ui_handle(&ui, DM_EV_LONG) == DM_ACT_NONE && ui.page == DM_PAGE_MENU, "long in menu does nothing");
+    // the menu's long press: the settings, whichever item is selected; their long press: the menu again
+    ui.menu_sel = DM_MENU_BOARD;
+    CHECK(dm_ui_handle(&ui, DM_EV_LONG) == DM_ACT_NONE && ui.page == DM_PAGE_PORT && !ui.port_live && ui.port_sel == 0 &&
+              ui.settings_from_menu,
+          "long in menu: settings");
+    CHECK(dm_ui_handle(&ui, DM_EV_LONG) == DM_ACT_NONE && ui.page == DM_PAGE_MENU && ui.menu_sel == DM_MENU_BOARD &&
+              !ui.settings_from_menu,
+          "settings' long press: the menu");
+    // opened by the click in the live view: back to the live view, as before
+    ui.menu_sel = DM_MENU_PORT;
+    dm_ui_handle(&ui, DM_EV_CLICK); // live
+    dm_ui_handle(&ui, DM_EV_CLICK); // settings
+    CHECK(!ui.port_live && !ui.settings_from_menu, "opened from the live view");
+    dm_ui_handle(&ui, DM_EV_LONG);
+    CHECK(ui.page == DM_PAGE_PORT && ui.port_live, "back in the live view");
+    // the flag does not leak into a later opening from the live view (a click clears it, as a remote request does)
+    dm_ui_handle(&ui, DM_EV_LONG); // menu
+    dm_ui_handle(&ui, DM_EV_LONG); // settings from the menu
+    ui.settings_from_menu = false; // what the firmware does on a remote `view settings`
+    ui.page = DM_PAGE_PORT;
+    ui.port_live = true;
+    ui.port_sel = -1;
+    dm_ui_handle(&ui, DM_EV_CLICK);
+    dm_ui_handle(&ui, DM_EV_LONG);
+    CHECK(ui.page == DM_PAGE_PORT && ui.port_live, "remote opening: the live view");
+    // …and a click that opens the settings clears a stale flag by itself
+    ui.settings_from_menu = true;
+    dm_ui_handle(&ui, DM_EV_CLICK);
+    CHECK(!ui.settings_from_menu, "click in the live view clears the flag");
+}
+
+static void test_pins_supply()
+{
+    dm_rect_t f = dm_ui_pins_supply();
+    // three pin columns wide, the two lines above the names of the top row
+    CHECK(f.x == 32 && f.y == 30 && f.w == 3 * DM_PINS_W && f.h == 2 * DM_PINS_LINE, "field %d,%d %dx%d", f.x, f.y, f.w, f.h);
+    CHECK(f.y + f.h == dm_ui_pins_cell(7, 0).y, "ends where the names start");
+    CHECK(f.x == dm_ui_pins_cell(7, 2).x && f.x + f.w == dm_ui_pins_cell(9, 1).x + DM_PINS_W, "spans 5V .. 3V3");
+    // the number column and the unit sit inside the field
+    CHECK(DM_PINS_SUPPLY_NUM_X >= 0 && DM_PINS_SUPPLY_UNIT_X >= DM_PINS_SUPPLY_NUM_X + DM_PINS_SUPPLY_NUM_W &&
+              DM_PINS_SUPPLY_UNIT_X + 32 <= f.w,
+          "columns inside the field");
+    // turned: it moves below the board with the pins, size unchanged, twice = as laid out
+    dm_rect_t t = dm_ui_pins_arranged(f, true);
+    CHECK(t.w == f.w && t.h == f.h && t.y > DM_PINS_EDGE_BOT, "rotated: below the board (y=%d)", t.y);
+    CHECK(t.x >= 0 && t.x + t.w <= 296, "rotated: inside the screen");
+    dm_rect_t back = dm_ui_pins_arranged(t, true);
+    CHECK(back.x == f.x && back.y == f.y, "involution");
+    // it is exactly the union of the three pins' value cells, mirrored with them
+    for (int slot = 7; slot < 10; slot++) {
+        for (int line = 1; line < 3; line++) {
+            dm_rect_t c = dm_ui_pins_arranged(dm_ui_pins_cell(slot, line), true);
+            CHECK(c.x >= t.x && c.x + c.w <= t.x + t.w && c.y >= t.y && c.y + c.h <= t.y + t.h, "cell %d/%d inside", slot, line);
+        }
+    }
+}
+
+static void test_pins_supply_text()
+{
+    char num[2][24], unit[2][12];
+    dm_ui_pins_supply_text(true, 5.020, 3.508e-3, num, unit);
+    CHECK(strcmp(num[0], "5.020") == 0 && strcmp(unit[0], "V") == 0, "U: %s %s", num[0], unit[0]);
+    CHECK(strcmp(num[1], "3.508") == 0 && strcmp(unit[1], "mA") == 0, "I: %s %s", num[1], unit[1]);
+    dm_ui_pins_supply_text(true, 4.992, 12.5e-6, num, unit);
+    CHECK(strcmp(unit[1], "\xc2\xb5" "A") == 0, "I in microamps: %s", unit[1]);
+    dm_ui_pins_supply_text(true, 3.3, 1.2, num, unit);
+    CHECK(strcmp(unit[1], "A") == 0, "I in amps: %s %s", num[1], unit[1]);
+    dm_ui_pins_supply_text(false, 5.0, 1.0, num, unit);
+    CHECK(strcmp(num[0], "-") == 0 && unit[0][0] == 0 && strcmp(num[1], "-") == 0 && unit[1][0] == 0, "no INA228 reading: dashes");
 }
 
 int main()
 {
+    test_pins_supply();
+    test_pins_supply_text();
     test_pullups();
     test_leds();
     test_button();
     test_encoder();
     test_ui_nav();
+    test_power_hold();
+    test_power_window();
+    test_pins_arrangement();
     test_ui_board();
+    test_ui_settings();
+    test_ui_boot();
+    test_ui_scroll();
+    test_ui_port_rows_apply_on_confirm();
+    test_ui_baud_inline();
     test_port_modes();
     test_port_views();
     return check_summary();

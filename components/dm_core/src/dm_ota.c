@@ -7,12 +7,18 @@ void dm_ota_init(dm_ota_t *o)
     memset(o, 0, sizeof *o);
 }
 
+/* Clean slate, but the generation moves on and the clock stays. */
+static void restart(dm_ota_t *o)
+{
+    uint32_t gen = o->gen + 1, touched = o->touched;
+    dm_ota_init(o);
+    o->gen = gen;
+    o->touched = touched;
+}
+
 bool dm_ota_begin(dm_ota_t *o, uint32_t size, uint32_t cap)
 {
-    if (o->state == DM_OTA_BUSY) {
-        return false;
-    }
-    dm_ota_init(o);
+    restart(o);
     o->size = size;
     if (size == 0 || size > cap) {
         dm_ota_fail(o, DM_OTA_E_SIZE, 0);
@@ -39,7 +45,9 @@ void dm_ota_received(dm_ota_t *o, uint32_t len)
 
 void dm_ota_ready(dm_ota_t *o)
 {
-    o->state = DM_OTA_READY;
+    if (o->state == DM_OTA_BUSY) {
+        o->state = DM_OTA_READY;
+    }
 }
 
 uint32_t dm_ota_to_write(const dm_ota_t *o)
@@ -80,9 +88,21 @@ void dm_ota_done(dm_ota_t *o)
 
 void dm_ota_abort(dm_ota_t *o)
 {
-    if (o->state != DM_OTA_BUSY) {
-        dm_ota_init(o);
+    restart(o);
+}
+
+void dm_ota_touch(dm_ota_t *o, uint32_t now_ms)
+{
+    o->touched = now_ms;
+}
+
+bool dm_ota_expire(dm_ota_t *o, uint32_t now_ms)
+{
+    bool t = (o->state == DM_OTA_BUSY || o->state == DM_OTA_READY) && now_ms - o->touched >= DM_OTA_TIMEOUT_MS;
+    if (t) {
+        dm_ota_abort(o);
     }
+    return t;
 }
 
 static uint8_t *put_u32(uint8_t *p, uint32_t v)

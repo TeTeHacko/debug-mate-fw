@@ -14,7 +14,8 @@ static void full_update()
     const uint32_t size = 3 * DM_OTA_CHUNK + 100;
     CHECK(dm_ota_begin(&o, size, 0x380000), "begin");
     CHECK(o.state == DM_OTA_BUSY, "state %d", o.state);
-    CHECK(!dm_ota_begin(&o, size, 0x380000), "the task is still erasing");
+    CHECK(dm_ota_begin(&o, size, 0x380000), "a begin while busy starts over");
+    CHECK(o.state == DM_OTA_BUSY, "state %d", o.state);
     CHECK(dm_ota_expect(&o) == 0, "not ready yet");
     dm_ota_ready(&o);
     CHECK(dm_ota_to_write(&o) == 0, "nothing received");
@@ -78,12 +79,120 @@ static void errors()
     CHECK(o.state == DM_OTA_IDLE, "state %d", o.state);
     CHECK(dm_ota_begin(&o, 10, 0x380000), "begin");
     dm_ota_abort(&o);
-    CHECK(o.state == DM_OTA_BUSY, "not aborted while the task works: %d", o.state);
+    CHECK(o.state == DM_OTA_IDLE, "abort works while the task is busy too: %d", o.state);
+}
+
+// Abort from every state returns to a clean IDLE, bumps the generation, and a new begin works.
+static void abort_from_every_state()
+{
+    for (int setup = 0; setup < 8; setup++) {
+        dm_ota_t o;
+        dm_ota_init(&o);
+        if (setup >= 1) {
+            dm_ota_begin(&o, 8192, 0x380000); // BUSY: the task prepares the slot
+        }
+        if (setup >= 2) {
+            dm_ota_ready(&o); // READY, nothing received
+        }
+        if (setup == 3 || setup == 4 || setup == 5) {
+            dm_ota_received(&o, DM_OTA_CHUNK);
+        }
+        if (setup == 4) {
+            dm_ota_wrote(&o, DM_OTA_CHUNK); // between chunks
+        }
+        if (setup == 5) {
+            dm_ota_received(&o, DM_OTA_CHUNK);
+            dm_ota_wrote(&o, 2 * DM_OTA_CHUNK); // all written, before finish
+        }
+        if (setup == 6) {
+            dm_ota_fail(&o, DM_OTA_E_WRITE, 1);
+        }
+        if (setup == 7) {
+            dm_ota_done(&o);
+        }
+        uint32_t gen = o.gen;
+        dm_ota_abort(&o);
+        CHECK(o.state == DM_OTA_IDLE, "setup %d: state %d", setup, o.state);
+        CHECK(o.size == 0 && o.received == 0 && o.written == 0 && o.err == 0, "setup %d: not clean", setup);
+        CHECK(o.gen == gen + 1, "setup %d: gen %u -> %u", setup, gen, o.gen);
+        CHECK(!dm_ota_finish_ok(&o) && dm_ota_expect(&o) == 0 && dm_ota_to_write(&o) == 0, "setup %d", setup);
+        CHECK(dm_ota_begin(&o, 4096, 0x380000) && o.state == DM_OTA_BUSY, "setup %d: new update", setup);
+        CHECK(o.gen == gen + 2, "setup %d: begin bumps gen", setup);
+    }
+}
+
+// BUSY with every byte written and the finish command never taken (the host died): abort and a new begin
+// recover it, whatever the task waits on.
+static void finishing_wedge_recovers()
+{
+    dm_ota_t o;
+    dm_ota_init(&o);
+    dm_ota_begin(&o, 4096, 0x380000);
+    dm_ota_ready(&o);
+    dm_ota_received(&o, 4096);
+    dm_ota_wrote(&o, 4096);
+    dm_ota_finishing(&o);
+    CHECK(o.state == DM_OTA_BUSY && o.written == o.size, "wedged state");
+    CHECK(dm_ota_begin(&o, 12288, 0x380000), "a begin replaces it");
+    CHECK(o.state == DM_OTA_BUSY && o.size == 12288 && o.received == 0 && o.written == 0, "fresh");
+    dm_ota_finishing(&o);
+    dm_ota_abort(&o);
+    CHECK(o.state == DM_OTA_IDLE, "abort frees it: %d", o.state);
+}
+
+// ready() is only valid from BUSY: an abort while the task erases the slot stays IDLE.
+static void ready_after_abort_stays_idle()
+{
+    dm_ota_t o;
+    dm_ota_init(&o);
+    dm_ota_begin(&o, 4096, 0x380000);
+    dm_ota_abort(&o);
+    dm_ota_ready(&o);
+    CHECK(o.state == DM_OTA_IDLE, "state %d", o.state);
+    dm_ota_begin(&o, 0x380001, 0x380000);
+    dm_ota_ready(&o);
+    CHECK(o.state == DM_OTA_ERROR, "an error stays: %d", o.state);
+}
+
+static void watchdog()
+{
+    dm_ota_t o;
+    dm_ota_init(&o);
+    dm_ota_touch(&o, 1000);
+    CHECK(!dm_ota_expire(&o, 1000 + 5 * DM_OTA_TIMEOUT_MS), "idle: nothing to abort");
+    dm_ota_begin(&o, 4096, 0x380000);
+    dm_ota_touch(&o, 5000);
+    CHECK(!dm_ota_expire(&o, 5000 + DM_OTA_TIMEOUT_MS - 1) && o.state == DM_OTA_BUSY, "not yet");
+    CHECK(dm_ota_expire(&o, 5000 + DM_OTA_TIMEOUT_MS) && o.state == DM_OTA_IDLE, "BUSY silent for 10 s");
+
+    // all written, no FINISH: READY times out too; progress restarts the clock
+    dm_ota_begin(&o, 4096, 0x380000);
+    dm_ota_touch(&o, 20000);
+    dm_ota_ready(&o);
+    dm_ota_received(&o, 4096);
+    dm_ota_touch(&o, 28000);
+    CHECK(!dm_ota_expire(&o, 30000), "progress restarted the clock");
+    CHECK(dm_ota_expire(&o, 28000 + DM_OTA_TIMEOUT_MS) && o.state == DM_OTA_IDLE, "READY silent for 10 s");
+
+    // an ERROR is left alone (the host reads it)
+    dm_ota_begin(&o, 4096, 0x380000);
+    dm_ota_fail(&o, DM_OTA_E_WRITE, 1);
+    CHECK(!dm_ota_expire(&o, 100 * DM_OTA_TIMEOUT_MS) && o.state == DM_OTA_ERROR, "error stays");
+
+    // the 32-bit millisecond clock wraps
+    dm_ota_begin(&o, 4096, 0x380000);
+    dm_ota_touch(&o, UINT32_MAX - 100);
+    CHECK(!dm_ota_expire(&o, UINT32_MAX), "before the wrap");
+    CHECK(dm_ota_expire(&o, DM_OTA_TIMEOUT_MS), "after the wrap");
 }
 
 int main()
 {
     full_update();
     errors();
+    abort_from_every_state();
+    finishing_wedge_recovers();
+    ready_after_abort_stays_idle();
+    watchdog();
     return check_summary();
 }

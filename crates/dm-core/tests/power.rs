@@ -2,7 +2,7 @@
 //! calibration validation, formatting.
 use dm_core::current::Calib;
 use dm_core::power::{
-    Stats, calib_valid, display_filter, ema, fmt_hms, fmt_si, stock_average_current,
+    Hold, Readout, Stats, calib_valid, display_filter, ema, fmt_hms, fmt_si, stock_average_current,
 };
 
 fn near(a: f64, b: f64, rel: f64) -> bool {
@@ -264,4 +264,81 @@ fn stats_time_going_back() {
         "integration continues: {}",
         s.charge_ah
     );
+}
+
+#[test]
+fn stats_stopped_window_is_frozen() {
+    // 100 mA at 5 V, a sample every 100 ms for 10 s, then the window is stopped.
+    let mut s = Stats::default();
+    for k in 0..=100u64 {
+        s.add(0.1, 0.5, 1_000_000 + k * 100_000);
+    }
+    s.stop();
+    let frozen = s;
+    assert!(s.stopped);
+    assert_eq!(s.elapsed_s(11_000_000), 10);
+    // more samples, bigger ones, later ones: nothing changes (time, average, max, Ah, Wh)
+    for k in 101..=300u64 {
+        s.add(2.0, 10.0, 1_000_000 + k * 100_000);
+    }
+    assert_eq!(s, frozen, "a stopped window ignores samples");
+    assert_eq!(s.elapsed_s(1_000_000_000), 10, "and its time stands still");
+    assert!(near(s.mean_a(), 0.1, 1e-9));
+    assert!(near(s.max_a, 0.1, 1e-9));
+    // a reset starts a clean window that runs again
+    s.reset();
+    assert!(!s.stopped && !s.started);
+    s.add(0.5, 2.5, 5_000_000);
+    s.add(0.5, 2.5, 6_000_000);
+    assert!(s.started && s.samples == 2 && near(s.max_a, 0.5, 1e-9));
+}
+
+#[test]
+fn stats_stopped_before_a_sample() {
+    // stopping an empty window keeps it empty
+    let mut s = Stats::default();
+    s.stop();
+    s.add(0.1, 0.5, 1000);
+    assert!(!s.started);
+    assert_eq!(s.elapsed_s(5_000_000), 0);
+}
+
+fn readout(i: f64) -> Readout {
+    Readout {
+        current_a: i,
+        voltage_v: 3.3,
+        disp_current_a: i,
+        power_w: 3.3 * i,
+    }
+}
+
+#[test]
+fn hold_freezes_the_copy_taken_at_the_click() {
+    let mut h = Hold::new();
+    assert_eq!(
+        h.apply(false, readout(0.1)),
+        readout(0.1),
+        "live without a hold"
+    );
+    h.engage(readout(0.1)); // the click: what was on the screen
+    assert_eq!(h.apply(true, readout(0.2)), readout(0.1), "frozen");
+    assert_eq!(h.apply(true, readout(5.0)), readout(0.1), "still frozen");
+    assert_eq!(
+        h.apply(false, readout(0.3)),
+        readout(0.3),
+        "released: live again"
+    );
+    assert_eq!(h.apply(false, readout(0.4)), readout(0.4));
+}
+
+#[test]
+fn hold_without_a_copy_freezes_the_next_values() {
+    // the page state says HOLD but the copy was never taken (e.g. after a view change race)
+    let mut h = Hold::new();
+    assert_eq!(h.apply(true, readout(0.2)), readout(0.2));
+    assert_eq!(h.apply(true, readout(0.9)), readout(0.2), "then it stays");
+    // a release forgets it, a new hold takes a new copy
+    h.apply(false, readout(0.5));
+    h.engage(readout(0.5));
+    assert_eq!(h.apply(true, readout(0.6)), readout(0.5));
 }

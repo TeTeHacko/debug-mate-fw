@@ -89,6 +89,10 @@ pub mod req {
     pub const COREDUMP: u8 = 0x2d;
     /// IN: the core dump's bytes from offset wValue | wIndex \<\< 16, up to wLength (≤ 4096); STALL past the end
     pub const COREDUMP_READ: u8 = 0x2e;
+    /// IN, wLength 1: wValue 0xFFFF = query; else bit 0 = LEDs off, bit 1 = backlight off (both set from wValue, 0 = all on; not persisted, local input clears them); returns u8 flags in effect
+    pub const DARK: u8 = 0x2f;
+    /// IN, wLength 5 (a shorter wLength gets the first bytes): wValue low byte = saver minutes (0, 1, 5, 10, 30; 0xFF = keep), high byte = back LEDs (0 off, 1 on, 0xFF = keep); wValue 0xFFFF = query only; wIndex bit 0 = wake (restart the idle timer, undim), bits 8..9 = display rotation (0 keep, 1 = 0°, 2 = 180°), bits 12..14 = boot screen (0 keep, 1 menu, 2 power, 3 port, 4 last; 5..7 ignored); returns "\<BBBBB" saver minutes, back LEDs, dimmed (0/1), rotation (0/1), boot screen (0 menu, 1 power, 2 port, 3 last) now in effect. Settings are saved (deferred, like the rest); an invalid value is ignored (kept).
+    pub const PREFS: u8 = 0x30;
     /// IN: "\<II" esp_reset_reason() of the last boot, port breadcrumb (RTC no-init)
     pub const DIAG: u8 = 0x26;
     /// IN: wValue = dm_port_mode_t, wIndex = dm_io_type_t | dm_i2c_role_t \<\< 8 (wValue 0xFFFF = query only); returns "\<BBBBB" mode, IO type, grove, I2C role (normalized to what the port allows), pull-ups (DM_REQ_PULLUP)

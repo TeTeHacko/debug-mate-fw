@@ -30,10 +30,12 @@ pub struct Stats {
     pub energy_wh: f64,
     /// Number of samples added.
     pub samples: u32,
+    /// The window is stopped ([`Stats::stop`]): samples change nothing, the time stands still.
+    pub stopped: bool,
 }
 
 impl Stats {
-    /// Port of `dm_stats_reset()`.
+    /// Port of `dm_stats_reset()`: a clean window, running.
     pub fn reset(&mut self) {
         *self = Self::default();
     }
@@ -41,6 +43,9 @@ impl Stats {
     /// Port of `dm_stats_add()`: adds a sample. Rectangular integration: current sample × time
     /// since the previous one (like stock).
     pub fn add(&mut self, current_a: f64, power_w: f64, now_us: u64) {
+        if self.stopped {
+            return;
+        }
         if !self.started {
             self.started = true;
             self.start_us = now_us;
@@ -67,10 +72,19 @@ impl Stats {
         self.samples = self.samples.wrapping_add(1);
     }
 
-    /// Port of `dm_stats_elapsed_s()`: session length in seconds (0 before the first sample).
+    /// Stops the measured window: it keeps what it has, further samples are ignored and the
+    /// elapsed time ends at the last sample. [`Stats::reset`] starts a new one.
+    pub fn stop(&mut self) {
+        self.stopped = true;
+    }
+
+    /// Port of `dm_stats_elapsed_s()`: session length in seconds (0 before the first sample; a
+    /// stopped window's length is up to its last sample).
     #[must_use]
     pub fn elapsed_s(&self, now_us: u64) -> u32 {
-        if self.started {
+        if self.started && self.stopped {
+            (self.last_us.saturating_sub(self.start_us) / 1_000_000) as u32
+        } else if self.started {
             (now_us.wrapping_sub(self.start_us) / 1_000_000) as u32
         } else {
             0
@@ -85,6 +99,50 @@ impl Stats {
             return 0.0;
         }
         self.charge_ah * 3600.0 / ((self.last_us - self.start_us) as f64 / 1e6)
+    }
+}
+
+/// The numbers the U / I / P and low-power views show: the displayed (smoothed) values and the
+/// unsmoothed current that colours them red above 1 A.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Readout {
+    /// Unsmoothed current, A.
+    pub current_a: f64,
+    /// Displayed voltage, V.
+    pub voltage_v: f64,
+    /// Displayed current, A.
+    pub disp_current_a: f64,
+    /// Displayed power, W.
+    pub power_w: f64,
+}
+
+/// The Power page's HOLD: a copy of the readout taken when it was engaged. Only the display is
+/// frozen - sampling, the statistics and the stream do not know of it.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Hold {
+    copy: Option<Readout>,
+}
+
+impl Hold {
+    /// A hold that shows nothing frozen.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self { copy: None }
+    }
+
+    /// Engages the hold on `shown`, the values on the screen at the click.
+    pub fn engage(&mut self, shown: Readout) {
+        self.copy = Some(shown);
+    }
+
+    /// What to show: `live` normally, the copy while `held`. Releasing (`held` false) forgets the
+    /// copy; a hold with no copy (the click was missed) freezes the next `live`.
+    pub fn apply(&mut self, held: bool, live: Readout) -> Readout {
+        if !held {
+            self.copy = None;
+            return live;
+        }
+        *self.copy.get_or_insert(live)
     }
 }
 

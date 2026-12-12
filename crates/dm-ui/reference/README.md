@@ -12,7 +12,6 @@ or by region, not pixel for pixel.
 | `c-graph0.png` … `c-graph3.png` | `dmctl view graph 0…3` (2.4 s, 12 s, 60 s, 5 min) |
 | `c-board.png`, `c-pins.png` | `dmctl view board / pins` |
 | `c-display.png` | `dmctl view display` (Mate-as-display, no frames) |
-| `c-port-settings.png` | menu → click UART → hold: the port's settings rows |
 
 **Power readouts predate the fixed columns.** Since then both firmwares draw the power page and the menu's
 POWER tile as two columns (number right-aligned, unit left-aligned, tabular digits), so in

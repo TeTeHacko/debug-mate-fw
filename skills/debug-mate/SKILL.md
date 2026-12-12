@@ -135,6 +135,11 @@ dmctl la --trigger start --ms 50 --i2c -o cap.vcd    # trigger now|edge|start; V
 dmctl update --check; dmctl update   # firmware update over USB from the latest release
 dmctl diag; dmctl coredump           # last reset reason; a crash's backtrace with source lines
 dmctl screenshot screen.png          # what the display shows
+dmctl leds off; dmctl backlight 0    # dark Mate (not saved; the wheel / `leds on` / `backlight N` undo it)
+dmctl saver 5; dmctl saver off       # the backlight dims after 5 idle minutes on the Mate (saved); off = never
+dmctl leds back off                  # the LEDs on the back off for good (saved); `dmctl wake` brightens a dimmed screen
+dmctl rotate 180                     # the display turned 180 degrees (saved); screenshots stay unrotated
+dmctl boot last                      # the page shown after a start: menu (default) / power / port / last (saved)
 dmctl web                            # Web UI for a human: http://localhost:8080/
 ```
 
