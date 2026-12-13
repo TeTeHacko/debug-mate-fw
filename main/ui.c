@@ -721,8 +721,8 @@ static void update_logic(char *info, size_t cap)
     /* Like a scope's AUTO trigger: wait for an edge; without one (and no triggered picture for
      * LA_HOLD_MS) capture anyway, so the view always shows the pins as they are now. */
     bool host = port_la_host_busy(); /* a PC's capture: shown, not replaced */
-    if (host) {
-        /* nothing armed from here */
+    if (host || port_sampler_state() == PORT_SAMPLER_FAILED) {
+        /* nothing armed from here (a failed sampler is retried by the host's request, not every frame) */
     } else if (st.state == DM_LA_DONE || st.state == DM_LA_IDLE || !armed_us) {
         if (port_la_arm(DM_LA_TRIG_EDGE, 2 * 16384)) {
             armed_us = now;

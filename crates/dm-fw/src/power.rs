@@ -380,6 +380,7 @@ async fn sampler_task(
     // The chip from here on is this task's alone, on this core (core 1): esp-hal's driver
     // (blocking) sets it up, the per-sample reads are I2C1-interrupt chains (`ina_irq`).
     let Some(ina) = INA.lock(|i| i.borrow_mut().take()) else {
+        crate::ota::healthy(dm_core::health::SAMPLER);
         loop {
             Timer::after(Duration::from_secs(3600)).await;
         }
@@ -408,7 +409,16 @@ async fn sampler_task(
     let mut packer = Packer::new(session);
     let mut frame = [0u8; FRAME_SIZE];
 
+    let mut loops = 0u32;
     loop {
+        // the loop running is the health check's sampler flag, whether or not the INA228
+        // answers (a missing chip is not the new firmware's fault)
+        if loops < dm_core::health::SAMPLER_LOOPS {
+            loops += 1;
+            if loops == dm_core::health::SAMPLER_LOOPS {
+                crate::ota::healthy(dm_core::health::SAMPLER);
+            }
+        }
         if HOLD.load(Ordering::SeqCst) {
             // nothing of ours in flight while core 1 is parked for a flash operation
             HELD.store(true, Ordering::SeqCst);

@@ -253,7 +253,7 @@ fn note_request(r: &Request) {
 impl Handler for Remote {
     fn configured(&mut self, configured: bool) {
         if configured {
-            ota::confirm();
+            ota::healthy(dm_core::health::USB);
         }
     }
 

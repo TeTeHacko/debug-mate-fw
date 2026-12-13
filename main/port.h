@@ -48,8 +48,13 @@ typedef struct {
     uint32_t block;         /* bytes between the sampler's gaps */
     uint32_t cap;
     uint32_t seq;           /* bumped by every finished capture */
+    uint8_t sampler;        /* port_sampler_t */
 } port_la_status_t;
 bool port_la_arm(int trigger, size_t bytes);
+/* The sampler behind the sniffer and the analyzer: FAILED when its init failed (LCD_CAM / GDMA /
+ * memory); arming the analyzer then fails at once, and the next arm (or sniffer enable) tries once more. */
+typedef enum { PORT_SAMPLER_STOPPED, PORT_SAMPLER_RUNNING, PORT_SAMPLER_FAILED } port_sampler_t;
+port_sampler_t port_sampler_state(void);
 /* A PC works with the analyzer (remote.c on every DM_REQ_LA / LA_READ): the display's logic view
  * does not re-arm it for PORT_LA_HOST_MS, so a PC's capture is not replaced before it is read. */
 #define PORT_LA_HOST_MS 3000

@@ -144,6 +144,10 @@ async fn main(spawner: Spawner) -> ! {
                 // on core 0 never wait for it; its I2C reads are async (the CPU free meanwhile).
                 if let Some(hw) = power_hw {
                     power::start(prio_spawner, hw, calib);
+                } else {
+                    // nothing to measure with (a constant misconfiguration): not a reason to
+                    // roll a new firmware back, the previous one has the same hardware
+                    ota::healthy(dm_core::health::SAMPLER);
                 }
             });
     });
@@ -159,6 +163,7 @@ async fn main(spawner: Spawner) -> ! {
             .spawn(bridge::cdc_task(cdc_tx).expect("spawned once"));
     }
     spawner.spawn(ota::task(esp_hal::sha::Sha::new(p.SHA)).expect("spawned once"));
+    spawner.spawn(ota::health_task().expect("spawned once"));
     spawner.spawn(usbwatch::task().expect("spawned once"));
     let uart = bridge::Hw {
         uart: p.UART1,

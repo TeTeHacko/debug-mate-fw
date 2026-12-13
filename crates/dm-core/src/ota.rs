@@ -8,7 +8,8 @@
 
 /// Size of one bulk chunk (and of a receive buffer).
 pub const CHUNK: u32 = 4096;
-/// Size of the packed status (`"<BBHIII"`: state, error, 0, size, written, `esp_err_t`).
+/// Size of the packed status (`"<BBBBIII"`: state, error, the running image awaits its
+/// confirmation, 0, size, written, `esp_err_t`).
 pub const STATUS_SIZE: usize = 16;
 /// Chunks received but not written yet, at most.
 pub const BUFFERS: u32 = 2;
@@ -192,15 +193,18 @@ impl Ota {
         t
     }
 
-    /// Port of `dm_ota_status_pack()`: `"<BBHIII"` = state, error, 0, size, written, `esp_err`.
+    /// Port of `dm_ota_status_pack()`: `"<BBBBIII"` = state, error, unconfirmed, 0, size, written, `esp_err`,
+    /// with byte 2 = `unconfirmed` (1 = the running image is new and not yet confirmed by the
+    /// health check, see `health`; 0 = confirmed or nothing to confirm; an older firmware sends 0).
     #[must_use]
-    pub fn status_pack(&self) -> [u8; STATUS_SIZE] {
+    pub fn status_pack(&self, unconfirmed: bool) -> [u8; STATUS_SIZE] {
         let mut out = [0u8; STATUS_SIZE];
         out[0] = self.state as u8;
         out[1] = self.err as u8;
         out[4..8].copy_from_slice(&self.size.to_le_bytes());
         out[8..12].copy_from_slice(&self.written.to_le_bytes());
         out[12..16].copy_from_slice(&self.esp_err.to_le_bytes());
+        out[2] = u8::from(unconfirmed);
         out
     }
 }

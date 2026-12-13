@@ -6,8 +6,11 @@
  * then it becomes the boot partition and the Mate reboots. Settings (NVS) are untouched.
  *
  * Rollback (CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE, effective with a bootloader built with it): a new
- * image boots once as "pending verify" and is confirmed when the USB host enumerates it — the only
- * way to update it again; if it crashes or resets before that, the bootloader goes back.
+ * image boots once as "pending verify". It is confirmed when it is healthy (dm_health.h): the display
+ * flushed its first frame, the power sampler's loop ran, and a USB host mounted the device — whatever
+ * the hardware around it looks like (a missing INA228 or target does not count against the image).
+ * If that does not happen within 60 s, or the image crashes or resets before, the bootloader goes back
+ * to the previous image (after a restart done here in the first case).
  */
 #include "ota.h"
 
@@ -20,6 +23,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "esp_timer.h"
+#include "dm_health.h"
 #include "tusb.h"
 #include "ui.h"
 #include "usb.h"
@@ -47,6 +51,29 @@ static uint32_t now_ms(void)
     return (uint32_t)(esp_timer_get_time() / 1000);
 }
 
+/* The health flags of the running image (dm_health), set by the display, the sampler and the USB
+ * poll below; all under s_mux like the update's state, whose status byte says "pending". */
+static dm_health_t s_h;
+static volatile bool s_sampler_done; /* lock-free fast path of ota_health_sampler_loop */
+
+void ota_health(uint8_t flag)
+{
+    taskENTER_CRITICAL(&s_mux);
+    dm_health_set(&s_h, flag);
+    taskEXIT_CRITICAL(&s_mux);
+}
+
+void ota_health_sampler_loop(void)
+{
+    if (s_sampler_done) {
+        return;
+    }
+    taskENTER_CRITICAL(&s_mux);
+    dm_health_sampler_loop(&s_h);
+    s_sampler_done = !(dm_health_missing(&s_h) & DM_HEALTH_SAMPLER);
+    taskEXIT_CRITICAL(&s_mux);
+}
+
 static uint32_t slot_size(void)
 {
     const esp_partition_t *p = esp_ota_get_next_update_partition(NULL);
@@ -68,12 +95,31 @@ static void fail(uint32_t gen, dm_ota_err_t err, esp_err_t e)
     taskEXIT_CRITICAL(&s_mux);
 }
 
-static void mark_valid_when_mounted(bool *pending)
+/* Confirms the new image when it is healthy, restarts into the previous one when it is not (60 s). */
+static void check_health(bool *pending)
 {
-    if (*pending && tud_mounted()) {
+    if (!*pending) {
+        return;
+    }
+    if (tud_mounted()) {
+        ota_health(DM_HEALTH_USB);
+    }
+    taskENTER_CRITICAL(&s_mux);
+    dm_health_act_t act = dm_health_step(&s_h, now_ms());
+    uint8_t missing = dm_health_missing(&s_h);
+    if (act == DM_HEALTH_CONFIRM) {
+        s_o.pending = 0;
+    }
+    taskEXIT_CRITICAL(&s_mux);
+    if (act == DM_HEALTH_CONFIRM) {
         esp_ota_mark_app_valid_cancel_rollback();
         *pending = false;
-        ESP_LOGI(TAG, "this firmware is confirmed (USB host enumerated it)");
+        ESP_LOGI(TAG, "this firmware is confirmed (display, sampler and USB are up)");
+    } else if (act == DM_HEALTH_RESTART) {
+        ESP_LOGE(TAG, "not healthy within %u s (missing:%s%s%s): restarting into the previous firmware",
+                 (unsigned)(DM_HEALTH_DEADLINE_MS / 1000), missing & DM_HEALTH_UI ? " display" : "",
+                 missing & DM_HEALTH_SAMPLER ? " sampler" : "", missing & DM_HEALTH_USB ? " usb" : "");
+        usb_restart(); /* the bootloader boots the previous image: this one was never confirmed */
     }
 }
 
@@ -89,14 +135,12 @@ static bool alive(uint32_t gen)
 static void ota_task(void *arg)
 {
     (void)arg;
-    esp_ota_img_states_t st;
-    bool pending = esp_ota_get_state_partition(esp_ota_get_running_partition(), &st) == ESP_OK &&
-                   st == ESP_OTA_IMG_PENDING_VERIFY;
+    bool pending = s_o.pending; /* set by ota_start */
     for (;;) {
         /* Wakes at least every second: the watchdog of a host that went away has to run on its own. */
         uint32_t cmd = 0;
         xTaskNotifyWait(0, UINT32_MAX, &cmd, pdMS_TO_TICKS(pending ? 200 : 1000));
-        mark_valid_when_mounted(&pending);
+        check_health(&pending);
 
         /* Take what is pending, drop what an abort / new begin made stale; BEGIN and FINISH are decided
          * in one critical section with the state, so a command is never missed. */
@@ -193,6 +237,11 @@ static void ota_task(void *arg)
 void ota_start(void)
 {
     dm_ota_init(&s_o);
+    esp_ota_img_states_t st;
+    bool pending = esp_ota_get_state_partition(esp_ota_get_running_partition(), &st) == ESP_OK &&
+                   st == ESP_OTA_IMG_PENDING_VERIFY;
+    s_o.pending = pending;
+    dm_health_init(&s_h, pending, now_ms());
     /* core 0: next to the INA228 sampler (core 1, ~65 % busy) an update took 16 s instead of 11 */
     xTaskCreatePinnedToCore(ota_task, "ota", 4096, NULL, 3, &s_task, 0);
 }

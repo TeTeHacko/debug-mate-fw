@@ -249,7 +249,8 @@ bool tud_vendor_control_xfer_cb(uint8_t rhport, uint8_t stage, tusb_control_requ
         memcpy(s_buf + 14, &st.block, 4);
         memcpy(s_buf + 18, &st.cap, 4);
         memcpy(s_buf + 22, &st.seq, 4);
-        return reply(rhport, req, s_buf, 26);
+        s_buf[26] = st.sampler; /* port_sampler_t: 2 = failed (older firmware: 26 bytes) */
+        return reply(rhport, req, s_buf, 27);
     }
     case DM_REQ_LA_READ: {
         static uint8_t chunk[4096];

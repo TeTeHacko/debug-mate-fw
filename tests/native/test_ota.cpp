@@ -186,8 +186,26 @@ static void watchdog()
     CHECK(dm_ota_expire(&o, DM_OTA_TIMEOUT_MS), "after the wrap");
 }
 
+// the status tells whether the running image is confirmed; an update's begin / abort leave it alone
+static void pending_flag()
+{
+    dm_ota_t o;
+    dm_ota_init(&o);
+    uint8_t s[DM_OTA_STATUS_SIZE];
+    dm_ota_status_pack(&o, s);
+    CHECK(s[2] == 0, "confirmed by default");
+    o.pending = 1;
+    dm_ota_status_pack(&o, s);
+    CHECK(s[2] == 1 && s[3] == 0, "pending");
+    dm_ota_begin(&o, 100, 1000);
+    dm_ota_abort(&o);
+    dm_ota_status_pack(&o, s);
+    CHECK(s[2] == 1, "a begin / abort does not confirm");
+}
+
 int main()
 {
+    pending_flag();
     full_update();
     errors();
     abort_from_every_state();

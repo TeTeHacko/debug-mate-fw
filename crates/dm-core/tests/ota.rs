@@ -45,14 +45,21 @@ fn full_update() {
     o.done();
     assert_eq!(o.state, State::Done);
 
-    let s = o.status_pack();
+    let s = o.status_pack(false);
     assert_eq!(s.len(), STATUS_SIZE);
-    assert!(s[0] == State::Done as u8 && s[1] == 0 && s[2] == 0 && s[3] == 0);
+    assert!(s[0] == State::Done as u8 && s[1] == 0 && s[3] == 0);
     assert!(
         s[4] == size as u8 && s[5] == (size >> 8) as u8 && s[6] == 0 && s[7] == 0,
         "size"
     );
     assert!(s[8] == s[4] && s[9] == s[5], "written");
+    assert_eq!(s[2], 0, "confirmed");
+    assert_eq!(
+        o.status_pack(true)[2],
+        1,
+        "the running image is unconfirmed"
+    );
+    assert_eq!(o.status_pack(true)[3..], s[3..], "the rest is the same");
 }
 
 #[test]
@@ -74,7 +81,7 @@ fn errors() {
         o.expect() == 0 && o.to_write() == 0,
         "nothing after an error"
     );
-    let s = o.status_pack();
+    let s = o.status_pack(false);
     assert!(
         s[0] == State::Error as u8 && s[1] == Error::Write as u8 && s[12] == 0x05 && s[13] == 0x01,
         "status"

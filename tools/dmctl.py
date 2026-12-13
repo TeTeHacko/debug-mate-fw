@@ -941,9 +941,13 @@ def la_status(dev: usb.core.Device, arm: str | None = None, ms: int = 0) -> dict
     if arm is not None:
         blocks = 0 if ms <= 0 else max(2, -(-ms * 1000 // 16384))  # 4 MS/s = 1000 B/ms
         w_value, w_index = 1, LA_TRIGGERS.index(arm) | min(blocks, 32) << 8
-    raw = bytes(dev.ctrl_transfer(REQ_IN, LA, w_value, w_index, 22))
+    raw = bytes(dev.ctrl_transfer(REQ_IN, LA, w_value, w_index, 27))
     st, trig, n, at, rate, block, cap = struct.unpack(LA_FMT, raw[:22])
+    sampler = (
+        raw[26] if len(raw) > 26 else 0
+    )  # appended later: older firmware replies 22 / 26 bytes
     return {
+        "sampler": ("stopped", "running", "failed")[sampler % 3],
         "state": ("idle", "armed", "capturing", "done")[st & 3],
         "trigger": LA_TRIGGERS[trig % len(LA_TRIGGERS)],
         "len": n,
@@ -1032,13 +1036,30 @@ def la_i2c(
 
 
 def la(dev: usb.core.Device, args: argparse.Namespace) -> int:
-    st = la_status(dev, args.trigger, args.ms)
+    try:
+        st = la_status(dev, args.trigger, args.ms)
+    except usb.core.USBError:
+        # the Mate refused to arm: the sampler (LCD_CAM / GDMA / memory) could not start, or no memory
+        why = la_status(dev)["sampler"]
+        print(
+            f"ERROR: the logic analyzer could not be armed (sampler {why}): "
+            "the capture hardware or memory is not available; try again, or restart the Mate",
+            file=sys.stderr,
+        )
+        return 1
     for _ in range(int(args.timeout / 0.1)):
         if st["state"] == "done":
             break
         time.sleep(0.1)
         st = la_status(dev)
     if st["state"] != "done":
+        if st["sampler"] == "failed":
+            print(
+                "ERROR: no capture: the sampler failed to start (LCD_CAM / GDMA / memory); "
+                "run the command again for a new attempt, or restart the Mate",
+                file=sys.stderr,
+            )
+            return 1
         print(
             f"no capture ({st['state']}): no {args.trigger} on the pins?",
             file=sys.stderr,
@@ -1155,10 +1176,12 @@ def release_image(rel: dict) -> bytes:
 
 
 def ota_status(dev: usb.core.Device) -> dict:
-    st, err, size, written, esp_err = struct.unpack(
-        "<BBxxIII", bytes(dev.ctrl_transfer(REQ_IN, OTA, 0, 0, 16))
+    st, err, pending, size, written, esp_err = struct.unpack(
+        "<BBBxIII", bytes(dev.ctrl_transfer(REQ_IN, OTA, 0, 0, 16))
     )
     return {
+        # the running image awaits its confirmation (dm_health.h); older firmware always sends 0
+        "pending": bool(pending),
         "state": OTA_STATES[st] if st < len(OTA_STATES) else str(st),
         "error": OTA_ERRORS[err] if err < len(OTA_ERRORS) else f"error {err}",
         "esp_err": esp_err,
@@ -1296,7 +1319,35 @@ def wait_for_mate(serial: str, timeout: float = 30.0) -> str:
                 usb.util.dispose_resources(d)
                 return v
         time.sleep(0.5)
-    raise UpdateError("the Mate did not come back within 30 s: replug it")
+    raise UpdateError(f"the Mate did not come back within {timeout:g} s: replug it")
+
+
+# A new image is confirmed once its display, sampler and USB are up, else the Mate restarts into the
+# previous one after 60 s (dm_health.h): wait a little longer than that for the verdict.
+CONFIRM_WAIT_S = 75.0
+
+
+def wait_confirmed(
+    serial: str, version: str, timeout: float = CONFIRM_WAIT_S
+) -> tuple[str, str]:
+    """After the reboot into `version`: ("confirmed" | "rolled back" | "unconfirmed", running version).
+    "rolled back": the Mate is back on another version (the new image failed its health check)."""
+    end = time.monotonic() + timeout
+    running = version
+    while True:
+        with contextlib.suppress(*LINK_ERRORS):
+            for d in find_all(serial):
+                running = bytes(d.ctrl_transfer(REQ_IN, GET_VERSION, 0, 0, 64)).decode()
+                pending = ota_status(d)["pending"] if running == version else False
+                usb.util.dispose_resources(d)
+                if running != version:
+                    return "rolled back", running
+                if not pending:
+                    return "confirmed", running
+                break
+        if time.monotonic() > end:
+            return "unconfirmed", running
+        time.sleep(0.5)
 
 
 def update(dev: usb.core.Device, args: argparse.Namespace) -> int:
@@ -1332,13 +1383,25 @@ def update(dev: usb.core.Device, args: argparse.Namespace) -> int:
         ota_send(lambda fn: fn(dev), img, progress)
         print(f"\r  written and verified in {time.monotonic() - t0:.1f} s, rebooting …")
         usb.util.dispose_resources(dev)
-        now = wait_for_mate(serial)
+        now = wait_for_mate(serial, CONFIRM_WAIT_S + 30)
+        print(f"Mate: {now}")
+        verdict, now = (
+            wait_confirmed(serial, version) if now == version else ("rolled back", now)
+        )
     except (UpdateError, OSError, zipfile.BadZipFile, KeyError) as e:
         sys.exit(f"ERROR: {e}")
-    print(f"Mate: {now}")
-    if now != version:
-        sys.exit(f"ERROR: the Mate runs {now}, not {version} (rolled back?)")
-    return 0
+    if verdict == "confirmed":
+        print(f"confirmed: {now} passed its health check (display, sampler, USB)")
+        return 0
+    if verdict == "rolled back":
+        sys.exit(
+            f"ERROR: rolled back: the Mate runs {now}, not {version} "
+            "(the new firmware did not pass its health check)"
+        )
+    sys.exit(
+        f"ERROR: {version} is running but not confirmed after {CONFIRM_WAIT_S:g} s "
+        "(it will restart into the previous firmware)"
+    )
 
 
 def emu_now(live: str) -> dict:
@@ -2113,10 +2176,17 @@ class WebUpdate:
             ota_send(self.link.call, img, progress)
             job["message"] = "rebooting"
             self.link.drop()
-            now = wait_for_mate(serial)
-            if now != version:
-                raise UpdateError(f"the Mate runs {now}, not {version} (rolled back?)")
-            job.update(state="done", message=f"updated to {now}")
+            now = wait_for_mate(serial, CONFIRM_WAIT_S + 30)
+            verdict, now = (
+                wait_confirmed(serial, version)
+                if now == version
+                else ("rolled back", now)
+            )
+            if verdict != "confirmed":
+                raise UpdateError(
+                    f"{verdict}: the Mate runs {now}, not a confirmed {version}"
+                )
+            job.update(state="done", message=f"updated to {now} (confirmed)")
         except Exception as e:  # noqa: BLE001 — reported to the page
             job.update(state="error", message=str(e))
 

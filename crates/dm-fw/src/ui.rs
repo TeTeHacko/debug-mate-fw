@@ -874,7 +874,10 @@ impl Runner {
                 h: (y1 - y0) as u16,
             };
             match self.display.flush(frame, rect).await {
-                Ok(()) => STATE.store(3, Ordering::Relaxed),
+                Ok(()) => {
+                    STATE.store(3, Ordering::Relaxed);
+                    crate::ota::healthy(dm_core::health::UI);
+                }
                 Err(e) => {
                     failed(3, e);
                     self.sent_ok = false; // the panel's content is unknown: all of it next time

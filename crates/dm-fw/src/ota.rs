@@ -8,8 +8,10 @@
 //! esp-bootloader-esp-idf only writes and switches `otadata`; the checks of `esp_ota_end()` are
 //! done here: the written slot is read back through `dm_core::appimage` (header, chip, checksum,
 //! SHA-256) and the project name must be ours. Then the slot becomes the boot partition in state
-//! NEW — the bootloader (built with rollback) boots it once as `PENDING_VERIFY`, and [`confirm`]
-//! marks it VALID once a USB host enumerated it; a crash or reset before that rolls back.
+//! NEW — the bootloader (built with rollback) boots it once as `PENDING_VERIFY`, and the health
+//! check ([`health_task`], `dm_core::health`) marks it VALID once the display, the power sampler
+//! and USB have all shown they work; a crash or reset before that rolls back, and so does the
+//! restart the check itself makes when they have not within 60 s.
 //!
 //! Flash writes stall the CPU's cache: the sampler and USB pause for an erase (a 4 KB sector at a
 //! time). Receiving runs on core 1 ([`rx_task`]), writing on core 0 ([`task`]). The USB driver takes
@@ -20,6 +22,7 @@ use core::cell::RefCell;
 use core::sync::atomic::{AtomicU32, Ordering};
 
 use dm_core::appimage::{self, Verifier};
+use dm_core::health::{self, Health, Verdict};
 use dm_core::ota::{self, CHUNK, Ota, State};
 use embassy_futures::select::{Either, select};
 use embassy_futures::yield_now;
@@ -35,8 +38,12 @@ use esp_storage::FlashStorage;
 
 use static_cell::ConstStaticCell;
 
-use crate::flash;
+use core::fmt::Write as _;
+
+use dm_core::target::FixedStr;
+
 use crate::usb::EpOut;
+use crate::{bridge, flash};
 
 /// Project name an image must carry (`esp_app_desc_t.project_name`, as the C firmware's).
 pub const PROJECT: &[u8] = b"debug-mate-fw";
@@ -63,8 +70,11 @@ static BUFS: Mutex<
 > = Mutex::new(RefCell::new([[0; CHUNK as usize]; ota::BUFFERS as usize]));
 /// A chunk was received (to the writer).
 static GOT: Signal<CriticalSectionRawMutex, ()> = Signal::new();
-/// The USB host configured the device (from the USB handler).
-static CONFIGURED: Signal<CriticalSectionRawMutex, ()> = Signal::new();
+/// The health flags of this boot (`dm_core::health`), set from the UI, the power sampler and USB.
+/// Pending until `health_task` read the image's state: a host polling earlier sees "unconfirmed",
+/// never a premature "confirmed".
+static HEALTH: Mutex<CriticalSectionRawMutex, RefCell<Health>> =
+    Mutex::new(RefCell::new(Health::new(true, 0)));
 
 #[derive(Clone, Copy)]
 enum Cmd {
@@ -148,12 +158,54 @@ pub fn abort() {
 /// The status the host polls (`OTA` IN).
 pub fn status() -> [u8; ota::STATUS_SIZE] {
     watchdog();
-    STATE.lock(|o| o.borrow().status_pack())
+    let unconfirmed = HEALTH.lock(|h| h.borrow().unconfirmed());
+    STATE.lock(|o| o.borrow().status_pack(unconfirmed))
 }
 
-/// The USB host enumerated the device: a pending new firmware is good.
-pub fn confirm() {
-    CONFIGURED.signal(());
+/// A health flag (`dm_core::health::{UI, SAMPLER, USB}`) is set; harmless on a confirmed image.
+pub fn healthy(flag: u8) {
+    HEALTH.lock(|h| h.borrow_mut().set(flag));
+}
+
+/// Confirms a new image once it works, restarts into the previous one when it does not (C
+/// `main/ota.c`'s health check): see `dm_core::health`. Nothing to do on an image that is not
+/// pending verification.
+#[embassy_executor::task]
+pub async fn health_task() -> ! {
+    let mut pt_buf = [0u8; partitions::PARTITION_TABLE_MAX_LEN];
+    let pending = flash::with(|flash| {
+        OtaUpdater::new(flash, &mut pt_buf)
+            .and_then(|mut u| u.current_ota_state())
+            .is_ok_and(|s| s == OtaImageState::PendingVerify)
+    })
+    .await;
+    HEALTH.lock(|h| h.borrow_mut().set_pending(pending));
+    loop {
+        match HEALTH.lock(|h| h.borrow_mut().poll(now_ms())) {
+            Verdict::Wait => {}
+            Verdict::Confirm => {
+                flash::with(|flash| {
+                    if let Ok(mut u) = OtaUpdater::new(flash, &mut pt_buf) {
+                        let _ = u.set_current_ota_state(OtaImageState::Valid);
+                    }
+                })
+                .await;
+                bridge::log_text("(ota: the new firmware works: confirmed)");
+            }
+            Verdict::Restart(missing) => {
+                let mut line: FixedStr<96> = FixedStr::new();
+                let _ = write!(
+                    line,
+                    "(ota: not healthy in {} s, missing {missing}: restarting into the previous firmware)",
+                    health::DEADLINE_MS / 1000
+                );
+                bridge::log_text(line.as_str());
+                Timer::after(Duration::from_millis(100)).await;
+                crate::usb::restart();
+            }
+        }
+        Timer::after(Duration::from_millis(200)).await;
+    }
 }
 
 fn fail(err: ota::Error) {
@@ -271,25 +323,6 @@ async fn erase(
 #[embassy_executor::task]
 pub async fn task(mut sha: esp_hal::sha::Sha<'static>) -> ! {
     let mut pt_buf = [0u8; partitions::PARTITION_TABLE_MAX_LEN];
-    // A new image boots as PENDING_VERIFY: confirm it when a host enumerates it.
-    {
-        let pending = flash::with(|flash| {
-            OtaUpdater::new(flash, &mut pt_buf)
-                .and_then(|mut u| u.current_ota_state())
-                .is_ok_and(|s| s == OtaImageState::PendingVerify)
-        })
-        .await;
-        if pending {
-            CONFIGURED.wait().await;
-            flash::with(|flash| {
-                if let Ok(mut u) = OtaUpdater::new(flash, &mut pt_buf) {
-                    let _ = u.set_current_ota_state(OtaImageState::Valid);
-                }
-            })
-            .await;
-        }
-    }
-
     let mut chunk = [0u8; CHUNK as usize];
     // A command that arrived while receiving and still has to be acted on.
     let mut next: Option<Cmd> = None;

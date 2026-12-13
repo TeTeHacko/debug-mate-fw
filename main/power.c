@@ -38,6 +38,7 @@
 #include "freertos/semphr.h"
 #include "freertos/task.h"
 #include "ina228.h"
+#include "ota.h"
 #include "stream.h"
 
 static const char *TAG = "power";
@@ -127,6 +128,7 @@ static void sampler_task(void *arg)
     dm_stream_begin(&packer, stream_session());
 
     for (;;) {
+        ota_health_sampler_loop(); /* the loop runs, whatever the INA228 answers: it counts for the image's health */
         if (!ina_ok) {
             vTaskDelay(pdMS_TO_TICKS(100));
             uint64_t t = (uint64_t)esp_timer_get_time();

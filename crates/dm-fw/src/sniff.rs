@@ -16,12 +16,13 @@
 
 use core::cell::RefCell;
 use core::fmt::Write as _;
-use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
 
 use dm_core::i2ccensus::{Census, Event};
 use dm_core::i2csniff::{Lines, Sniffer};
 use dm_core::i2cwatch::Watch;
 use dm_core::la::{La, State as LaState, Trigger};
+use dm_core::steps::SamplerState;
 use dm_core::uartrx::UartRx;
 use embassy_sync::blocking_mutex::Mutex;
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
@@ -108,6 +109,20 @@ pub fn release() {
 /// The sniffer is wanted (port in I²C sniff / device role).
 static WANT: AtomicBool = AtomicBool::new(false);
 static ON: AtomicBool = AtomicBool::new(false);
+/// What the sampler is doing (`dm_core::steps::SamplerState`): `Failed` after its setup (the
+/// ring, the camera) or a start failed — the one-time setup is not retried (its memory comes
+/// from the PSRAM bump allocator and is never given back), so that one lasts until the next
+/// boot; a start that failed is tried again at the next wake-up.
+static STATE: AtomicU8 = AtomicU8::new(SamplerState::Stopped as u8);
+
+fn set_state(s: SamplerState) {
+    STATE.store(s as u8, Ordering::Relaxed);
+}
+
+/// The sampler's state, as the logic analyzer's status reports it.
+pub fn state() -> SamplerState {
+    SamplerState::from_u8(STATE.load(Ordering::Relaxed))
+}
 static WAKE: Signal<CriticalSectionRawMutex, ()> = Signal::new();
 static LINES: AtomicU32 = AtomicU32::new(0);
 static OVF: AtomicU32 = AtomicU32::new(0);
@@ -236,6 +251,7 @@ pub fn la_arm(trigger: u8, bytes: usize) -> bool {
     };
     let ok = LA_STATE.lock(|l| {
         let mut l = l.borrow_mut();
+        // no capture memory: the setup failed (state `Failed`), nothing could ever capture
         let Some((la, _)) = l.as_mut() else {
             return false;
         };
@@ -273,9 +289,11 @@ pub fn la_host_busy() -> bool {
     t != 0 && u64::from((Instant::now().as_millis() as u32).wrapping_sub(t)) < LA_HOST_MS
 }
 
-/// `LA` status: state, trigger, len, trig, rate, block, cap, seq (26 bytes, LE).
-pub fn la_status() -> [u8; 26] {
-    let mut b = [0u8; 26];
+/// `LA` status: state, trigger, len, trig, rate, block, cap, seq (26 bytes, LE), then the
+/// sampler's state (0 stopped, 1 running, 2 failed; appended: a host reads the first 26 bytes
+/// from a firmware without it).
+pub fn la_status() -> [u8; 27] {
+    let mut b = [0u8; 27];
     LA_STATE.lock(|l| {
         if let Some((la, seq)) = l.borrow().as_ref() {
             b[0] = la.state as u8;
@@ -288,6 +306,7 @@ pub fn la_status() -> [u8; 26] {
     });
     b[10..14].copy_from_slice(&HZ.to_le_bytes());
     b[14..18].copy_from_slice(&(BLOCK as u32).to_le_bytes());
+    b[26] = state() as u8;
     b
 }
 
@@ -611,6 +630,7 @@ pub async fn task(hw: Hw) -> ! {
     let la_mem = crate::psram::take(LA_MEM, 0u8);
     let (Some(ring), Some(la_mem)) = (ring, la_mem) else {
         bridge::log_text("(port sampler: no PSRAM for its ring)");
+        set_state(SamplerState::Failed);
         loop {
             Timer::after(Duration::from_secs(3600)).await;
         }
@@ -657,6 +677,7 @@ pub async fn task(hw: Hw) -> ! {
         .with_eof_mode(EofMode::ByteLen((DESC_BYTES - 1) as u16));
     let Ok(cam) = Camera::new(lcd_cam.cam, hw.dma, cfg) else {
         bridge::log_text("(port sampler: no LCD_CAM)");
+        set_state(SamplerState::Failed);
         loop {
             Timer::after(Duration::from_secs(3600)).await;
         }
@@ -730,12 +751,14 @@ pub async fn task(hw: Hw) -> ! {
                 cam = c;
                 buf = b;
                 bridge::log_text("(port sampler: the camera did not start)");
+                set_state(SamplerState::Failed);
                 ON.store(false, Ordering::SeqCst);
                 continue;
             }
         };
         embassy_time::block_for(Duration::from_micros(10));
         vs.set_level(Level::Low); // …and high: the frame starts, every PCLK is a sample
+        set_state(SamplerState::Running);
         let mut fill = 0;
         let mut ovf_seen = OVF.load(Ordering::Relaxed);
         let mut next = 0usize; // the next descriptor to read
@@ -810,6 +833,7 @@ pub async fn task(hw: Hw) -> ! {
         cam = c;
         buf = b;
         ON.store(false, Ordering::SeqCst);
+        set_state(SamplerState::Stopped);
         // still wanted: a flash operation or the DMA stopped it — carry on (with a gap) when
         // `release` signals or right away
         let wanted = WANT.load(Ordering::Relaxed) || la_busy();

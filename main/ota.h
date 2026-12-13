@@ -9,6 +9,11 @@
 
 void ota_start(void);
 
+/* The running image's health (dm_health.h): a new image is confirmed when all of them are set, or the
+ * Mate restarts into the previous one after 60 s. Cheap; harmless for an image that is not pending. */
+void ota_health(uint8_t flag);
+void ota_health_sampler_loop(void); /* one iteration of the power sampler's loop */
+
 /* Called from the TinyUSB task (vendor requests); none of them blocks. */
 size_t ota_status(uint8_t out[DM_OTA_STATUS_SIZE]);
 /* 0..100 while an update runs (written of its size), else -1: the menu shows it. */
