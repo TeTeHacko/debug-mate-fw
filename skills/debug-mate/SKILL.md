@@ -145,4 +145,5 @@ dmctl web                            # Web UI for a human: http://localhost:8080
 
 A test target for experiments: the release asset `xiao-console-<tag>.uf2` on a XIAO nRF52840 (UART
 console with `help`, current patterns `busy` / `sleep` / `pulse` / `off`, `i2c` bus exerciser,
-`i2cs` I2C slave at 0x42, `disp [n]` test picture for the display view).
+`i2cs` I2C slave at 0x42, `disp [n]` test picture for the display view, `pwm` square wave on D6 / D7,
+`rxtest` / `rxstat` UART receive counters, `clock xtal`; `help` lists them).

@@ -402,7 +402,12 @@ RESET, copy it to the `XIAO-SENSE` drive) — a UART console (`help`), known cur
 that reads the usual sensors — e.g. the Mate's simulated ones) and `i2cs` (an I2C slave at `0x42`
 for testing the Mate's XIAO-port master), `disp [n]` (n frames of a test picture in the
 [display protocol](DISPLAY.md): colour bars over a frame counter — put the Mate in its display view
-first, `dmctl view display`).
+first, `dmctl view display`). More: `i2c [100|400] [long]` (400 kHz, reads of 1-32 bytes),
+`i2cs [stretch <us>]` (a slave that stretches SCL, a 00 01 02 … pattern at 0x80), `pwm <hz> [duty]
+[d6|d7|both] [seconds]` (a square wave from the crystal on D6 / D7), `rxtest <n>` (counts n lines sent
+by the Mate), `rxstat` (UART receive errors and the last bytes with their times; also readable over
+SWD at RAM address 0x2003E000) and `clock xtal|rc` (the UART's clock; the default is the internal
+oscillator). The commands are listed in `help` and described in `tools/xiao-console/console.c`.
 
 ## Sharing the Mate between sessions
 
