@@ -62,6 +62,7 @@ import subprocess
 import sys
 import threading
 import time
+import traceback
 import urllib.request
 from collections.abc import Callable
 from pathlib import Path
@@ -206,6 +207,17 @@ class Bench:
 
     def live(self) -> str:
         return str(dm.port_live(self.dev))
+
+    def log_tail(self, n: int = 20) -> list[str]:
+        """The Mate's last n log lines (oldest first), for a failed part's report."""
+        out = []
+        with contextlib.suppress(*dm.LINK_ERRORS):
+            for back in range(n):
+                line = dm.log_line(self.dev, back)
+                if not line:
+                    break
+                out.append(line[3])
+        return out[::-1]
 
 
 # ── the parts ──────────────────────────────────────────────────────────────
@@ -1177,19 +1189,26 @@ def run_parts(a: argparse.Namespace) -> int:
         if (only and name not in only) or (not only and skip.get(name)):
             continue
         t0 = time.monotonic()
+        # a failed part's context: where it crashed, the Mate's log
+        extra: list[str] = []
         try:
             detail, ok = fn(b, a), True
         except Fail as e:
             detail, ok = str(e), False
         except Exception as e:  # noqa: BLE001 — a crashed part is a failed part
             detail, ok = f"{type(e).__name__}: {e}", False
+            extra = traceback.format_exc().rstrip().splitlines()[-9:-1]
             with contextlib.suppress(Fail):
                 b.refind(20)
+        if not ok:
+            extra += ["the Mate's log:"] + [f"  {x}" for x in b.log_tail()]
         results.append(ok)
         print(
             f"{'PASS' if ok else 'FAIL'}  {name:<10} {time.monotonic() - t0:6.1f} s  {detail}",
             flush=True,
         )
+        for x in extra:
+            print(f"      | {x}", flush=True)
     with contextlib.suppress(*dm.LINK_ERRORS):
         dm.port_info(b.dev, port0["mode"], port0["io"], port0["role"])
         b.dev.ctrl_transfer(dm.REQ_OUT, dm.SET_TARGET, int(port0["port"] == "grove"), 0)
