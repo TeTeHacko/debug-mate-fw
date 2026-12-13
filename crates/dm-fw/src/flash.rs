@@ -17,16 +17,29 @@ use core::sync::atomic::{AtomicBool, Ordering};
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::mutex::Mutex;
 use embassy_sync::signal::Signal;
+use embassy_time::{Duration, Instant};
 use esp_storage::FlashStorage;
 
 static FLASH: Mutex<CriticalSectionRawMutex, Option<FlashStorage<'static>>> = Mutex::new(None);
 /// Core 1 runs `core1_task` and must be paused around flash operations.
 static CORE1_UP: AtomicBool = AtomicBool::new(false);
+/// Core 0 is starting core 1: from here until `core1_task` runs, core 1 executes from flash
+/// (its executor, the first polls of its tasks) and could not be paused — an operation then
+/// waits for it (found on HW: a flash read ~0.5 s after boot crashed core 1 with an exception
+/// in the port sampler's setup, and the new firmware rolled back).
+static CORE1_LAUNCHED: AtomicBool = AtomicBool::new(false);
+/// How long an operation waits for a launched core 1 to come up, at most.
+const CORE1_UP_WAIT: Duration = Duration::from_millis(1000);
 /// Core 0 wants core 1 out of the way.
 static PAUSE_REQ: AtomicBool = AtomicBool::new(false);
 /// Core 1 is spinning in IRAM with its interrupts masked.
 static PAUSED: AtomicBool = AtomicBool::new(false);
 static PAUSE: Signal<CriticalSectionRawMutex, ()> = Signal::new();
+
+/// Core 0, right before it starts core 1: flash operations wait for [`core1_task`] from now on.
+pub fn core1_launching() {
+    CORE1_LAUNCHED.store(true, Ordering::Release);
+}
 
 /// Hands the flash over (once, at boot, before core 1 starts).
 pub fn init(flash: FlashStorage<'static>) {
@@ -44,6 +57,12 @@ pub async fn with<T>(f: impl FnOnce(&mut FlashStorage<'static>) -> T) -> T {
     let sampler = crate::sniff::hold().await;
     // and the power sampler between two samples (it runs on core 1 too)
     crate::power::hold().await;
+    if CORE1_LAUNCHED.load(Ordering::Acquire) && !CORE1_UP.load(Ordering::Acquire) {
+        let end = Instant::now() + CORE1_UP_WAIT;
+        while !CORE1_UP.load(Ordering::Acquire) && Instant::now() < end {
+            embassy_futures::yield_now().await;
+        }
+    }
     let core1 = CORE1_UP.load(Ordering::Acquire);
     if core1 {
         PAUSE_REQ.store(true, Ordering::Release);

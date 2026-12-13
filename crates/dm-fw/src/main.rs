@@ -117,6 +117,7 @@ async fn main(spawner: Spawner) -> ! {
     let app_stack = APP_STACK.take();
     let app_stack_lo = app_stack.mem.as_ptr() as usize;
     let sampler_swi = p.FROM_CPU_INTR2;
+    flash::core1_launching();
     esp_rtos::start_second_core(p.CPU_CTRL, p.FROM_CPU_INTR1, app_stack, move || {
         static EXECUTOR: StaticCell<esp_rtos::embassy::Executor> = StaticCell::new();
         static SAMPLER: StaticCell<esp_rtos::embassy::InterruptExecutor<2>> = StaticCell::new();
