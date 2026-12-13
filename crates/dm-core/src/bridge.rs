@@ -149,6 +149,14 @@ impl HostBaud {
     }
 }
 
+/// Whether a requested bridge rate needs the UART's divider rewritten: 0 is "no rate", and the
+/// rate already set must not be written again - the register sync restarts the clock divider, and
+/// a TX character in flight (the bytes after an auto-baud) went out garbled.
+#[must_use]
+pub fn baud_needs_write(current: u32, requested: u32) -> bool {
+    requested != 0 && requested != current
+}
+
 /// Traffic indicator (port of `dm_activity_t`): lit while a byte counter keeps moving and for
 /// [`ACTIVITY_HOLD_MS`] after its last change. The first update only latches the counter.
 #[derive(Clone, Copy, Debug, Default)]

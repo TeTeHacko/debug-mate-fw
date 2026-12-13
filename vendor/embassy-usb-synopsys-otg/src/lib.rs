@@ -15,7 +15,7 @@ use core::task::Poll;
 
 use embassy_sync::waitqueue::AtomicWaker;
 use embassy_usb_driver::{
-    Bus as _, Direction, EndpointAddress, EndpointAllocError, EndpointError, EndpointIn, EndpointInfo, EndpointOut,
+    Bus as _, Direction, EndpointAddress, EndpointAllocError, EndpointError, EndpointIn, EndpointInfo,
     EndpointType, Event, Unsupported,
 };
 
@@ -29,6 +29,12 @@ pub mod host;
 use otg_v1::{Otg, regs, vals};
 
 /// Handle interrupts.
+///
+/// debug-mate-fw patch: the core runs in buffer DMA mode (as TinyUSB's DWC2 port with
+/// `CFG_TUD_DWC2_DMA_ENABLE`, the C firmware's): SETUP packets, OUT and IN data move between the
+/// FIFOs and memory by the core's own DMA, the CPU never reads the RX FIFO. In slave mode the
+/// ESP32-S3 core now and then handed out an invalid RX status entry and the FIFO read pointer
+/// ended one word off: a control OUT data stage arrived shifted by four bytes (#79).
 pub unsafe fn on_interrupt(r: Otg, state: &State<'_>) {
     trace!("irq");
     let ep_count = state.endpoint_count();
@@ -40,113 +46,8 @@ pub unsafe fn on_interrupt(r: Otg, state: &State<'_>) {
         r.gintmsk().write(|w| {
             w.set_iepint(true);
             w.set_oepint(true);
-            w.set_rxflvlm(true);
         });
         state.bus_waker.wake();
-    }
-
-    // Handle RX
-    while r.gintsts().read().rxflvl() {
-        let status = r.grxstsp().read();
-        trace!("=== status {:08x}", status.0);
-        let ep_num = status.epnum() as usize;
-        let len = status.bcnt() as usize;
-
-        assert!(ep_num < ep_count);
-
-        match status.pktstsd() {
-            vals::Pktstsd::SETUP_DATA_RX => {
-                trace!("SETUP_DATA_RX");
-                assert!(len == 8, "invalid SETUP packet length={}", len);
-                assert!(ep_num == 0, "invalid SETUP packet endpoint={}", ep_num);
-
-                // flushing TX if something stuck in control endpoint
-                if r.dieptsiz(ep_num).read().pktcnt() != 0 {
-                    r.grstctl().modify(|w| {
-                        w.set_txfnum(ep_num as _);
-                        w.set_txfflsh(true);
-                    });
-                    while r.grstctl().read().txfflsh() {}
-                }
-
-                CONTROL_DEBUG[0].fetch_add(1, Ordering::Relaxed);
-                // debug-mate-fw patch (as 0.5.0's setup handling): a new SETUP makes an unread EP0
-                // OUT packet obsolete — drop it now, or this transfer's data stage, arriving next,
-                // would be discarded as an overflow and `data_out` would return the stale packet
-                // (an OTA begin with a garbage size) or wait forever (found on HW: interrupts
-                // delayed by a flash erase let a status ZLP, a SETUP and its data queue up)
-                state.ep_states[0].out_size.store(EP_OUT_BUFFER_EMPTY, Ordering::Release);
-                let data = &state.cp_state.setup_data;
-                data[0].store(r.fifo(0).read().data(), Ordering::Relaxed);
-                data[1].store(r.fifo(0).read().data(), Ordering::Relaxed);
-                // debug-mate-fw patch: the last SETUPs, for the firmware's USB stall record
-                let k = SETUP_LOG_N.fetch_add(1, Ordering::Relaxed) as usize % SETUP_LOG_LEN;
-                SETUP_LOG[2 * k].store(data[0].load(Ordering::Relaxed), Ordering::Relaxed);
-                SETUP_LOG[2 * k + 1].store(data[1].load(Ordering::Relaxed), Ordering::Relaxed);
-            }
-            vals::Pktstsd::OUT_DATA_RX if out_ring(ep_num).is_some() => {
-                // debug-mate-fw patch: into the endpoint's ring
-                let ring = out_ring(ep_num).unwrap();
-                let words = (len + 3) / 4;
-                if ring.free() > 0 && len <= RING_SLOT {
-                    let slot = ring.tail.load(Ordering::Relaxed) as usize % RING;
-                    // SAFETY: a free slot, the reader does not touch it until `tail` moves past it
-                    let slots = unsafe { &mut *ring.buf.get() };
-                    for chunk in slots[slot].chunks_exact_mut(4).take(words) {
-                        chunk.copy_from_slice(&r.fifo(0).read().0.to_ne_bytes());
-                    }
-                    ring.len[slot].store(len as u16, Ordering::Relaxed);
-                    ring.tail.fetch_add(1, Ordering::Release);
-                    state.ep_states[ep_num].out_waker.wake();
-                } else {
-                    // armed for no more than the free slots: does not happen
-                    error!("ep_out ring overflow index={}", ep_num);
-                    for _ in 0..words {
-                        r.fifo(0).read().data();
-                    }
-                }
-            }
-            vals::Pktstsd::OUT_DATA_RX => {
-                trace!("OUT_DATA_RX ep={} len={}", ep_num, len);
-
-                if state.ep_states[ep_num].out_size.load(Ordering::Acquire) == EP_OUT_BUFFER_EMPTY {
-                    // SAFETY: Buffer size is allocated to be equal to endpoint's maximum packet size
-                    // We trust the peripheral to not exceed its configured MPSIZ
-                    let buf =
-                        unsafe { core::slice::from_raw_parts_mut(*state.ep_states[ep_num].out_buffer.get(), len) };
-
-                    let mut chunks = buf.chunks_exact_mut(4);
-                    for chunk in &mut chunks {
-                        // RX FIFO is shared so always read from fifo(0)
-                        let data = r.fifo(0).read().0;
-                        chunk.copy_from_slice(&data.to_ne_bytes());
-                    }
-                    let rem = chunks.into_remainder();
-                    if !rem.is_empty() {
-                        let data = r.fifo(0).read().0;
-                        rem.copy_from_slice(&data.to_ne_bytes()[0..rem.len()]);
-                    }
-
-                    state.ep_states[ep_num].out_size.store(len as u16, Ordering::Release);
-                    state.ep_states[ep_num].out_waker.wake();
-                } else {
-                    error!("ep_out buffer overflow index={}", ep_num);
-
-                    // discard FIFO data
-                    let len_words = (len + 3) / 4;
-                    for _ in 0..len_words {
-                        r.fifo(0).read().data();
-                    }
-                }
-            }
-            vals::Pktstsd::OUT_DATA_DONE => {
-                trace!("OUT_DATA_DONE ep={}", ep_num);
-            }
-            vals::Pktstsd::SETUP_DATA_DONE => {
-                trace!("SETUP_DATA_DONE ep={}", ep_num);
-            }
-            x => trace!("unknown PKTSTS: {}", x.to_bits()),
-        }
     }
 
     // IN endpoint interrupt
@@ -162,15 +63,7 @@ pub unsafe fn on_interrupt(r: Otg, state: &State<'_>) {
                 // clear all
                 r.diepint(ep_num).write_value(ep_ints);
 
-                // TXFE is cleared in DIEPEMPMSK
-                if ep_ints.txfe() {
-                    critical_section::with(|_| {
-                        r.diepempmsk().modify(|w| {
-                            w.set_ineptxfem(w.ineptxfem() & !(1 << ep_num));
-                        });
-                    });
-                }
-
+                // a transfer done (XFRC): `write` waits for EPENA to clear
                 state.ep_states[ep_num].in_waker.wake();
                 trace!("in ep={} irq val={:08x}", ep_num, ep_ints.0);
             }
@@ -193,14 +86,17 @@ pub unsafe fn on_interrupt(r: Otg, state: &State<'_>) {
                 // clear all
                 r.doepint(ep_num).write_value(ep_ints);
 
-                if ep_ints.stup() {
-                    state.cp_state.setup_ready.store(true, Ordering::Release);
-                }
-                // debug-mate-fw patch: the next packets go straight into the ring's free slots
-                if ep_ints.xfrc()
+                if ep_num == 0 {
+                    critical_section::with(|_| ep0_out_irq(r, state, ep_ints));
+                } else if ep_ints.xfrc()
                     && let Some(ring) = out_ring(ep_num)
                 {
-                    critical_section::with(|_| ring_arm(r, ep_num, ring));
+                    // debug-mate-fw patch: the packet is in its ring slot; the next one goes
+                    // straight into the next free slot
+                    critical_section::with(|_| {
+                        ring_done(r, ep_num, ring);
+                        ring_arm(r, ep_num, ring);
+                    });
                 }
                 state.ep_states[ep_num].out_waker.wake();
                 trace!("out ep={} irq val={:08x}", ep_num, ep_ints.0);
@@ -261,6 +157,182 @@ pub unsafe fn on_interrupt(r: Otg, state: &State<'_>) {
     }
 }
 
+// debug-mate-fw patch: EP0 OUT in buffer DMA mode, as TinyUSB's `dma_setup_prepare` /
+// `handle_epout_dma`. EP0 OUT waits for SETUPs with DOEPDMA0 at `EP0_SETUP` (room for the three
+// back-to-back SETUPs the core takes, STUPCNT 3); the core writes each SETUP there and advances
+// DOEPDMA0, so the last valid one is the 8 bytes before it when "SETUP phase done" (STUP) comes.
+// A data stage or a status stage arms it for one packet into `EP0_DATA` (`ep0_out_arm`); its end
+// (XFRC) hands the length to the control pipe and, after the last packet, EP0 OUT waits for
+// SETUPs again. A SETUP that comes while it is armed for data lands at DOEPDMA0 just the same.
+
+/// Bytes kept free before the SETUP area: the DWC2 buffer-DMA erratum "Device Controller does not
+/// drop short SETUP packets" can rewind DOEPDMA0 below the address programmed (TinyUSB's guard).
+const EP0_GUARD: usize = 48;
+/// The SETUP area: three back-to-back SETUP packets.
+const EP0_SETUP: usize = EP0_GUARD;
+/// EP0's OUT data packet (after the SETUP area, so a SETUP written while EP0 waits for data stays
+/// inside the buffer as well).
+const EP0_DATA: usize = EP0_SETUP + 24;
+/// The EP0 OUT DMA buffer: guard, SETUPs, one 64-byte packet and as much again of slack.
+const EP0_DMA_LEN: usize = EP0_DATA + 2 * 64;
+
+#[repr(C, align(4))]
+struct DmaBuf<const N: usize>(UnsafeCell<[u8; N]>);
+
+// SAFETY: written by the core's DMA and read by the driver only as the protocol of EP0 allows (a
+// packet is read after its XFRC / STUP, before EP0 OUT is armed for the next one).
+unsafe impl<const N: usize> Sync for DmaBuf<N> {}
+
+static EP0_DMA: DmaBuf<EP0_DMA_LEN> = DmaBuf(UnsafeCell::new([0; EP0_DMA_LEN]));
+
+fn ep0_dma_addr(offset: usize) -> u32 {
+    EP0_DMA.0.get().cast::<u8>().wrapping_add(offset) as u32
+}
+
+/// EP0 OUT is armed for a data / status packet (`ep0_out_arm`), not only for SETUPs.
+static EP0_ARMED: AtomicBool = AtomicBool::new(false);
+/// More data packets follow the armed one (a multi-packet control OUT data stage): EP0 OUT is not
+/// set up for SETUPs when it ends — the next `data_out` arms it again.
+static EP0_MORE: AtomicBool = AtomicBool::new(false);
+
+/// Lets EP0 OUT take SETUP packets into the SETUP area (TinyUSB's `dma_setup_prepare`), unless it
+/// is enabled already. `moved`: from the interrupt, right after a SETUP or the end of a control
+/// transfer, when no SETUP can be on its way: an EP0 OUT still enabled with DOEPDMA0 elsewhere (a
+/// SETUP taken, armed for data) is programmed again, as Linux's dwc2 does for EP0 — the next
+/// SETUPs would otherwise land further and further into the buffer. A SETUP the DMA has written
+/// but whose "SETUP phase done" has not come yet would be lost by setting DOEPDMA0 anew, so the
+/// control pipe's task does it only in `reject` (the host waits for the stall then). Call in a
+/// critical section.
+fn ep0_setup_prepare(r: Otg, moved: bool) {
+    if r.doepctl(0).read().epena() {
+        if !moved || r.doepdma(0).read() == ep0_dma_addr(EP0_SETUP) {
+            return;
+        }
+        CONTROL_DEBUG_EP0[0].fetch_add(1, Ordering::Relaxed);
+    }
+    r.doeptsiz(0).write(|w| w.set_rxdpid_stupcnt(3));
+    r.doepdma(0).write_value(ep0_dma_addr(EP0_SETUP));
+    r.doepctl(0).modify(|w| {
+        w.set_epena(true);
+        w.set_usbaep(true);
+    });
+}
+
+/// Arms EP0 OUT for one data / status packet into `EP0_DATA`; `more`: further packets follow.
+fn ep0_out_arm(r: Otg, state: &EpState, max_packet_size: u16, more: bool) {
+    critical_section::with(|_| {
+        state.out_size.store(EP_OUT_BUFFER_EMPTY, Ordering::Release);
+        EP0_MORE.store(more, Ordering::Relaxed);
+        EP0_ARMED.store(true, Ordering::Release);
+        r.doeptsiz(0).write(|w| {
+            w.set_rxdpid_stupcnt(3);
+            w.set_pktcnt(1);
+            w.set_xfrsiz(u32::from(max_packet_size));
+        });
+        r.doepdma(0).write_value(ep0_dma_addr(EP0_DATA));
+        r.doepctl(0).modify(|w| {
+            w.set_epena(true);
+            w.set_cnak(true);
+        });
+    });
+}
+
+/// EP0 OUT's interrupt: a SETUP, or the end of a data / status packet. In a critical section.
+fn ep0_out_irq(r: Otg, state: &State<'_>, ints: regs::Doepint) {
+    if ints.stup() {
+        trace!("SETUP done");
+        // an unfinished EP0 IN transfer of the previous control transfer is stopped (TinyUSB)
+        abort_ep0_in(r);
+        // DOEPDMA0 has moved past the last SETUP received: the 8 bytes before it
+        let dma = r.doepdma(0).read();
+        let at = dma.wrapping_sub(8);
+        let unmoved = dma == ep0_dma_addr(EP0_SETUP);
+        if unmoved || at < ep0_dma_addr(EP0_SETUP) || at > ep0_dma_addr(EP0_DMA_LEN - 8) || at % 4 != 0 {
+            // nothing written (a SETUP-done whose SETUP a bus reset dropped: EP0 OUT set up anew
+            // in between), or the erratum's rewind: no SETUP to hand over — the last one again
+            // would run a request twice
+            CONTROL_DEBUG_EP0[if unmoved { 2 } else { 1 }].fetch_add(1, Ordering::Relaxed);
+            ep0_setup_prepare(r, true);
+            return;
+        }
+        // SAFETY: inside `EP0_DMA` (checked above), word-aligned, the DMA is done with it (STUP)
+        let (w0, w1) = unsafe {
+            let p = at as *const u32;
+            (p.read_volatile(), p.add(1).read_volatile())
+        };
+        CONTROL_DEBUG[0].fetch_add(1, Ordering::Relaxed);
+        let data = &state.cp_state.setup_data;
+        data[0].store(w0, Ordering::Relaxed);
+        data[1].store(w1, Ordering::Relaxed);
+        // the last SETUPs, for the firmware's USB stall record
+        let k = SETUP_LOG_N.fetch_add(1, Ordering::Relaxed) as usize % SETUP_LOG_LEN;
+        SETUP_LOG[2 * k].store(w0, Ordering::Relaxed);
+        SETUP_LOG[2 * k + 1].store(w1, Ordering::Relaxed);
+        // a new SETUP makes an unread EP0 OUT packet and an armed data stage obsolete
+        state.ep_states[0].out_size.store(EP_OUT_BUFFER_EMPTY, Ordering::Release);
+        EP0_ARMED.store(false, Ordering::Release);
+        state.cp_state.setup_ready.store(true, Ordering::Release);
+        // no data stage (wLength 0): EP0 OUT waits for the next SETUP right away
+        if w1 >> 16 == 0 {
+            ep0_setup_prepare(r, true);
+        }
+        state.ep_states[0].out_waker.wake();
+        return;
+    }
+    // XFRC of the armed data / status packet (a SETUP does not take its packet count)
+    if ints.xfrc() && EP0_ARMED.load(Ordering::Acquire) {
+        let tsiz = r.doeptsiz(0).read();
+        if tsiz.pktcnt() == 0 {
+            let armed = ep0_max_packet(r);
+            let len = armed.saturating_sub(tsiz.xfrsiz() as u16);
+            EP0_ARMED.store(false, Ordering::Release);
+            if !EP0_MORE.load(Ordering::Relaxed) {
+                ep0_setup_prepare(r, true);
+            }
+            state.ep_states[0].out_size.store(len, Ordering::Release);
+        }
+    }
+}
+
+/// EP0's max packet size from DOEPCTL0.MPSIZ.
+fn ep0_max_packet(r: Otg) -> u16 {
+    match r.doepctl(0).read().mpsiz() & 0b11 {
+        0b11 => 8,
+        0b10 => 16,
+        0b01 => 32,
+        _ => 64,
+    }
+}
+
+/// debug-mate-fw patch: EP0 DMA events worth a look on the hardware: `[EP0 OUT set up for SETUPs
+/// again while still enabled elsewhere, SETUP-dones with DOEPDMA0 outside the SETUP's range (the
+/// erratum), SETUP-dones with no SETUP written]` — the last two are not handed over.
+pub static CONTROL_DEBUG_EP0: [AtomicU32; 3] = [const { AtomicU32::new(0) }; 3];
+
+/// debug-mate-fw patch: stops EP0 IN if it is still enabled and flushes its TX FIFO, in TinyUSB's
+/// `edpt_disable` order (NAK, wait for the NAK to take effect, disable, wait, flush). Bounded waits:
+/// this runs in the interrupt.
+fn abort_ep0_in(r: Otg) {
+    let ctl = r.diepctl(0);
+    if ctl.read().epena() {
+        ctl.modify(|w| w.set_snak(true));
+        wait_for(|| r.diepint(0).read().inepne());
+        ctl.modify(|w| {
+            w.set_snak(true);
+            w.set_epdis(true);
+        });
+        wait_for(|| r.diepint(0).read().epdisd());
+        r.diepint(0).write(|w| w.set_epdisd(true));
+    } else if r.dieptsiz(0).read().pktcnt() == 0 {
+        return; // nothing queued
+    }
+    r.grstctl().modify(|w| {
+        w.set_txfnum(0);
+        w.set_txfflsh(true);
+    });
+    wait_for(|| !r.grstctl().read().txfflsh());
+}
+
 /// USB PHY type
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum PhyType {
@@ -308,40 +380,50 @@ impl PhyType {
 // debug-mate-fw patch: a ring of received packets per OUT endpoint other than EP0. 0.4.0 kept one
 // packet and armed the endpoint for the next only when the task had read it (`read`), so the host
 // got NAKs meanwhile and every 64 bytes waited for the task to be polled (an update's data came at
-// ~320 KB/s, C's TinyUSB ~450). Now the endpoint is armed for as many packets as the ring has free
-// slots; the interrupt moves each packet from the RX FIFO into the ring and arms it again when the
-// transfer completes, `read` takes packets from the ring (and arms it if it stopped on a full ring).
-// Arming happens in a critical section: `read` may run on the other core than the interrupt.
+// ~320 KB/s, C's TinyUSB ~450). In buffer DMA mode the ring's slots are the DMA targets: the
+// endpoint is armed for one packet into the next free slot (one transfer at a time, so a short
+// packet — or a full one — ends it and its data is at hand: a request / response protocol as
+// CMSIS-DAP never waits for a transfer to fill up), the interrupt publishes the slot when the
+// transfer completes (XFRC) and arms the next one at once, `read` takes packets from the ring (and
+// arms it if it stopped on a full ring). Arming happens in a critical section: `read` may run on
+// the other core than the interrupt.
 
 /// Packets an OUT endpoint's ring holds.
 const RING: usize = 8;
-/// Largest packet the ring takes (full-speed bulk / interrupt); larger endpoints keep 0.4.0's path.
+/// Largest packet the ring takes (full-speed bulk / interrupt); an OUT endpoint other than EP0
+/// with larger packets cannot be allocated.
 const RING_SLOT: usize = 64;
 /// Endpoint indices with a ring (1..RING_EPS).
 const RING_EPS: usize = 8;
 
+#[repr(C, align(4))]
+struct RingSlots([[u8; RING_SLOT]; RING]);
+
 struct OutRing {
-    buf: UnsafeCell<[[u8; RING_SLOT]; RING]>,
+    buf: UnsafeCell<RingSlots>,
     len: [AtomicU16; RING],
     /// Packets taken by `read` / put in by the interrupt (wrapping counters).
     head: AtomicU32,
     tail: AtomicU32,
     /// The endpoint's max packet size; 0 = no ring for it.
     mps: AtomicU16,
+    /// A transfer into slot `tail` is armed.
+    armed: AtomicBool,
 }
 
-// SAFETY: a slot is written by the interrupt only while it is free (tail - head < RING) and read
-// by the endpoint's one reader only once published (tail advanced, Release / Acquire).
+// SAFETY: a slot is written (by the DMA) only while it is free (tail - head < RING) and read by
+// the endpoint's one reader only once published (tail advanced, Release / Acquire).
 unsafe impl Sync for OutRing {}
 
 impl OutRing {
     const fn new() -> Self {
         Self {
-            buf: UnsafeCell::new([[0; RING_SLOT]; RING]),
+            buf: UnsafeCell::new(RingSlots([[0; RING_SLOT]; RING])),
             len: [const { AtomicU16::new(0) }; RING],
             head: AtomicU32::new(0),
             tail: AtomicU32::new(0),
             mps: AtomicU16::new(0),
+            armed: AtomicBool::new(false),
         }
     }
 
@@ -349,12 +431,18 @@ impl OutRing {
         RING as u32 - self.tail.load(Ordering::Acquire).wrapping_sub(self.head.load(Ordering::Acquire))
     }
 
-    /// Empty, for an endpoint (re)configured with `mps` (no ring when it does not fit).
+    /// Empty, for an endpoint (re)configured with `mps`.
     fn reset(&self, mps: u16) {
         self.head.store(0, Ordering::Release);
         self.tail.store(0, Ordering::Release);
+        self.armed.store(false, Ordering::Release);
         self.mps
             .store(if usize::from(mps) <= RING_SLOT { mps } else { 0 }, Ordering::Release);
+    }
+
+    fn slot_addr(&self, slot: usize) -> u32 {
+        // SAFETY: only the address is taken
+        unsafe { (*self.buf.get()).0[slot].as_ptr() as u32 }
     }
 }
 
@@ -364,43 +452,58 @@ fn out_ring(ep: usize) -> Option<&'static OutRing> {
     (ep > 0 && ep < RING_EPS && OUT_RINGS[ep].mps.load(Ordering::Acquire) != 0).then(|| &OUT_RINGS[ep])
 }
 
-/// Arms OUT endpoint `ep` for as many packets as its ring has room for, unless it is armed or the
-/// ring is full. Call in a critical section.
+/// Arms OUT endpoint `ep` for one packet into its ring's next free slot, unless a transfer is
+/// armed or the ring is full. Call in a critical section.
 fn ring_arm(r: Otg, ep: usize, ring: &OutRing) {
-    if r.doepctl(ep).read().epena() {
+    if ring.armed.load(Ordering::Acquire) || ring.free() == 0 {
         return;
     }
-    let free = ring.free();
-    if free == 0 {
-        return;
-    }
+    let slot = ring.tail.load(Ordering::Relaxed) as usize % RING;
     let mps = u32::from(ring.mps.load(Ordering::Relaxed));
-    r.doeptsiz(ep).modify(|w| {
-        w.set_xfrsiz(free * mps);
-        w.set_pktcnt(free as u16);
+    r.doeptsiz(ep).write(|w| {
+        w.set_xfrsiz(mps);
+        w.set_pktcnt(1);
     });
+    r.doepdma(ep).write_value(ring.slot_addr(slot));
+    ring.armed.store(true, Ordering::Release);
     r.doepctl(ep).modify(|w| {
         w.set_epena(true);
         w.set_cnak(true);
     });
 }
 
-/// Indicates that [State::ep_out_buffers] is empty.
+/// The armed transfer of OUT endpoint `ep` completed (XFRC): its packet is published in the ring.
+/// Call in a critical section.
+fn ring_done(r: Otg, ep: usize, ring: &OutRing) {
+    if !ring.armed.load(Ordering::Acquire) {
+        return;
+    }
+    let tsiz = r.doeptsiz(ep).read();
+    if tsiz.pktcnt() != 0 {
+        return; // no packet received (the endpoint was stopped)
+    }
+    let mps = u32::from(ring.mps.load(Ordering::Relaxed));
+    let len = mps.saturating_sub(tsiz.xfrsiz());
+    let tail = ring.tail.load(Ordering::Relaxed);
+    ring.len[tail as usize % RING].store(len as u16, Ordering::Relaxed);
+    ring.armed.store(false, Ordering::Release);
+    ring.tail.store(tail.wrapping_add(1), Ordering::Release);
+}
+
+/// Indicates that EP0's OUT packet (`EP0_DATA`) is empty.
 const EP_OUT_BUFFER_EMPTY: u16 = u16::MAX;
 
 struct EpState {
     in_waker: AtomicWaker,
     out_waker: AtomicWaker,
-    /// RX FIFO is shared so extra buffers are needed to dequeue all data without waiting on each endpoint.
-    /// Buffers are ready when associated [State::ep_out_size] != [EP_OUT_BUFFER_EMPTY].
-    out_buffer: UnsafeCell<*mut u8>,
+    /// EP0: the length of the OUT packet received into `EP0_DATA`, [EP_OUT_BUFFER_EMPTY] if none.
     out_size: AtomicU16,
     // Written once during endpoint allocation (before Driver::start), read-only afterward.
     in_alloc: UnsafeCell<Option<EndpointData>>,
     out_alloc: UnsafeCell<Option<EndpointData>>,
 }
 
-// SAFETY: `out_buffer` access is synchronized via `out_size`. `in_alloc`/`out_alloc` are written
+// SAFETY: `in_alloc`/`out_alloc` are written
 // only during endpoint allocation before the USB stack starts; afterward they are read-only.
 unsafe impl Send for EpState {}
 unsafe impl Sync for EpState {}
@@ -510,7 +613,6 @@ impl<const EP_COUNT: usize> StateStorage<EP_COUNT> {
                 EpState {
                     in_waker: AtomicWaker::new(),
                     out_waker: AtomicWaker::new(),
-                    out_buffer: UnsafeCell::new(0 as _),
                     out_size: AtomicU16::new(EP_OUT_BUFFER_EMPTY),
                     in_alloc: UnsafeCell::new(None),
                     out_alloc: UnsafeCell::new(None),
@@ -571,8 +673,8 @@ impl Default for Config {
 /// USB OTG driver.
 pub struct Driver<'d> {
     config: Config,
-    ep_out_buffer: &'d mut [u8],
-    ep_out_buffer_offset: usize,
+    /// debug-mate-fw patch: what is left of the IN endpoints' DMA bounce buffers.
+    dma_buffer: &'d mut [u8],
     instance: OtgInstance<'d>,
 }
 
@@ -581,16 +683,17 @@ impl<'d> Driver<'d> {
     ///
     /// # Arguments
     ///
-    /// * `ep_out_buffer` - An internal buffer used to temporarily store received packets.
-    /// Must be large enough to fit all OUT endpoint max packet sizes.
-    /// Endpoint allocation will fail if it is too small.
+    /// * `ep_out_buffer` - debug-mate-fw patch: the IN endpoints' DMA bounce buffers, in internal
+    /// RAM (the core's DMA reaches neither flash nor PSRAM). Each IN endpoint takes its max packet
+    /// size, or [`IN_XFER_BYTES`] for it if larger, rounded up to words, plus up to three bytes of
+    /// alignment. Endpoint allocation will fail if it is too small. (The OUT endpoints' DMA
+    /// targets are the driver's own: EP0's buffer and the OUT rings.)
     /// * `instance` - The USB OTG peripheral instance and its configuration.
     /// * `config` - The USB driver configuration.
     pub fn new(ep_out_buffer: &'d mut [u8], instance: OtgInstance<'d>, config: Config) -> Self {
         Self {
             config,
-            ep_out_buffer,
-            ep_out_buffer_offset: 0,
+            dma_buffer: ep_out_buffer,
             instance,
         }
     }
@@ -599,6 +702,19 @@ impl<'d> Driver<'d> {
     fn allocated_fifo_words(&self) -> u16 {
         let st = self.instance.state;
         self.instance.extra_rx_fifo_words + st.ep_fifo_size_out() + st.ep_fifo_size_in()
+    }
+
+    /// debug-mate-fw patch: takes `len` bytes, word-aligned, from the DMA buffer.
+    fn take_dma(&mut self, len: usize) -> Option<&'d mut [u8]> {
+        let buf = core::mem::take(&mut self.dma_buffer);
+        let pad = buf.as_ptr().align_offset(4);
+        if pad + len > buf.len() {
+            self.dma_buffer = buf;
+            return None;
+        }
+        let (taken, rest) = buf[pad..].split_at_mut(len);
+        self.dma_buffer = rest;
+        Some(taken)
     }
 
     /// Creates an [`Endpoint`] with the given parameters.
@@ -616,13 +732,6 @@ impl<'d> Driver<'d> {
             interval_ms,
             D::dir()
         );
-
-        if D::dir() == Direction::Out {
-            if self.ep_out_buffer_offset + max_packet_size as usize > self.ep_out_buffer.len() {
-                error!("Not enough endpoint out buffer capacity");
-                return Err(EndpointAllocError);
-            }
-        };
 
         let dir = D::dir();
         let st = self.instance.state;
@@ -671,10 +780,38 @@ impl<'d> Driver<'d> {
             ),
         };
 
-        if fifo_size_words + self.allocated_fifo_words() > self.instance.fifo_depth_words {
+        if fifo_size_words + self.allocated_fifo_words() > self.instance.fifo_top_words() {
             error!("Not enough FIFO capacity");
             return Err(EndpointAllocError);
         }
+
+        // debug-mate-fw patch: the DMA buffers. An OUT endpoint other than EP0 receives into its
+        // ring (packets of up to `RING_SLOT`); an IN endpoint sends from its bounce buffer.
+        let bounce: &'d mut [u8] = match D::dir() {
+            Direction::Out => {
+                let max = if index == 0 { 64 } else { RING_SLOT };
+                if usize::from(max_packet_size) > max || (index != 0 && index >= RING_EPS) {
+                    error!("OUT endpoint not supported in DMA mode");
+                    return Err(EndpointAllocError);
+                }
+                &mut []
+            }
+            Direction::In => {
+                let want = if index == 0 {
+                    0
+                } else {
+                    IN_XFER_BYTES.get(index).map_or(0, |b| b.load(Ordering::Relaxed))
+                };
+                let len = usize::from(u16::max(want, max_packet_size)).next_multiple_of(4);
+                match self.take_dma(len) {
+                    Some(b) => b,
+                    None => {
+                        error!("Not enough endpoint DMA buffer capacity");
+                        return Err(EndpointAllocError);
+                    }
+                }
+            }
+        };
 
         unsafe {
             st.alloc_slot_write(
@@ -691,18 +828,12 @@ impl<'d> Driver<'d> {
         trace!("  index={}", index);
 
         let ep_state = &self.instance.state.ep_states[index];
-        if D::dir() == Direction::Out {
-            // Buffer capacity check was done above, now allocation cannot fail
-            unsafe {
-                *ep_state.out_buffer.get() = self.ep_out_buffer.as_mut_ptr().offset(self.ep_out_buffer_offset as _);
-            }
-            self.ep_out_buffer_offset += max_packet_size as usize;
-        }
 
         Ok(Endpoint {
             _phantom: PhantomData,
             regs: self.instance.regs,
             state: ep_state,
+            bounce,
             info: EndpointInfo {
                 addr: EndpointAddress::from_parts(index, D::dir()),
                 ep_type,
@@ -786,7 +917,7 @@ impl<'d> Bus<'d> {
             w.set_wuim(true);
             w.set_iepint(true);
             w.set_oepint(true);
-            w.set_rxflvlm(true);
+            // debug-mate-fw patch: no RXFLVL — in DMA mode the core empties the RX FIFO itself
             w.set_srqim(true);
             w.set_otgint(true);
         });
@@ -954,7 +1085,12 @@ impl<'d> Bus<'d> {
             if self.config.xcvrdly {
                 w.set_xcvrdly(true);
             }
+            // as TinyUSB: a non-ZLP in a control status stage is answered with a STALL and dropped
+            // instead of landing in the RX FIFO
+            w.set_nzlsohsk(true);
         });
+        // as TinyUSB's `dwc2_core_init`: the maximum PHY timeout calibration
+        r.gusbcfg().modify(|w| w.set_tocal(7));
 
         // Unmask transfer complete EP interrupt
         r.diepmsk().write(|w| {
@@ -974,9 +1110,17 @@ impl<'d> Bus<'d> {
         self.restore_irqs();
         r.gintsts().write_value(regs::Gintsts(0xFFFF_FFFF));
 
+        // debug-mate-fw patch: buffer DMA mode (as TinyUSB's `dwc2_core_init` / `dfifo_device_init`).
+        // The DMA address registers live at the top of the FIFO RAM (EPINFOBASE), which has to be
+        // set before DMAEN.
+        let top = self.instance.fifo_top_words();
+        r.gdfifocfg().write_value((u32::from(top) << 16) | u32::from(top));
+
         // Unmask global interrupt
         r.gahbcfg().write(|w| {
             w.set_gint(true); // unmask global interrupt
+            w.set_dmaen(true);
+            w.set_hbstlen(0b0011); // INCR4 bursts
         });
 
         // Connect
@@ -1019,9 +1163,12 @@ impl<'d> Bus<'d> {
             }
 
             assert!(
-                fifo_top <= self.instance.fifo_depth_words,
+                fifo_top <= self.instance.fifo_top_words(),
                 "FIFO allocations exceeded maximum capacity"
             );
+            // debug-mate-fw patch: the DMA address registers above the FIFOs
+            let top = self.instance.fifo_top_words();
+            regs.gdfifocfg().write_value((u32::from(top) << 16) | u32::from(top));
 
             // Flush fifos, separately
             regs.grstctl().write(|w| {
@@ -1075,23 +1222,15 @@ impl<'d> Bus<'d> {
                         }
                     });
 
-                    regs.doeptsiz(index).modify(|w| {
-                        w.set_xfrsiz(ep.max_packet_size as _);
-                        if index == 0 {
-                            w.set_rxdpid_stupcnt(3);
-                        } else {
-                            w.set_pktcnt(1);
-                        }
-                    });
                     if index != 0 && index < RING_EPS {
                         OUT_RINGS[index].reset(ep.max_packet_size); // debug-mate-fw patch
                     }
 
                     if index == 0 {
-                        regs.doepctl(index).modify(|w| {
-                            w.set_epena(true);
-                            w.set_cnak(true);
-                        });
+                        // debug-mate-fw patch: EP0 OUT waits for SETUPs (DMA into the SETUP area)
+                        EP0_ARMED.store(false, Ordering::Release);
+                        st.ep_states[0].out_size.store(EP_OUT_BUFFER_EMPTY, Ordering::Release);
+                        ep0_setup_prepare(regs, true);
                     }
                 });
             }
@@ -1303,15 +1442,6 @@ impl<'d> embassy_usb_driver::Bus for Bus<'d> {
                             }
                             if let Some(ring) = out_ring(i) {
                                 ring_arm(regs, i, ring);
-                            } else {
-                                regs.doeptsiz(i).modify(|w| {
-                                    w.set_xfrsiz(ep.max_packet_size as _);
-                                    w.set_pktcnt(1);
-                                });
-                                regs.doepctl(i).modify(|w| {
-                                    w.set_cnak(true);
-                                    w.set_epena(true);
-                                });
                             }
                         }
                     }
@@ -1422,6 +1552,8 @@ pub struct Endpoint<'d, D> {
     regs: Otg,
     info: EndpointInfo,
     state: &'d EpState,
+    /// debug-mate-fw patch: an IN endpoint's DMA bounce buffer (word-aligned, internal RAM).
+    bounce: &'d mut [u8],
 }
 
 impl<'d> embassy_usb_driver::Endpoint for Endpoint<'d, In> {
@@ -1466,12 +1598,44 @@ impl<'d> embassy_usb_driver::Endpoint for Endpoint<'d, Out> {
     }
 }
 
+impl<'d> Endpoint<'d, Out> {
+    /// debug-mate-fw patch: one EP0 OUT packet (a control data or status stage) by DMA; `more`:
+    /// further data packets of the same stage follow.
+    async fn ep0_read(&mut self, buf: &mut [u8], more: bool) -> Result<usize, EndpointError> {
+        ep0_out_arm(self.regs, self.state, self.info.max_packet_size, more);
+        poll_fn(|cx| {
+            self.state.out_waker.register(cx.waker());
+            let len = self.state.out_size.load(Ordering::Acquire);
+            if len == EP_OUT_BUFFER_EMPTY {
+                return Poll::Pending;
+            }
+            self.state.out_size.store(EP_OUT_BUFFER_EMPTY, Ordering::Release);
+            let len = usize::from(len);
+            if len > buf.len() {
+                return Poll::Ready(Err(EndpointError::BufferOverflow));
+            }
+            // SAFETY: the packet's DMA is done (XFRC), EP0 OUT is not armed for data again before
+            // this returns; `EP0_DATA + len` is inside the buffer (len <= 64)
+            unsafe {
+                let src = EP0_DMA.0.get().cast::<u8>().add(EP0_DATA);
+                core::ptr::copy_nonoverlapping(src, buf.as_mut_ptr(), len);
+            }
+            trace!("read ep={:?} done len={}", self.info.addr, len);
+            Poll::Ready(Ok(len))
+        })
+        .await
+    }
+}
+
 impl<'d> embassy_usb_driver::EndpointOut for Endpoint<'d, Out> {
     async fn read(&mut self, buf: &mut [u8]) -> Result<usize, EndpointError> {
         trace!("read start len={}", buf.len());
 
+        let index = self.info.addr.index();
+        if index == 0 {
+            return self.ep0_read(buf, false).await;
+        }
         poll_fn(|cx| {
-            let index = self.info.addr.index();
             self.state.out_waker.register(cx.waker());
 
             let doepctl = self.regs.doepctl(index).read();
@@ -1481,93 +1645,30 @@ impl<'d> embassy_usb_driver::EndpointOut for Endpoint<'d, Out> {
                 return Poll::Ready(Err(EndpointError::Disabled));
             }
 
-            // debug-mate-fw patch: from the ring
-            if let Some(ring) = out_ring(index) {
-                let head = ring.head.load(Ordering::Relaxed);
-                if head == ring.tail.load(Ordering::Acquire) {
-                    // nothing yet: make sure the endpoint takes packets (an arm can only be
-                    // missed while it was still enabled; then the transfer's end arms it)
-                    critical_section::with(|_| ring_arm(self.regs, index, ring));
-                    return Poll::Pending;
-                }
-                let slot = head as usize % RING;
-                let len = usize::from(ring.len[slot].load(Ordering::Relaxed));
-                if len > buf.len() {
-                    return Poll::Ready(Err(EndpointError::BufferOverflow));
-                }
-                // SAFETY: published by the interrupt (tail past it), not reused before `head` moves
-                let slots = unsafe { &*ring.buf.get() };
-                buf[..len].copy_from_slice(&slots[slot][..len]);
-                ring.head.store(head.wrapping_add(1), Ordering::Release);
+            // debug-mate-fw patch: from the ring (every OUT endpoint other than EP0 has one)
+            let Some(ring) = out_ring(index) else {
+                return Poll::Ready(Err(EndpointError::Disabled));
+            };
+            let head = ring.head.load(Ordering::Relaxed);
+            if head == ring.tail.load(Ordering::Acquire) {
+                // nothing yet: make sure the endpoint takes packets (it stops on a full ring)
                 critical_section::with(|_| ring_arm(self.regs, index, ring));
-                return Poll::Ready(Ok(len));
+                return Poll::Pending;
             }
-
-            let len = self.state.out_size.load(Ordering::Acquire);
-            if len != EP_OUT_BUFFER_EMPTY {
-                trace!("read ep={:?} done len={}", self.info.addr, len);
-
-                if len as usize > buf.len() {
-                    return Poll::Ready(Err(EndpointError::BufferOverflow));
-                }
-
-                // SAFETY: exclusive access ensured by `out_size` atomic variable
-                let data = unsafe { core::slice::from_raw_parts(*self.state.out_buffer.get(), len as usize) };
-                buf[..len as usize].copy_from_slice(data);
-
-                // Release buffer
-                self.state.out_size.store(EP_OUT_BUFFER_EMPTY, Ordering::Release);
-
-                critical_section::with(|_| {
-                    // Receive 1 packet
-                    self.regs.doeptsiz(index).modify(|w| {
-                        w.set_xfrsiz(self.info.max_packet_size as _);
-                        w.set_pktcnt(1);
-                    });
-
-                    if self.info.ep_type == EndpointType::Isochronous {
-                        // Isochronous endpoints must set the correct even/odd frame bit to
-                        // correspond with the next frame's number.
-                        let frame_number = self.regs.dsts().read().fnsof();
-                        let frame_is_odd = frame_number & 0x01 == 1;
-
-                        self.regs.doepctl(index).modify(|r| {
-                            if frame_is_odd {
-                                r.set_sd0pid_sevnfrm(true);
-                            } else {
-                                r.set_soddfrm(true);
-                            }
-                        });
-                    }
-
-                    // Clear NAK to indicate we are ready to receive more data
-                    // debug-mate-fw patch (from 0.5.0): and re-enable — the core clears EPENA after
-                    // each transfer and NAKs everything until it is set again
-                    self.regs.doepctl(index).modify(|w| {
-                        w.set_epena(true);
-                        w.set_cnak(true);
-                    });
-                });
-
-                Poll::Ready(Ok(len as usize))
-            } else {
-                Poll::Pending
+            let slot = head as usize % RING;
+            let len = usize::from(ring.len[slot].load(Ordering::Relaxed));
+            if len > buf.len() {
+                return Poll::Ready(Err(EndpointError::BufferOverflow));
             }
+            // SAFETY: published by the interrupt (tail past it), not reused before `head` moves
+            let slots = unsafe { &*ring.buf.get() };
+            buf[..len].copy_from_slice(&slots.0[slot][..len]);
+            ring.head.store(head.wrapping_add(1), Ordering::Release);
+            critical_section::with(|_| ring_arm(self.regs, index, ring));
+            Poll::Ready(Ok(len))
         })
         .await
     }
-}
-
-/// debug-mate-fw patch: the longest streamed IN transfer, packets (DIEPTSIZ.PKTCNT has 10 bits).
-const STREAM_MAX_PACKETS: usize = 1023;
-
-/// debug-mate-fw patch (0.5.0's `InXferGuard`): stops a streamed IN transfer that is dropped
-/// before all its packets are in the FIFO — EPENA would stay set and the endpoint never send again.
-struct InXferGuard<'a> {
-    regs: Otg,
-    index: usize,
-    in_waker: &'a AtomicWaker,
-    active: bool,
 }
 
 /// debug-mate-fw patch: spins until `f` (bounded: an endpoint that never answers is not worth a
@@ -1581,235 +1682,78 @@ fn wait_for(f: impl Fn() -> bool) -> bool {
     false
 }
 
-impl Drop for InXferGuard<'_> {
-    fn drop(&mut self) {
-        if !self.active {
-            return;
-        }
-        let ctl = self.regs.diepctl(self.index);
-        let int = self.regs.diepint(self.index);
-        let txfnum = ctl.read().txfnum();
-        critical_section::with(|_| {
-            if ctl.read().epena() {
-                // NAK first, then disable (else EPENA stays set)
-                ctl.modify(|w| w.set_snak(true));
-                wait_for(|| int.read().inepne());
-                ctl.modify(|w| {
-                    w.set_snak(true);
-                    w.set_epdis(true);
-                });
-                wait_for(|| int.read().epdisd());
-                int.write(|w| w.set_epdisd(true));
-            }
-            // the part of the transfer already in the FIFO
-            self.regs.grstctl().write(|w| {
-                w.set_txfflsh(true);
-                w.set_txfnum(txfnum);
-            });
-            wait_for(|| !self.regs.grstctl().read().txfflsh());
-        });
-        self.in_waker.wake();
-    }
-}
-
-impl<'d> Endpoint<'d, In> {
-    /// debug-mate-fw patch: `buf` as one transfer, written into the FIFO packet by packet as room
-    /// frees up (the TX FIFO empty interrupt wakes it).
-    async fn write_streamed(&mut self, buf: &[u8], mps: usize) -> Result<(), EndpointError> {
-        let index = self.info.addr.index();
-        poll_fn(|cx| {
-            self.state.in_waker.register(cx.waker());
-            let diepctl = self.regs.diepctl(index).read();
-            if !diepctl.usbaep() {
-                Poll::Ready(Err(EndpointError::Disabled))
-            } else if !diepctl.epena() {
-                Poll::Ready(Ok(()))
-            } else {
-                Poll::Pending
-            }
-        })
-        .await?;
-        critical_section::with(|_| {
-            self.regs.dieptsiz(index).write(|w| {
-                w.set_mcnt(1);
-                w.set_pktcnt(buf.len().div_ceil(mps) as _);
-                w.set_xfrsiz(buf.len() as _);
-            });
-            self.regs.diepctl(index).modify(|w| {
-                w.set_cnak(true);
-                w.set_epena(true);
-            });
-        });
-        let mut guard = InXferGuard {
-            regs: self.regs,
-            index,
-            in_waker: &self.state.in_waker,
-            active: true,
-        };
-        for packet in buf.chunks(mps) {
-            let words = (packet.len() + 3) / 4;
-            poll_fn(|cx| {
-                self.state.in_waker.register(cx.waker());
-                if !self.regs.diepctl(index).read().usbaep() {
-                    return Poll::Ready(Err(EndpointError::Disabled));
-                }
-                if usize::from(self.regs.dtxfsts(index).read().ineptfsav()) >= words {
-                    return Poll::Ready(Ok(()));
-                }
-                critical_section::with(|_| {
-                    self.regs.diepempmsk().modify(|w| {
-                        w.set_ineptxfem(w.ineptxfem() | (1 << index));
-                    });
-                });
-                Poll::Pending
-            })
-            .await?;
-            // ERRATA: no FIFO access may interrupt the write (see `write`)
-            critical_section::with(|_| {
-                let fifo = self.regs.fifo(index);
-                let mut chunks = packet.chunks_exact(4);
-                for chunk in &mut chunks {
-                    fifo.write_value(regs::Fifo(u32::from_ne_bytes(chunk.try_into().unwrap())));
-                }
-                let rem = chunks.remainder();
-                if !rem.is_empty() {
-                    let mut tmp = [0u8; 4];
-                    tmp[..rem.len()].copy_from_slice(rem);
-                    fifo.write_value(regs::Fifo(u32::from_ne_bytes(tmp)));
-                }
-            });
-        }
-        // the core sends what is now in the FIFO and clears EPENA itself
-        guard.active = false;
-        Ok(())
-    }
-}
-
 impl<'d> embassy_usb_driver::EndpointIn for Endpoint<'d, In> {
+    /// debug-mate-fw patch: by DMA from the endpoint's bounce buffer. `buf` goes out as one
+    /// transfer of several packets if it fits the bounce buffer, else in transfers of as many
+    /// packets as fit; each starts once the previous one is done. The last one is left running:
+    /// its data is the driver's (the bounce buffer), so dropping the next `write` while it waits
+    /// for it leaves nothing half sent, and the caller can fill its buffer meanwhile. 0.4.0 sent
+    /// one packet per transfer; behind a USB 2.0 hub the host then often took the next one only in
+    /// the next frame (~64 KB/s for the UART bridge's 5 Mbaud stream).
     async fn write(&mut self, buf: &[u8]) -> Result<(), EndpointError> {
         trace!("write ep={:?} data={:?}", self.info.addr, Bytes(buf));
 
         let index = self.info.addr.index();
-        let mps = self.info.max_packet_size as usize;
-        // debug-mate-fw patch: a bulk / interrupt endpoint takes up to its whole TX FIFO as one
-        // transfer of several packets (0.4.0: one packet per transfer). The core sends them back
-        // to back; one at a time, each waited for the task to see the last one done, and behind
-        // a hub the host (its TT) then often asked again only in the next frame: ~64 B/ms. The
-        // whole transfer goes into the (by then empty) FIFO at once below, so the write still
-        // never awaits with the endpoint enabled: dropping it (a timeout) leaves nothing half sent.
-        let max = if index != 0 && self.info.ep_type != EndpointType::Isochronous {
-            usize::from(self.regs.dieptxf(index - 1).read().fd()) * 4
-        } else {
-            mps
-        };
-        if buf.len() > max.max(mps) {
-            // debug-mate-fw patch: longer than the FIFO, on an endpoint the firmware gave a FIFO of
-            // several packets: one transfer, the FIFO refilled while it goes out (as 0.5.0's
-            // `write_transfer`), so the host finds the next packet ready.
-            if max > mps && buf.len() <= STREAM_MAX_PACKETS * mps {
-                return self.write_streamed(buf, mps).await;
-            }
-            return Err(EndpointError::BufferOverflow);
-        }
-        let pktcnt = buf.len().div_ceil(mps).max(1);
-        // Wait for previous transfer to complete and check if endpoint is disabled
-        poll_fn(|cx| {
-            self.state.in_waker.register(cx.waker());
-
-            let diepctl = self.regs.diepctl(index).read();
-            let dtxfsts = self.regs.dtxfsts(index).read();
-            trace!(
-                "write ep={:?}: diepctl {:08x} ftxfsts {:08x}",
-                self.info.addr, diepctl.0, dtxfsts.0
-            );
-            if !diepctl.usbaep() {
-                trace!("write ep={:?} wait for prev: error disabled", self.info.addr);
-                Poll::Ready(Err(EndpointError::Disabled))
-            } else if !diepctl.epena() {
-                trace!("write ep={:?} wait for prev: ready", self.info.addr);
-                Poll::Ready(Ok(()))
-            } else {
-                trace!("write ep={:?} wait for prev: pending", self.info.addr);
-                Poll::Pending
-            }
-        })
-        .await?;
-
-        if buf.len() > 0 {
+        let mps = usize::from(self.info.max_packet_size).max(1);
+        // whole packets per transfer (the bounce buffer holds at least one)
+        let chunk_max = (self.bounce.len() / mps).max(1) * mps;
+        let mut rest = buf;
+        loop {
+            let n = rest.len().min(chunk_max);
+            // Wait for the previous transfer to complete and check if endpoint is disabled
             poll_fn(|cx| {
                 self.state.in_waker.register(cx.waker());
 
-                let size_words = (buf.len() + 3) / 4;
-
-                let fifo_space = self.regs.dtxfsts(index).read().ineptfsav() as usize;
-                if size_words > fifo_space {
-                    // Not enough space in fifo, enable tx fifo empty interrupt
-                    critical_section::with(|_| {
-                        self.regs.diepempmsk().modify(|w| {
-                            w.set_ineptxfem(w.ineptxfem() | (1 << index));
-                        });
-                    });
-
-                    trace!("tx fifo for ep={} full, waiting for txfe", index);
-
-                    Poll::Pending
+                let diepctl = self.regs.diepctl(index).read();
+                if !diepctl.usbaep() {
+                    trace!("write ep={:?} wait for prev: error disabled", self.info.addr);
+                    Poll::Ready(Err(EndpointError::Disabled))
+                } else if !diepctl.epena() {
+                    Poll::Ready(Ok(()))
                 } else {
-                    trace!("write ep={:?} wait for fifo: ready", self.info.addr);
-                    Poll::Ready(())
+                    Poll::Pending
                 }
             })
-            .await
-        }
+            .await?;
 
-        // ERRATA: Transmit data FIFO is corrupted when a write sequence to the FIFO is interrupted with
-        // accesses to certain OTG_FS registers.
-        //
-        // Prevent the interrupt (which might poke FIFOs) from executing while copying data to FIFOs.
-        critical_section::with(|_| {
-            // Setup transfer size
-            self.regs.dieptsiz(index).write(|w| {
-                w.set_mcnt(1);
-                w.set_pktcnt(pktcnt as _);
-                w.set_xfrsiz(buf.len() as _);
-            });
-
-            if self.info.ep_type == EndpointType::Isochronous {
-                // Isochronous endpoints must set the correct even/odd frame bit to
-                // correspond with the next frame's number.
-                let frame_number = self.regs.dsts().read().fnsof();
-                let frame_is_odd = frame_number & 0x01 == 1;
-
-                self.regs.diepctl(index).modify(|r| {
-                    if frame_is_odd {
-                        r.set_sd0pid_sevnfrm(true);
-                    } else {
-                        r.set_soddfrm_sd1pid(true);
-                    }
+            self.bounce[..n].copy_from_slice(&rest[..n]);
+            let pktcnt = n.div_ceil(mps).max(1);
+            let addr = self.bounce.as_ptr() as u32;
+            critical_section::with(|_| {
+                // Setup transfer size
+                self.regs.dieptsiz(index).write(|w| {
+                    w.set_mcnt(1);
+                    w.set_pktcnt(pktcnt as _);
+                    w.set_xfrsiz(n as _);
                 });
-            }
 
-            // Enable endpoint
-            self.regs.diepctl(index).modify(|w| {
-                w.set_cnak(true);
-                w.set_epena(true);
+                if self.info.ep_type == EndpointType::Isochronous {
+                    // Isochronous endpoints must set the correct even/odd frame bit to
+                    // correspond with the next frame's number.
+                    let frame_number = self.regs.dsts().read().fnsof();
+                    let frame_is_odd = frame_number & 0x01 == 1;
+
+                    self.regs.diepctl(index).modify(|r| {
+                        if frame_is_odd {
+                            r.set_sd0pid_sevnfrm(true);
+                        } else {
+                            r.set_soddfrm_sd1pid(true);
+                        }
+                    });
+                }
+
+                self.regs.diepdma(index).write_value(addr);
+                // Enable endpoint
+                self.regs.diepctl(index).modify(|w| {
+                    w.set_cnak(true);
+                    w.set_epena(true);
+                });
             });
-
-            // Write data to FIFO
-            let fifo = self.regs.fifo(index);
-            let mut chunks = buf.chunks_exact(4);
-            for chunk in &mut chunks {
-                let val = u32::from_ne_bytes(chunk.try_into().unwrap());
-                fifo.write_value(regs::Fifo(val));
+            rest = &rest[n..];
+            if rest.is_empty() {
+                break;
             }
-            // Write any last chunk
-            let rem = chunks.remainder();
-            if !rem.is_empty() {
-                let mut tmp = [0u8; 4];
-                tmp[0..rem.len()].copy_from_slice(rem);
-                let tmp = u32::from_ne_bytes(tmp);
-                fifo.write_value(regs::Fifo(tmp));
-            }
-        });
+        }
 
         trace!("write done ep={:?}", self.info.addr);
 
@@ -1817,9 +1761,14 @@ impl<'d> embassy_usb_driver::EndpointIn for Endpoint<'d, In> {
     }
 }
 
+/// debug-mate-fw patch: the largest single transfer (bytes) of IN endpoint `index`, if larger than
+/// one packet — its DMA bounce buffer, taken from the driver's buffer; set before the driver
+/// allocates the endpoints. A longer `write` goes out in several transfers.
+pub static IN_XFER_BYTES: [AtomicU16; 8] = [const { AtomicU16::new(0) }; 8];
+
 /// debug-mate-fw patch: the TX FIFO size (words) of IN endpoint `index`, if larger than one packet
-/// — set before the driver allocates the endpoints. A bulk IN endpoint with room for several
-/// packets takes a `write` of up to its FIFO as one transfer (see `EndpointIn::write`).
+/// — set before the driver allocates the endpoints. The core's DMA keeps a FIFO of several packets
+/// filled ahead of the host's IN tokens.
 pub static IN_FIFO_WORDS: [AtomicU16; 8] = [const { AtomicU16::new(0) }; 8];
 
 /// debug-mate-fw patch: control-pipe progress for the firmware's USB stall watch —
@@ -1851,14 +1800,15 @@ async fn unless_new_setup<T>(
 ) -> Result<T, EndpointError> {
     let mut fut = core::pin::pin!(fut);
     poll_fn(|cx| {
-        if let Poll::Ready(v) = fut.as_mut().poll(cx) {
-            return Poll::Ready(Ok(v));
-        }
-        // a SETUP wakes EP0 OUT's waker (`on_interrupt`, OEPINT STUP)
+        // a SETUP wakes EP0 OUT's waker (`on_interrupt`, OEPINT STUP); checked first, so a stage
+        // of the old transfer is not started after it (an IN packet queued for the new one)
         ep0_out.out_waker.register(cx.waker());
         if setup.setup_ready.load(Ordering::Acquire) {
             trace!("control: new SETUP, transfer aborted");
             return Poll::Ready(Err(EndpointError::Disabled));
+        }
+        if let Poll::Ready(v) = fut.as_mut().poll(cx) {
+            return Poll::Ready(Ok(v));
         }
         Poll::Pending
     })
@@ -1892,25 +1842,14 @@ impl<'d> embassy_usb_driver::ControlPipe for ControlPipe<'d> {
                 CONTROL_DEBUG[1].fetch_add(1, Ordering::Relaxed);
                 phase(0);
 
-                // EP0 should not be controlled by `Bus` so this RMW does not need a critical section
-                // debug-mate-fw patch (from 0.5.0): arm EP0 OUT completely — the core clears EPENA
-                // after a transfer, and with EP0 OUT disabled the next SETUP raised no STUP: the
-                // pipe waited here forever (found on HW, stall record: EPENA 0, SETUPs not taken).
-                self.regs.doeptsiz(self.ep_out.info.addr.index()).modify(|w| {
-                    w.set_rxdpid_stupcnt(3);
-                    w.set_pktcnt(1);
-                    w.set_xfrsiz(u32::from(self.max_packet_size));
-                });
-
-                // Clear NAK to indicate we are ready to receive more data
-                self.regs.doepctl(self.ep_out.info.addr.index()).modify(|w| {
-                    w.set_epena(true);
-                    w.set_cnak(true);
-                });
-
+                // debug-mate-fw patch: EP0 OUT is set up by the interrupt (for the next SETUP when
+                // there is no data stage) and by `data_out` / the status stage (for data)
                 trace!("SETUP received: {:?}", Bytes(&data));
                 Poll::Ready(data)
             } else {
+                // (debug-mate-fw patch: EP0 OUT is not set up for SETUPs from here — a SETUP
+                // already written by the DMA but not yet "done" would be lost: found on HW, a
+                // request now and then unanswered right after the previous one)
                 trace!("SETUP waiting");
                 Poll::Pending
             }
@@ -1918,11 +1857,11 @@ impl<'d> embassy_usb_driver::ControlPipe for ControlPipe<'d> {
         .await
     }
 
-    async fn data_out(&mut self, buf: &mut [u8], _first: bool, _last: bool) -> Result<usize, EndpointError> {
+    async fn data_out(&mut self, buf: &mut [u8], _first: bool, last: bool) -> Result<usize, EndpointError> {
         trace!("control: data_out");
         let (setup, ep0_out) = (self.setup_state, self.ep_out.state);
         phase(2);
-        let len = unless_new_setup(self.ep_out.read(buf), setup, ep0_out).await??;
+        let len = unless_new_setup(self.ep_out.ep0_read(buf, !last), setup, ep0_out).await??;
         phase(0);
         trace!("control: data_out read: {:?}", Bytes(&buf[..len]));
         Ok(len)
@@ -1939,7 +1878,7 @@ impl<'d> embassy_usb_driver::ControlPipe for ControlPipe<'d> {
         if last {
             trace!("control: data_in waiting for status");
             phase(4);
-            unless_new_setup(self.ep_out.read(&mut []), setup, ep0_out).await??;
+            unless_new_setup(self.ep_out.ep0_read(&mut [], false), setup, ep0_out).await??;
             phase(0);
             trace!("control: complete");
         }
@@ -1967,6 +1906,12 @@ impl<'d> embassy_usb_driver::ControlPipe for ControlPipe<'d> {
         });
         self.regs.doepctl(self.ep_out.info.addr.index()).modify(|w| {
             w.set_stall(true);
+        });
+        // debug-mate-fw patch (TinyUSB's `dcd_edpt_stall`): EP0 OUT waits for the next SETUP — a
+        // rejected request with a data stage left it disabled
+        critical_section::with(|_| {
+            EP0_ARMED.store(false, Ordering::Release);
+            ep0_setup_prepare(self.regs, false);
         });
     }
 
@@ -2019,4 +1964,13 @@ pub struct OtgInstance<'d> {
     pub extra_rx_fifo_words: u16,
     /// Function to calculate TRDT value based on some internal clock speed.
     pub calculate_trdt_fn: fn(speed: vals::Dspd) -> u8,
+}
+
+impl OtgInstance<'_> {
+    /// debug-mate-fw patch: the FIFO RAM below the DMA address registers (EPINFO: one word per
+    /// endpoint and direction in buffer DMA mode, at the top of the RAM), words.
+    fn fifo_top_words(&self) -> u16 {
+        let ep_count = u16::from(self.regs.hwcfg2().read().num_dev_ep()) + 1;
+        self.fifo_depth_words - 2 * ep_count
+    }
 }

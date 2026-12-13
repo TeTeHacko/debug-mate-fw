@@ -56,6 +56,12 @@ HST_MAGIC = (
     0x3154_5348  # "HST1": pipe-full drop events and the largest pipe fill (last block)
 )
 HST = ("CDC drop events", "CDC max pipe fill")
+EPD_MAGIC = 0x3144_5045  # "EPD1": the USB driver's EP0 DMA events (last block)
+EPD = (
+    "EP0 OUT set up again while enabled",
+    "EP0 SETUP pointer outside",
+    "EP0 SETUP-done, no SETUP",
+)
 # Older builds: histograms and the last drop's time / fill first (16 words, no OVF1 block in new ones).
 BUCKETS = ("<2ms", "2-5ms", "5-20ms", "20-100ms", "100-500ms", ">500ms")
 HST_OLD = (
@@ -66,12 +72,16 @@ HST_OLD = (
 ABSOLUTE = {"reset reason", "UI state", "max RX turn us", "max feed us"} | {
     n for n in BASE if n.startswith(("stall UART", "stall GDMA"))
 }
-ABSOLUTE |= set(OVF) | {
-    "CDC max write us",
-    "CDC last drop ms",
-    "CDC last drop fill",
-    "CDC max pipe fill",
-}
+ABSOLUTE |= (
+    set(OVF)
+    | set(EPD)
+    | {
+        "CDC max write us",
+        "CDC last drop ms",
+        "CDC last drop fill",
+        "CDC max pipe fill",
+    }
+)
 
 
 def read(dev) -> dict[str, int]:
@@ -87,7 +97,11 @@ def read(dev) -> dict[str, int]:
         out.update(zip(CDC, words[words.index(CDC_MAGIC, 11) + 1 :]))
     if HST_MAGIC in words[11:]:
         rest = words[words.index(HST_MAGIC, 11) + 1 :]
+        if EPD_MAGIC in rest:
+            rest = rest[: rest.index(EPD_MAGIC)]
         out.update(zip(HST_OLD if len(rest) >= len(HST_OLD) else HST, rest))
+    if EPD_MAGIC in words[11:]:
+        out.update(zip(EPD, words[words.index(EPD_MAGIC, 11) + 1 :]))
     return out
 
 

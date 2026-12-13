@@ -3,13 +3,13 @@
 //! the executor still running (the watchdog fed). It happened a few seconds after a boot with the
 //! host busy (OTA, `OpenOCD`, port changes); a replug cured it.
 //!
-//! All OUT endpoints share one RX FIFO; the driver (embassy-usb-synopsys-otg) copies a packet into
-//! its endpoint's one-packet buffer and, while that buffer is still full (its task has not read
-//! it), masks RXFLVL for the whole FIFO — a packet nobody reads blocks every OUT endpoint,
-//! EP0's SETUPs too. If RXFLVL stays raised for [`STALL_MS`] (masked or not), the OTG registers
-//! are recorded in RTC memory (kept over a software reset, `DIAG` returns them; GRXSTSR names the
-//! endpoint of the packet at the head) and the Mate restarts — the host sees a replug, as a person
-//! would do.
+//! All OUT endpoints share one RX FIFO, which the OTG core's DMA empties into the endpoints'
+//! buffers (buffer DMA mode, vendor/embassy-usb-synopsys-otg) while an endpoint is armed. A
+//! SETUP is always taken into the FIFO but reaches memory only while EP0 OUT is armed: one that
+//! the driver never lets through holds RXFLVL raised. If RXFLVL stays raised for [`STALL_MS`], or
+//! the control pipe stops taking SETUPs, the OTG registers are recorded in RTC memory (kept over a
+//! software reset, `DIAG` returns them; GRXSTSR names the endpoint of the packet at the head) and
+//! the Mate restarts — the host sees a replug, as a person would do.
 
 use core::sync::atomic::{AtomicU32, Ordering};
 

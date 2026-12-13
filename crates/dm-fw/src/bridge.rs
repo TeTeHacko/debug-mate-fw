@@ -89,8 +89,8 @@ const CDC_PIPE: usize = 32 * 1024;
 const PACKET: usize = 64;
 /// The CDC data IN endpoint's TX FIFO, words: five packets (`usb.rs`) …
 pub const CDC_FIFO_WORDS: u16 = 80;
-/// … refilled during transfers of up to this many bytes.
-const CDC_XFER: usize = 2048;
+/// … refilled (by the OTG core's DMA) during transfers of up to this many bytes.
+pub const CDC_XFER: usize = 2048;
 /// A CDC transfer is held back this long after its first byte to collect more (bursty senders
 /// otherwise cost one transfer — about a USB frame behind a hub — per few hundred bytes).
 const CDC_GATHER: Duration = Duration::from_millis(2);
@@ -206,16 +206,26 @@ pub fn grove() -> bool {
 /// applied yet would be lost (the host's line coding 115200 then 5 Mbaud in quick succession left
 /// the UART at 115200 — found on HW).
 pub fn set_baud(baud: u32) {
-    if baud != 0 {
-        if BAUD.swap(baud, Ordering::Relaxed) != baud {
-            MEASURED.store(0, Ordering::Relaxed);
+    // An unchanged rate is not written again: the register sync restarts the divider, and a
+    // second auto-baud run (the garbage sense fires again on bytes of the old rate still in the
+    // ring) re-applied the rate it had just found while the host's first bytes were going out -
+    // they reached the target garbled ("t 20" instead of "burst 20").
+    // One critical section: the check and the register writes of two callers (EP0, host task,
+    // auto-baud) cannot interleave. The divider is written here, now: found on HW, when rx_task
+    // wrote it on its next turn (longer since it drains everything), the first bytes to the
+    // target after a switch still went out at the old rate ("urst" instead of "burst"). The
+    // signal only tells rx_task to reset its sense window.
+    let changed = critical_section::with(|_| {
+        let cur = BAUD.load(Ordering::Relaxed);
+        let ch = dm_core::bridge::baud_needs_write(cur, baud);
+        if ch {
+            BAUD.store(baud, Ordering::Relaxed);
+            set_baud_regs(baud);
         }
-        // The divider is written here, now: found on HW, when rx_task wrote it on its next turn
-        // (longer since it drains everything), the first bytes to the target after a switch still
-        // went out at the old rate ("urst" instead of "burst"). One critical section keeps two
-        // callers (EP0, host task, auto-baud) from interleaving the register writes. The signal
-        // only tells rx_task to reset its sense window.
-        critical_section::with(|_| set_baud_regs(baud));
+        ch
+    });
+    if changed {
+        MEASURED.store(0, Ordering::Relaxed);
         BAUD_REQ.signal(baud);
     }
 }

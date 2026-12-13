@@ -4,7 +4,8 @@
 //! strings, the serial number = the MAC, CDC-ACM (bridge to the target) + vendor bulk CMSIS-DAP v2
 //! (`0x03` / `0x83`) + vendor bulk sample stream / OTA (`0x04` / `0x84`). The S3 has exactly 4 data
 //! IN FIFOs, all used: CDC notification `0x81`, CDC data `0x82`, DAP `0x83`, stream `0x84`.
-//! FIFO RAM (256 words): RX 30 + 4 × 16 (EP0 + 3 OUT), TX 4 × 16 + 80 (CDC data) — 238 words.
+//! FIFO RAM (256 words): RX 30 + 4 × 16 (EP0 + 3 OUT), TX 4 × 16 + 80 (CDC data), 14 words of DMA
+//! addresses at the top (EPINFO: buffer DMA mode) — 252 words.
 //!
 //! The CDC endpoints are allocated by `embassy-usb`'s class (OUT `0x01` instead of C's `0x02`) and its
 //! interface has no string (C: "Debug Mate UART"): the host finds the CDC by class, nothing depends
@@ -54,6 +55,10 @@ const EP_STREAM_IN: u8 = 0x84;
 const MPS: u16 = 64;
 /// The longest EP0 data stage: `SCREEN_READ` / `COREDUMP_READ` chunks of 4 KB (`CHART` 2.9 KB).
 const CONTROL_BUF: usize = 4096;
+/// The IN endpoints' DMA bounce buffers (the OTG core runs in buffer DMA mode; the vendored
+/// driver sends from internal RAM): EP0, CDC notification, CDC data (one bridge transfer), DAP and
+/// stream one packet each, a word of alignment each.
+const DMA_BUF_LEN: usize = 64 + 16 + crate::bridge::CDC_XFER + 64 + 64 + 5 * 4;
 /// Where the RX loss counters start in the `DIAG` reply: after the USB stall record.
 const RXD: usize = 44 + 4 * crate::usbwatch::RECORD_WORDS;
 
@@ -80,7 +85,7 @@ pub fn start(
     usb: Usb<'static>,
     version: &'static str,
 ) -> (CdcAcmClass<'static, UsbDriver>, BulkPair, BulkPair) {
-    static EP_OUT_BUF: StaticCell<[u8; 4 * MPS as usize]> = StaticCell::new();
+    static DMA_BUF: StaticCell<[u8; DMA_BUF_LEN]> = StaticCell::new();
     static CONFIG_DESC: StaticCell<[u8; 256]> = StaticCell::new();
     static BOS_DESC: StaticCell<[u8; 64]> = StaticCell::new();
     static CONTROL: StaticCell<[u8; CONTROL_BUF]> = StaticCell::new();
@@ -94,15 +99,16 @@ pub fn start(
         crate::bridge::CDC_FIFO_WORDS,
         core::sync::atomic::Ordering::Relaxed,
     );
+    // … and sends a bridge transfer of up to 2 KB from one DMA bounce buffer.
+    embassy_usb_synopsys_otg::IN_XFER_BYTES[2].store(
+        crate::bridge::CDC_XFER as u16,
+        core::sync::atomic::Ordering::Relaxed,
+    );
     // A clean disconnect / connect at every boot, even after a reset that skipped `restart` (a
     // hardware watchdog): D+ stays off long enough for the host to see the old device go.
     detach();
     esp_hal::delay::Delay::new().delay_millis(DETACH_MS);
-    let driver = Driver::new(
-        usb,
-        EP_OUT_BUF.init([0; 4 * MPS as usize]),
-        OtgConfig::default(),
-    );
+    let driver = Driver::new(usb, DMA_BUF.init([0; DMA_BUF_LEN]), OtgConfig::default());
 
     let serial: &'static heapless_str::Str12 = SERIAL.init(heapless_str::Str12::mac(
         esp_hal::efuse::base_mac_address().as_bytes(),
@@ -354,7 +360,7 @@ impl Handler for Remote {
                 // overflows, framing errors, parity errors, glitches, longest RX task turn (µs),
                 // longest `dispview::feed` (µs), bytes fed to the decoder, packets decoded,
                 // damaged packets, packets that did not fit, lost frames, frames shown, CDC bytes dropped on close.
-                let mut b = [0u8; RXD + 4 * (14 + 6 + 3)];
+                let mut b = [0u8; RXD + 4 * (14 + 6 + 3 + 4)];
                 b[..4].copy_from_slice(&reason.to_le_bytes());
                 // then the last USB stall's record (crate::usbwatch)
                 for (o, x) in b[44..].chunks_exact_mut(4).zip(crate::usbwatch::record()) {
@@ -400,9 +406,15 @@ impl Handler for Remote {
                 // largest pipe fill. (Earlier builds had a snapshot "OVF1" and histograms here.)
                 let [drops, fill] = bridge::cdc_pipe();
                 let hst = [0x3154_5348, drops, fill];
+                // Then "EPD1": the USB driver's EP0 DMA events (`CONTROL_DEBUG_EP0`: EP0 OUT set
+                // up for SETUPs again while still enabled elsewhere, SETUPs whose DMA pointer was
+                // outside the buffer, SETUP-dones with no SETUP written).
+                let e = &embassy_usb_synopsys_otg::CONTROL_DEBUG_EP0;
+                let ld = |i: usize| e[i].load(core::sync::atomic::Ordering::Relaxed);
+                let epd = [0x3144_5045, ld(0), ld(1), ld(2)];
                 for (o, x) in b[RXD..]
                     .chunks_exact_mut(4)
-                    .zip(words.into_iter().chain(cdc).chain(hst))
+                    .zip(words.into_iter().chain(cdc).chain(hst).chain(epd))
                 {
                     o.copy_from_slice(&x.to_le_bytes());
                 }

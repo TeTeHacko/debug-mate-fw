@@ -113,3 +113,11 @@ fn activity() {
         "off after the wrap"
     );
 }
+
+#[test]
+fn an_unchanged_or_zero_rate_is_not_written_again() {
+    use dm_core::bridge::baud_needs_write;
+    assert!(baud_needs_write(115_200, 230_400));
+    assert!(!baud_needs_write(230_400, 230_400));
+    assert!(!baud_needs_write(230_400, 0));
+}
