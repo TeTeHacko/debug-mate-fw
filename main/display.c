@@ -8,7 +8,9 @@
 #include "display.h"
 
 #include "board.h"
+#include "dm_health.h"
 #include "dm_settings.h"
+#include "ota.h"
 #include "settings.h"
 #include "driver/gpio.h"
 #include "driver/ledc.h"
@@ -130,6 +132,9 @@ static void counting_flush(lv_display_t *disp, const lv_area_t *area, uint8_t *p
 {
     s_flushes++;
     s_pixels += (uint32_t)(lv_area_get_width(area) * lv_area_get_height(area));
+    if (lv_display_flush_is_last(disp)) {
+        ota_health(DM_HEALTH_UI); /* the first complete frame */
+    }
     s_port_flush(disp, area, px_map);
 }
 

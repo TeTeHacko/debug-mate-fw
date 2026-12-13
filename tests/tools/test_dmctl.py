@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 import importlib.util
+import io
 import os
 import re
 import struct
@@ -222,7 +223,7 @@ class FakeOta(FakeMate):
             if self.written != self.size:
                 raise usb.core.USBError("STALL")
             self.finished, self.state = True, 3
-        return struct.pack("<BBxxIII", self.state, 0, self.size, self.written, 0)
+        return struct.pack("<BBBxIII", self.state, 0, 0, self.size, self.written, 0)
 
     def write(self, ep: int, data: bytes, timeout: int = 0) -> int:
         assert ep == dmctl.OTA_EP and self.state == 2
@@ -1183,3 +1184,102 @@ class Prefs(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class LaSamplerFailed(unittest.TestCase):
+    """dmctl la when the Mate's sampler could not start: a clear error, not an empty capture."""
+
+    class Mate(FakeMate):
+        def __init__(self, refuse_arm: bool, reply_len: int = 27) -> None:
+            super().__init__()
+            self.refuse_arm, self.reply_len = refuse_arm, reply_len
+
+        def ctrl_transfer(self, req_type, req, w_value=0, w_index=0, data=None):
+            if req != dmctl.LA:
+                return super().ctrl_transfer(req_type, req, w_value, w_index, data)
+            if w_value == 1 and self.refuse_arm:
+                raise usb.core.USBError("STALL")
+            raw = struct.pack(dmctl.LA_FMT, 0, 0, 0, 0, 4_000_000, 16384, 1 << 20)
+            return raw + struct.pack("<IB", 0, 2)[: self.reply_len - 22]
+
+    def run_la(self, mate: object) -> tuple[int, str]:
+        sys.argv = ["dmctl", "la", "--timeout", "0.3"]
+        err = io.StringIO()
+        with (
+            unittest.mock.patch.object(dmctl, "find", return_value=mate),
+            unittest.mock.patch.object(dmctl, "lock_read_only", return_value=True),
+            unittest.mock.patch("sys.stderr", err),
+        ):
+            rc = dmctl.main()
+        return rc or 0, err.getvalue()
+
+    def test_arm_refused(self) -> None:
+        rc, err = self.run_la(self.Mate(refuse_arm=True))
+        self.assertEqual(rc, 1)
+        self.assertIn("could not be armed (sampler failed)", err)
+
+    def test_armed_but_the_sampler_failed(self) -> None:
+        rc, err = self.run_la(self.Mate(refuse_arm=False))
+        self.assertEqual(rc, 1)
+        self.assertIn("sampler failed to start", err)
+
+    def test_older_firmware_reply(self) -> None:
+        # a 26-byte reply (no sampler byte): the usual "no capture" message
+        rc, err = self.run_la(self.Mate(refuse_arm=False, reply_len=26))
+        self.assertEqual(rc, 1)
+        self.assertIn("no capture (idle)", err)
+
+
+class WaitConfirmed(unittest.TestCase):
+    """dmctl update after the reboot: the new image's health verdict (dm_health.h)."""
+
+    class Mate(FakeMate):
+        def __init__(self, version: str, pending_polls: int) -> None:
+            super().__init__()
+            self.version, self.pending_polls = version, pending_polls
+
+        def ctrl_transfer(self, req_type, req, w_value=0, w_index=0, data=None):
+            if req == dmctl.GET_VERSION:
+                return self.version.encode()
+            if req == dmctl.OTA:
+                pending = self.pending_polls > 0
+                self.pending_polls -= 1
+                return struct.pack("<BBBxIII", 0, 0, int(pending), 0, 0, 0)
+            return super().ctrl_transfer(req_type, req, w_value, w_index, data)
+
+    def verdict(self, mates: list, timeout: float = 5.0) -> tuple[str, str]:
+        seq = list(mates)  # what find_all returns, poll by poll (the last one repeats)
+        with (
+            unittest.mock.patch.object(
+                dmctl,
+                "find_all",
+                side_effect=lambda s: [seq.pop(0) if len(seq) > 1 else seq[0]],
+            ),
+            unittest.mock.patch.object(time, "sleep"),
+            unittest.mock.patch.object(usb.util, "dispose_resources"),
+        ):
+            return dmctl.wait_confirmed("X", "v2", timeout)
+
+    def test_confirmed_after_a_while(self) -> None:
+        m = self.Mate("v2", pending_polls=3)
+        self.assertEqual(self.verdict([m]), ("confirmed", "v2"))
+
+    def test_old_firmware_without_the_byte(self) -> None:
+        self.assertEqual(self.verdict([self.Mate("v2", 0)]), ("confirmed", "v2"))
+
+    def test_rolled_back(self) -> None:
+        # the new image is up and pending, then the Mate comes back on the old one
+        self.assertEqual(
+            self.verdict(
+                [self.Mate("v2", 99), self.Mate("v2", 99), self.Mate("v1", 0)]
+            ),
+            ("rolled back", "v1"),
+        )
+
+    def test_never_confirmed(self) -> None:
+        with unittest.mock.patch.object(
+            time, "monotonic", side_effect=[0.0, 1.0, 2.0, 99.0, 99.0]
+        ):
+            self.assertEqual(
+                self.verdict([self.Mate("v2", 99)], timeout=10.0), ("unconfirmed", "v2")
+            )

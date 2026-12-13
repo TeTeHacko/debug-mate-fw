@@ -20,7 +20,7 @@ extern "C" {
 #endif
 
 #define DM_OTA_CHUNK 4096u
-#define DM_OTA_STATUS_SIZE 16 /* "<BBHIII" state, error, 0, size, written, esp_err_t */
+#define DM_OTA_STATUS_SIZE 16 /* "<BBBBIII" state, error, pending, 0, size, written, esp_err_t */
 
 typedef enum {
     DM_OTA_IDLE,  /* nothing in progress */
@@ -49,6 +49,7 @@ typedef struct {
     uint32_t esp_err;
     uint32_t gen;     /* bumped by every begin and abort: a task holding an older one lost its update */
     uint32_t touched; /* ms of the last progress or command, see dm_ota_touch */
+    uint8_t pending;  /* the running image is not confirmed yet (dm_health): status byte 2; 0 = confirmed */
 } dm_ota_t;
 
 /* An update (BUSY or READY) with no progress and no command for this long is aborted by dm_ota_expire:
@@ -80,7 +81,8 @@ void dm_ota_abort(dm_ota_t *o);                 /* → IDLE from every state (th
 void dm_ota_touch(dm_ota_t *o, uint32_t now_ms);  /* progress or a command: restarts the timeout clock */
 bool dm_ota_expire(dm_ota_t *o, uint32_t now_ms); /* the watchdog: aborts a BUSY / READY update silent for DM_OTA_TIMEOUT_MS */
 
-/* "<BBHIII": state, error, 0, size, written, esp_err. */
+/* "<BBBBIII": state, error, pending (1 = the running image awaits its confirmation, 0 = confirmed;
+ * older firmware sends 0 here), 0, size, written, esp_err. */
 void dm_ota_status_pack(const dm_ota_t *o, uint8_t out[DM_OTA_STATUS_SIZE]);
 
 #ifdef __cplusplus

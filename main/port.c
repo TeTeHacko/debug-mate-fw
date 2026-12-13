@@ -34,6 +34,7 @@
 #include "dm_i2ccensus.h"
 #include "dm_i2cwatch.h"
 #include "dm_la.h"
+#include "dm_steps.h"
 #include "dm_i2cemu.h"
 #include "dm_i2csniff.h"
 #include "dm_uartrx.h"
@@ -748,30 +749,107 @@ static bool IRAM_ATTR sn_eof_cb(gdma_channel_handle_t ch, gdma_event_data_t *ev,
     return woken == pdTRUE;
 }
 
-/* LCD_CAM + GDMA + the ring, once; false when anything is missing. */
-static bool sn_cam_open(void)
+/* LCD_CAM + GDMA + the ring, once: a sequence of steps (dm_steps) each of which acquires one thing,
+ * so a failure halfway releases exactly what was acquired (sn_cam_close) and the next try starts clean. */
+static bool s_clk_held;
+
+static bool sn_step_ring(void *c)
 {
+    (void)c;
     s_ring = heap_caps_aligned_alloc(64, SN_DESC * SN_DESC_BYTES, MALLOC_CAP_SPIRAM);
+    return s_ring != NULL;
+}
+static void sn_undo_ring(void *c)
+{
+    (void)c;
+    heap_caps_free(s_ring);
+    s_ring = NULL;
+}
+
+static bool sn_step_queue(void *c)
+{
+    (void)c;
     s_sn_q = xQueueCreate(SN_DESC - 4, sizeof(uint16_t)); /* full a little before the DMA laps the reader */
-    if (!s_ring || !s_sn_q) {
-        return false;
+    return s_sn_q != NULL;
+}
+static void sn_undo_queue(void *c)
+{
+    (void)c;
+    if (s_sn_q) {
+        vQueueDelete(s_sn_q);
+        s_sn_q = NULL;
     }
+}
+
+static bool sn_step_clock(void *c)
+{
+    (void)c;
     PERIPH_RCC_ACQUIRE_ATOMIC(PERIPH_LCD_CAM_MODULE, ref_count) {
         if (ref_count == 0) {
             cam_ll_enable_bus_clock(0, true);
             cam_ll_reset_register(0);
         }
     }
+    s_clk_held = true;
+    return true;
+}
+static void sn_undo_clock(void *c)
+{
+    (void)c;
+    if (!s_clk_held) {
+        return;
+    }
+    s_clk_held = false;
+    PERIPH_RCC_RELEASE_ATOMIC(PERIPH_LCD_CAM_MODULE, ref_count) {
+        if (ref_count == 0) {
+            cam_ll_enable_bus_clock(0, false);
+        }
+    }
+}
+
+static void sn_undo_dma(void *c)
+{
+    (void)c;
+    if (s_dma) {
+        gdma_disconnect(s_dma);
+        gdma_del_channel(s_dma);
+        s_dma = NULL;
+    }
+}
+static bool sn_step_dma(void *c)
+{
+    (void)c;
     gdma_channel_alloc_config_t ac = {0};
-    if (gdma_new_ahb_channel(&ac, NULL, &s_dma) != ESP_OK ||
-        gdma_connect(s_dma, GDMA_MAKE_TRIGGER(GDMA_TRIG_PERIPH_CAM, 0)) != ESP_OK) {
+    if (gdma_new_ahb_channel(&ac, NULL, &s_dma) != ESP_OK) {
+        s_dma = NULL;
         return false;
     }
     const gdma_transfer_config_t tc = {.max_data_burst_size = 32, .access_ext_mem = true};
     const gdma_strategy_config_t sc = {.owner_check = false, .auto_update_desc = false};
+    gdma_rx_event_callbacks_t cb = {.on_recv_eof = sn_eof_cb};
+    if (gdma_connect(s_dma, GDMA_MAKE_TRIGGER(GDMA_TRIG_PERIPH_CAM, 0)) != ESP_OK ||
+        gdma_config_transfer(s_dma, &tc) != ESP_OK || gdma_apply_strategy(s_dma, &sc) != ESP_OK ||
+        gdma_register_rx_event_callbacks(s_dma, &cb, NULL) != ESP_OK) {
+        sn_undo_dma(NULL);
+        return false;
+    }
+    return true;
+}
+
+static void sn_undo_link(void *c)
+{
+    (void)c;
+    if (s_link) {
+        gdma_del_link_list(s_link);
+        s_link = NULL;
+    }
+}
+static bool sn_step_link(void *c)
+{
+    (void)c;
     const gdma_link_list_config_t lc = {.num_items = SN_DESC, .item_alignment = 4, .flags.check_owner = false};
-    if (gdma_config_transfer(s_dma, &tc) != ESP_OK || gdma_apply_strategy(s_dma, &sc) != ESP_OK ||
-        gdma_new_link_list(&lc, &s_link) != ESP_OK) {
+    if (gdma_new_link_list(&lc, &s_link) != ESP_OK) {
+        s_link = NULL;
         return false;
     }
     static gdma_buffer_mount_config_t mc[SN_DESC];
@@ -784,14 +862,29 @@ static bool sn_cam_open(void)
         };
     }
     if (gdma_link_mount_buffers(s_link, 0, mc, SN_DESC, NULL) != ESP_OK) {
+        sn_undo_link(NULL);
         return false;
     }
     s_item0 = (intptr_t)gdma_link_get_item_addr(s_link, 0);
     s_item_step = (intptr_t)gdma_link_get_item_addr(s_link, 1) - s_item0;
-    gdma_rx_event_callbacks_t cb = {.on_recv_eof = sn_eof_cb};
-    if (gdma_register_rx_event_callbacks(s_dma, &cb, NULL) != ESP_OK) {
-        return false;
-    }
+    return true;
+}
+
+static void sn_undo_pclk(void *c)
+{
+    (void)c;
+    ledc_stop(LEDC_LOW_SPEED_MODE, SN_PCLK_CHANNEL, 0);
+    const ledc_channel_config_t lch = {
+        .speed_mode = LEDC_LOW_SPEED_MODE, .channel = SN_PCLK_CHANNEL, .deconfigure = true,
+    };
+    ledc_channel_config(&lch); /* errors ignored: not configured = nothing to release */
+    ledc_timer_pause(LEDC_LOW_SPEED_MODE, SN_PCLK_TIMER);
+    const ledc_timer_config_t lt = {.speed_mode = LEDC_LOW_SPEED_MODE, .timer_num = SN_PCLK_TIMER, .deconfigure = true};
+    ledc_timer_config(&lt);
+}
+static bool sn_step_pclk(void *c)
+{
+    (void)c;
     /* a camera with a 4 MHz pixel clock of its own, 8 data bits, no frames: an EOF every buffer */
     LCD_CAM.lcd_clock.clk_en = 1; /* the module's clock gate (as the LCD drivers set it) */
     LCD_CAM.cam_ctrl.val = 0;
@@ -817,9 +910,31 @@ static bool sn_cam_open(void)
         .timer_sel = SN_PCLK_TIMER,
         .duty = 1, /* 50 % */
     };
-    if (ledc_timer_config(&lt) != ESP_OK || ledc_channel_config(&lch) != ESP_OK) {
+    if (ledc_timer_config(&lt) != ESP_OK) {
         return false;
     }
+    if (ledc_channel_config(&lch) != ESP_OK) {
+        sn_undo_pclk(NULL);
+        return false;
+    }
+    return true;
+}
+
+static void sn_undo_matrix(void *c)
+{
+    (void)c;
+    /* the camera's inputs back to constants (the pads themselves stay as they are) */
+    esp_rom_gpio_connect_in_signal(GPIO_MATRIX_CONST_ZERO_INPUT, CAM_PCLK_IDX, false);
+    esp_rom_gpio_connect_in_signal(GPIO_MATRIX_CONST_ZERO_INPUT, CAM_H_ENABLE_IDX, false);
+    esp_rom_gpio_connect_in_signal(GPIO_MATRIX_CONST_ZERO_INPUT, CAM_H_SYNC_IDX, false);
+    esp_rom_gpio_connect_in_signal(GPIO_MATRIX_CONST_ZERO_INPUT, CAM_V_SYNC_IDX, false);
+    for (int k = 0; k < 8; k++) {
+        esp_rom_gpio_connect_in_signal(GPIO_MATRIX_CONST_ZERO_INPUT, CAM_DATA_IN0_IDX + k, false);
+    }
+}
+static bool sn_step_matrix(void *c)
+{
+    (void)c;
     gpio_input_enable(SN_PCLK_GPIO);
     esp_rom_gpio_connect_in_signal(SN_PCLK_GPIO, CAM_PCLK_IDX, false);
     esp_rom_gpio_connect_in_signal(GPIO_MATRIX_CONST_ONE_INPUT, CAM_H_ENABLE_IDX, false);
@@ -835,6 +950,34 @@ static bool sn_cam_open(void)
         esp_rom_gpio_connect_in_signal(GPIO_MATRIX_CONST_ZERO_INPUT, CAM_DATA_IN0_IDX + k, false);
     }
     return true;
+}
+
+/* In order of acquisition; released in reverse. */
+static const dm_step_t sn_steps[] = {
+    {"ring", sn_step_ring, sn_undo_ring},     {"queue", sn_step_queue, sn_undo_queue},
+    {"bus clock", sn_step_clock, sn_undo_clock}, {"dma", sn_step_dma, sn_undo_dma},
+    {"link list", sn_step_link, sn_undo_link}, {"pclk", sn_step_pclk, sn_undo_pclk},
+    {"gpio matrix", sn_step_matrix, sn_undo_matrix},
+};
+#define SN_STEPS (sizeof sn_steps / sizeof sn_steps[0])
+
+/* Releases whatever is held, in reverse order; safe at any time (also when nothing is). */
+static void sn_cam_close(void)
+{
+    dm_steps_undo(sn_steps, SN_STEPS, NULL);
+}
+
+/* false when a step failed (named in the log); everything acquired before it is released again. */
+static bool sn_cam_open(void)
+{
+    sn_cam_close(); /* whatever an earlier try left (nothing, normally) */
+    int failed = dm_steps_run(sn_steps, SN_STEPS, NULL);
+    if (failed >= 0) {
+        char t[64];
+        snprintf(t, sizeof t, "(port sampler: %s failed)", sn_steps[failed].name);
+        bridge_log_text(t);
+    }
+    return failed < 0;
 }
 
 static void sn_cam_start(void)
@@ -877,6 +1020,15 @@ static void sn_pack(const uint8_t *in, uint8_t *out, size_t samples)
     }
 }
 
+/* The sampler's state: STOPPED until it is wanted, RUNNING while it samples, FAILED after its init
+ * failed (no retry by itself: the next sniffer enable / LA arm from the host makes one new attempt). */
+static volatile port_sampler_t s_samp = PORT_SAMPLER_STOPPED;
+
+port_sampler_t port_sampler_state(void)
+{
+    return s_samp;
+}
+
 static void sniff_task(void *arg)
 {
     (void)arg;
@@ -890,10 +1042,20 @@ static void sniff_task(void *arg)
         }
         port_breadcrumb = 0xB0;
         if (!ready) {
-            pk = heap_caps_malloc(SN_BUF, MALLOC_CAP_INTERNAL);
+            if (!pk) {
+                pk = heap_caps_malloc(SN_BUF, MALLOC_CAP_INTERNAL);
+            }
             ready = pk && sn_cam_open();
             if (!ready) {
+                heap_caps_free(pk);
+                pk = NULL;
+                s_samp = PORT_SAMPLER_FAILED;
                 bridge_log_text("(port sampler: no LCD_CAM / GDMA / memory)");
+                xSemaphoreTake(s_la_lock, portMAX_DELAY); /* an armed capture will never start */
+                if (la_busy()) {
+                    s_la.state = DM_LA_IDLE;
+                }
+                xSemaphoreGive(s_la_lock);
                 continue;
             }
         }
@@ -912,6 +1074,7 @@ static void sniff_task(void *arg)
         uint32_t ovf_seen = s_sn_ovf;
         size_t fill = 0, left = 0; /* bytes in pk; packed bytes of `part` not yet in pk */
         s_sn_on = true;
+        s_samp = PORT_SAMPLER_RUNNING;
         held_shown = 0; /* a new start: the lines' state is reported afresh */
         port_breadcrumb = 0xB5;
         while (s_sn_want || la_busy()) {
@@ -989,6 +1152,7 @@ static void sniff_task(void *arg)
         }
         sn_cam_stop();
         s_sn_on = false;
+        s_samp = PORT_SAMPLER_STOPPED;
     }
 }
 
@@ -999,6 +1163,9 @@ static void sniff_enable(bool on)
     }
     s_sn_want = on;
     if (on) {
+        if (s_samp == PORT_SAMPLER_FAILED) {
+            s_samp = PORT_SAMPLER_STOPPED; /* one clean new attempt */
+        }
         xTaskNotifyGive(s_sn_task);
     }
 }
@@ -1164,6 +1331,10 @@ bool port_la_arm(int trigger, size_t bytes)
     if (trigger < 0 || trigger >= DM_LA_TRIGGERS || !s_lock) {
         return false;
     }
+    if (s_samp == PORT_SAMPLER_FAILED) {
+        s_samp = PORT_SAMPLER_STOPPED; /* an error now; the next arm makes one clean new attempt */
+        return false;
+    }
     xSemaphoreTake(s_la_lock, portMAX_DELAY);
     if (!s_la_mem) {
         s_la_mem = heap_caps_malloc(LA_MEM, MALLOC_CAP_SPIRAM);
@@ -1200,6 +1371,7 @@ void port_la_status(port_la_status_t *out)
     out->block = SN_BUF;
     out->cap = (uint32_t)s_la.cap;
     out->seq = s_la_seq;
+    out->sampler = (uint8_t)s_samp;
     xSemaphoreGive(s_la_lock);
 }
 

@@ -32,6 +32,7 @@ void app_main(void)
     ESP_LOGI(TAG, "debug-mate-fw %s (IDF %s), PSRAM %u KB", app->version, app->idf_ver,
              (unsigned)(esp_psram_get_size() / 1024));
 
+    ota_start(); /* first: the health flags of the running image (dm_health) are set by the tasks below */
     settings_init();
     leds_init();
     stream_start();
@@ -43,7 +44,6 @@ void app_main(void)
     dispview_init();
     port_init();
     target_init();
-    ota_start();
     coredump_start();
     usb_init();
     ui_start(input_start()); /* → bridge_start(): UART driver + CDC (needs TinyUSB installed) */

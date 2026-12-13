@@ -435,9 +435,17 @@ works as without it.
 
 ## Updates, crashes and troubleshooting
 
-- **Update:** `dmctl update [--check]` installs the latest release over USB (~11 s, settings kept;
-  a new firmware that fails before the PC sees it rolls back), also the Web UI's Settings →
-  Firmware. A Mate older than v0.3.0 needs one install through the ROM bootloader (README).
+- **Update:** `dmctl update [--check]` installs the latest release over USB (~11 s, settings kept),
+  also the Web UI's Settings → Firmware. A Mate older than v0.3.0 needs one install through the ROM
+  bootloader (README).
+- **A new firmware confirms itself, or rolls back:** after an update the new image boots on
+  probation and is confirmed once it is healthy: the display drew its first frame, the power
+  sampler's loop is running (whatever it measures: a missing INA228, no target or no calibration
+  does not count against the image) and a PC enumerated the Mate over USB. If that has not happened
+  60 s after boot, or the image crashes or resets before it, the Mate goes back to the previous
+  firmware (in the 60 s case it restarts by itself). It needs no PC program running: only the USB
+  enumeration. `dmctl update` waits for the verdict (up to 75 s) and prints `confirmed`, or
+  `rolled back` with the version the Mate runs again.
 - **After a crash:** `dmctl diag` names the reason of the last reset; `dmctl coredump` shows the
   panic reason, the task and its backtrace as functions and source lines (the release's ELF is
   fetched by its SHA, or `--elf` of your build); `-o core.bin` saves the dump for `esp-coredump

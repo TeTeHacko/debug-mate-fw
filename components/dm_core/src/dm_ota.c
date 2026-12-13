@@ -11,9 +11,11 @@ void dm_ota_init(dm_ota_t *o)
 static void restart(dm_ota_t *o)
 {
     uint32_t gen = o->gen + 1, touched = o->touched;
+    uint8_t pending = o->pending; /* about the running image, not the update */
     dm_ota_init(o);
     o->gen = gen;
     o->touched = touched;
+    o->pending = pending;
 }
 
 bool dm_ota_begin(dm_ota_t *o, uint32_t size, uint32_t cap)
@@ -118,7 +120,8 @@ void dm_ota_status_pack(const dm_ota_t *o, uint8_t out[DM_OTA_STATUS_SIZE])
 {
     out[0] = o->state;
     out[1] = o->err;
-    out[2] = out[3] = 0;
+    out[2] = o->pending ? 1 : 0;
+    out[3] = 0;
     uint8_t *p = put_u32(out + 4, o->size);
     p = put_u32(p, o->written);
     put_u32(p, o->esp_err);
