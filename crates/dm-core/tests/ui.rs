@@ -6,7 +6,8 @@ use dm_core::leds::BAUD_COUNT;
 use dm_core::ui::{
     Act, BOARD_VIEW_PINS, CHART_TIMEBASES, Ev, I2cRole, IoType, LA_ZOOMS, MenuItem,
     POWER_VIEW_GRAPH, POWER_VIEW_STATS, Page, PortMode, PortRow, PortView, Row, SETTINGS_VISIBLE,
-    SettingsRow, Ui, boot_page, port_allowed, port_enter, port_normalize, scroll_top,
+    SettingsRow, Ui, boot_page, port_allowed, port_enter, port_keeps_device, port_normalize,
+    scroll_top,
 };
 
 /// Settings: moves to port row `i` (the first rows of the list), enters its value, turns the wheel
@@ -166,6 +167,33 @@ fn port_modes() {
         !port_enter(false, PortMode::Uart, true, PortMode::I2c, &mut role)
             && role == I2cRole::Master,
         "Grove: kept"
+    );
+    // the device role chosen again where it runs: the slave keeps its pins (a transfer in flight
+    // was cut); anything else that ends in the device role (re)starts it
+    let (i2c, dev) = (PortMode::I2c, I2cRole::Device);
+    assert!(
+        port_keeps_device(false, i2c, dev, false, i2c, dev),
+        "XIAO device again: kept"
+    );
+    assert!(
+        port_keeps_device(true, i2c, dev, true, i2c, dev),
+        "Grove device again: kept"
+    );
+    assert!(
+        !port_keeps_device(true, i2c, dev, false, i2c, dev),
+        "Grove → XIAO: restarted"
+    );
+    assert!(
+        !port_keeps_device(false, PortMode::Uart, dev, false, i2c, dev),
+        "from UART: started"
+    );
+    assert!(
+        !port_keeps_device(false, i2c, I2cRole::Sniff, false, i2c, dev),
+        "sniff → device: started"
+    );
+    assert!(
+        !port_keeps_device(false, i2c, dev, false, i2c, I2cRole::Sniff),
+        "device → sniff"
     );
     m = PortMode::Io;
     io = IoType::Output;

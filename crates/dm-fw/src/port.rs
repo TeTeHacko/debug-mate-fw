@@ -27,7 +27,7 @@ use dm_core::i2cdev::{self, Bmp3Calib, Bmp280Calib};
 use dm_core::io::Pulse;
 use dm_core::swi2c::{self, I2cStatus, Pins};
 use dm_core::target::FixedStr;
-use dm_core::ui::{I2cRole, IoType, PortMode, port_enter, port_normalize};
+use dm_core::ui::{I2cRole, IoType, PortMode, port_enter, port_keeps_device, port_normalize};
 use embassy_futures::yield_now;
 use embassy_sync::blocking_mutex::Mutex;
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
@@ -274,7 +274,7 @@ pub fn get() -> (bool, PortMode, IoType, I2cRole) {
 /// Switches the port (C `port_set`): the rules of `dm_core::ui` (arriving in I²C on the XIAO port
 /// starts as the sniffer; what a port does not allow falls back), then the pins.
 pub fn set(grove: bool, mode: PortMode, io: IoType, role: I2cRole) {
-    let (was_grove, was_mode) = (bridge::grove(), with(|s| s.mode));
+    let (was_grove, was_mode, was_role) = (bridge::grove(), with(|s| s.mode), with(|s| s.role));
     let (mut mode, mut io, mut role) = (mode, io, role);
     port_enter(was_grove, was_mode, grove, mode, &mut role);
     port_normalize(grove, &mut mode, &mut io, &mut role);
@@ -292,6 +292,10 @@ pub fn set(grove: bool, mode: PortMode, io: IoType, role: I2cRole) {
     let master = mode == PortMode::I2c && role == I2cRole::Master;
     let sniff = mode == PortMode::I2c && !master;
     let device = mode == PortMode::I2c && role == I2cRole::Device;
+    // the device role chosen again (each `dmctl i2c device …`): the slave keeps its pins and goes
+    // on — reconfiguring them cut a transfer in flight (a STOP inside a byte, see `emu.rs`)
+    let device_kept = crate::emu::running()
+        && port_keeps_device(was_grove, was_mode, was_role, grove, mode, role);
     if !device {
         // the slave lets go of the pins before anything else configures them
         crate::emu::stop_now();
@@ -311,6 +315,7 @@ pub fn set(grove: bool, mode: PortMode, io: IoType, role: I2cRole) {
                     .write(|w| unsafe { w.bits(BIT2) }); // pin 2 stays an input
             }
         }
+        _ if device_kept => {}
         _ => pins_od(false),
     }
     with(|s| {
@@ -331,7 +336,7 @@ pub fn set(grove: bool, mode: PortMode, io: IoType, role: I2cRole) {
     if sniff {
         crate::sniff::enable(true);
     }
-    if device {
+    if device && !device_kept {
         crate::emu::enable(true);
     }
     GEN.fetch_add(1, Ordering::Relaxed);

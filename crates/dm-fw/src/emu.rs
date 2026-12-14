@@ -309,6 +309,47 @@ fn slave_stop() {
     }
 }
 
+/// How long a restart waits for the bus to go idle before it stops the slave anyway.
+const IDLE_WAIT: Duration = Duration::from_millis(100);
+
+/// No transfer to the slave in flight: not addressed (from the address match to the STOP, reads
+/// and writes alike), no address match waiting for the interrupt. Found on HW: `sr.bus_busy` is
+/// the master's only (always 0 here) and `sr.scl_main_state_last` keeps the last state after a
+/// STOP, so neither tells.
+fn slave_idle() -> bool {
+    let r = regs!();
+    !r.sr().read().slave_addressed().bit()
+        && r.int_raw().read().bits() & int_bit::SLAVE_STRETCH == 0
+}
+
+/// Stops the slave between two transfers (a restart: a new kind / address / wiring). Stopped in
+/// the middle of one, it let go of SDA while SCL was high — a STOP inside a byte — and the XIAO
+/// console's TWIM never finished a transfer again until it was disabled (found on HW, the bench's
+/// simulator → probe hand-over: the device switched from the previous part's kind to a BMP280
+/// while the console read the old one). The check and the stop run with interrupts off; a START
+/// right after it meets a slave that is gone before the address byte ends (a NACK, a clean end).
+/// A bus that does not go idle is cut after [`IDLE_WAIT`].
+async fn stop_when_idle() {
+    let end = Instant::now() + IDLE_WAIT;
+    loop {
+        let late = Instant::now() >= end;
+        let (stopped, idle) = critical_section::with(|_| {
+            let idle = slave_idle();
+            if idle || late {
+                slave_stop();
+            }
+            (idle || late, idle)
+        });
+        if stopped {
+            if !idle {
+                crate::bridge::log_text("(i2c device: restarted in the middle of a transfer)");
+            }
+            return;
+        }
+        Timer::after(Duration::from_micros(200)).await;
+    }
+}
+
 // ── the API (port.rs, usb.rs, ui.rs) ──
 
 /// The device role on / off (C `emu_enable`): the task starts / stops the slave.
@@ -465,7 +506,14 @@ pub async fn task(i2c0: I2C0<'static>) -> ! {
             embassy_futures::select::select(WAKE.wait(), Timer::after(Duration::from_millis(100)))
                 .await;
         let want = WANT.load(Ordering::Acquire);
-        if want && (!running() || RESTART.swap(false, Ordering::AcqRel)) {
+        // a start consumes a pending restart too (C clears `s_slave_restart` before each start): a
+        // kind set before the first start is in it already, and a second start a moment later cut
+        // whatever transfer was in flight
+        let restart = RESTART.swap(false, Ordering::AcqRel);
+        if want && (!running() || restart) {
+            if running() {
+                stop_when_idle().await;
+            }
             if EMU.lock(|e| e.borrow().is_none()) {
                 set(kind(), 0, 0, None);
             }

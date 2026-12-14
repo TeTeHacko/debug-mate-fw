@@ -380,6 +380,26 @@ pub fn port_enter(
     false
 }
 
+/// The emulated device chosen again where it already is (same port, I²C, device role — each
+/// `dmctl i2c device …` sets the role before the kind): the running slave keeps its pins and goes
+/// on. Reconfiguring them, or restarting it, cut a transfer in flight. `role` is the role after
+/// [`port_enter`] / [`port_normalize`].
+#[must_use]
+pub fn port_keeps_device(
+    was_grove: bool,
+    was_mode: PortMode,
+    was_role: I2cRole,
+    grove: bool,
+    mode: PortMode,
+    role: I2cRole,
+) -> bool {
+    was_grove == grove
+        && was_mode == PortMode::I2c
+        && was_role == I2cRole::Device
+        && mode == PortMode::I2c
+        && role == I2cRole::Device
+}
+
 /// The next index from `cur` in the direction (`up` = higher) among those below `len` that `ok`
 /// accepts; `cur` when there is none (the ends do not wrap).
 fn walk(up: bool, cur: usize, len: usize, ok: impl Fn(usize) -> bool) -> usize {
