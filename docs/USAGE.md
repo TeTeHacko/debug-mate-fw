@@ -420,13 +420,23 @@ T=$(dmctl lock take --who "claude MeshCore-fw: current of the repeater")  # prin
 dmctl --lock "$T" port i2c …            # every command with the token (or DMCTL_LOCK=$T) renews it
 dmctl --lock "$T" lock release          # done
 dmctl lock run --who "openocd flash" -- openocd …   # or: take, run one command, release
-dmctl lock                              # who holds it, since when, until when
+dmctl lock status                       # who holds it, since when, until when (exit 75: someone else; --json)
+dmctl --wait --wait-timeout 1800 lock take --who "…"   # busy: block until it is free, then take it
 ```
 
 An agent's shell commands do not share variables: keep the token in a file of the session
 (`dmctl lock take … > "$F"`, then `DMCTL_LOCK=$(cat "$F") dmctl …` in each command).
 `dmctl lock run` and `dmctl swd` keep the lease alive while their command runs (an OpenOCD or GDB
 session, a test loop), however long.
+
+**Waiting instead of refusing.** `--wait` (global, before the command; `dmctl lock take|run|check --wait`
+too) blocks while another session holds the Mate and then carries on; `--wait-timeout SEC`
+(`lock … --timeout SEC`) bounds it — after that: "gave up after N s", exit 75. `DMCTL_LOCK_WAIT=SEC`
+(`inf` = for ever) is the same for every command of a session, including `lock run`, `swd`, `display`,
+`tools/flash.sh`, `tools/xiao-console/run.sh` and `tools/bench_test.py`. While it waits, one line on
+stderr says who holds it and since when (again every minute and when the holder changes). The lease is
+polled twice a second — no busy loop, nothing to clean up — and a holder that ended (its process
+gone, or the lease expired) is let go of by the next poll. Write no `sleep` loops around dmctl.
 
 While someone else holds it, every command that changes the Mate or drives the target refuses
 (exit 75, saying who holds it); reading (`status`, `log`, `version`, `diag`, `screenshot`) always

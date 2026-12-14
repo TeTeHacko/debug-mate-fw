@@ -1832,7 +1832,12 @@ def main() -> int:
     token = os.environ.get("DMCTL_LOCK")
     mine = token is not None and (dm.lock_state(lock) or {}).get("token") == token
     try:
-        token = dm.lock_take(lock, "bench_test.py", None, token, os.getpid())
+        # DMCTL_LOCK_WAIT=SECONDS: wait for another session's lease instead of refusing
+        token = dm.lock_waiting(
+            lock,
+            lambda: dm.lock_take(lock, "bench_test.py", None, token, os.getpid()),
+            dm.lock_wait_seconds(argparse.Namespace()),
+        )
     except dm.LockHeld as e:
         print(dm.lock_held_message(e.args[0]), file=sys.stderr)
         return dm.LOCK_EXIT

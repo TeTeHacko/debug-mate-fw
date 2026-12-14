@@ -60,6 +60,7 @@ import http.server
 import importlib.util
 import io as iolib
 import json
+import math
 import os
 import re
 import secrets
@@ -80,7 +81,7 @@ import zipfile
 import zlib
 from collections.abc import Callable
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeVar
 
 import usb.core
 import usb.util
@@ -2387,18 +2388,107 @@ def lock_release(path: Path, token: str | None, force: bool = False) -> dict | N
 
 
 def lock_held_message(st: dict) -> str:
+    """Why a command was refused — or, when it had waited (--wait / DMCTL_LOCK_WAIT), gave up."""
+    wait_s = lock_wait_seconds(argparse.Namespace())
+    if wait_s:
+        return (
+            f"gave up after {wait_s:g} s: the Mate is still in use by {lock_describe(st)} "
+            "(`dmctl lock status` shows it); try again later or ask that session"
+        )
     return (
-        f"the Mate is in use by {lock_describe(st)} — wait for it (`dmctl lock` shows it), ask that "
-        "session, or `dmctl lock release --force` if it is gone"
+        f"the Mate is in use by {lock_describe(st)} — `dmctl --wait …` waits for it "
+        "(`dmctl lock status` shows who), or ask that session; "
+        "`dmctl lock release --force` only if it is gone"
     )
+
+
+_W = TypeVar("_W")
+LOCK_WAIT_ENV = "DMCTL_LOCK_WAIT"
+LOCK_POLL_S = 0.5  # the lease is a JSON file, not a held flock: a short poll of it (cheap, no busy loop)
+LOCK_NOTE_S = 60.0  # while waiting: the holder's line again this often
+
+
+def lock_wait_seconds(args: argparse.Namespace) -> float:
+    """How long to wait for a lease another session holds: 0 = do not (refuse, exit 75). `--wait`
+    alone waits for ever, `--wait --wait-timeout S` (`lock … --wait --timeout S`) S seconds;
+    DMCTL_LOCK_WAIT=S is the same for every command of a session (`inf` = for ever)."""
+    if args.__dict__.get("wait"):
+        t = args.__dict__.get("wait_timeout")
+        return math.inf if t is None else max(0.0, float(t))
+    env = os.environ.get(LOCK_WAIT_ENV, "").strip()
+    try:
+        return max(0.0, float(env)) if env else 0.0
+    except ValueError:
+        sys.exit(f"{LOCK_WAIT_ENV} is a number of seconds (or inf), not {env!r}")
+
+
+def lock_waiting(
+    path: Path,
+    attempt: Callable[[], _W],
+    wait_s: float,
+    sleep: Callable[[float], None] = time.sleep,
+    clock: Callable[[], float] = time.monotonic,
+) -> _W:
+    """`attempt()` (it raises LockHeld while another session holds the Mate), repeated until it
+    works or `wait_s` seconds have passed (then the last LockHeld). One line on stderr says who
+    holds it and since when — when the wait starts, when the holder changes, then every minute.
+    A holder that goes away (its process ended, its lease expired) is noticed by the next poll."""
+    t0 = clock()
+    shown: tuple[str, float] | None = None
+    last = t0
+    while True:
+        try:
+            return attempt()
+        except LockHeld as e:
+            st = e.args[0]
+            left = wait_s - (clock() - t0)
+            if left <= 0:
+                raise
+            key = (st.get("token", ""), st.get("since", 0.0))
+            if shown != key or clock() - last >= LOCK_NOTE_S:
+                shown, last = key, clock()
+                waited = int(clock() - t0)
+                print(
+                    f"waiting for the Mate: held by {lock_describe(st)}"
+                    + (
+                        f" — waited {waited // 60}m{waited % 60:02d}s" if waited else ""
+                    ),
+                    file=sys.stderr,
+                    flush=True,
+                )
+            sleep(min(LOCK_POLL_S, left))
+
+
+def lock_status_main(path: Path, token: str | None, as_json: bool) -> int:
+    """Quick query: free (0), held by this session's token (0) or by someone else (75)."""
+    st = lock_state(path)
+    mine = bool(st) and st is not None and st["token"] == token
+    if as_json:
+        out = None
+        if st:
+            out = {
+                k: st[k] for k in ("who", "since", "until", "pid", "host") if k in st
+            }
+            out["mine"] = mine
+        print(json.dumps({"held": bool(st), "lease": out}))
+    elif st:
+        print(f"held by {lock_describe(st)}" + (" (this session)" if mine else ""))
+    else:
+        print("free")
+    return 0 if not st or mine else LOCK_EXIT
 
 
 def lock_main(args: argparse.Namespace, serial: str) -> int:
     path = lock_path(serial)
     token = args.lock or os.environ.get("DMCTL_LOCK")
+    wait_s = lock_wait_seconds(args)
     try:
+        if args.op in ("status", "who"):
+            return lock_status_main(path, token, args.json)
         if args.op == "take":
-            tok = lock_take(path, args.who, args.ttl, token)
+            tok = lock_waiting(
+                path, lambda: lock_take(path, args.who, args.ttl, token), wait_s
+            )
             st = lock_state(path) or {}
             print(tok)
             print(
@@ -2410,11 +2500,11 @@ def lock_main(args: argparse.Namespace, serial: str) -> int:
             had = lock_release(path, token, args.force)
             print(f"released ({lock_describe(had)})" if had else "it was free")
         elif args.op == "check":
-            lock_guard(path, token)
+            lock_waiting(path, lambda: lock_guard(path, token), wait_s)
         elif args.op == "run":
             if not args.command:
                 sys.exit("usage: dmctl lock run --who TEXT -- COMMAND …")
-            return run_locked(path, args.who, args.ttl, token, args.command)
+            return run_locked(path, args.who, args.ttl, token, args.command, wait_s)
         else:  # show
             now = lock_state(path)
             print(f"held by {lock_describe(now)}" if now else "free")
@@ -2460,12 +2550,22 @@ def child_env(env: os._Environ[str] | dict[str, str]) -> dict[str, str]:
 
 
 def run_locked(
-    path: Path, who: str, ttl_min: float | None, token: str | None, cmd: list[str]
+    path: Path,
+    who: str,
+    ttl_min: float | None,
+    token: str | None,
+    cmd: list[str],
+    wait_s: float | None = None,
 ) -> int:
     """`cmd` under the lease: this session's (token), else one taken for the command only; renewed
-    while it runs. Raises LockHeld when someone else holds it."""
+    while it runs. Raises LockHeld when someone else holds it (after `wait_s` seconds of waiting
+    for it; None = DMCTL_LOCK_WAIT, unset = not at all)."""
     mine = token is not None and (lock_state(path) or {}).get("token") == token
-    tok = lock_take(path, who, ttl_min, token, os.getpid())
+    tok = lock_waiting(
+        path,
+        lambda: lock_take(path, who, ttl_min, token, os.getpid()),
+        lock_wait_seconds(argparse.Namespace()) if wait_s is None else wait_s,
+    )
     ttl = float((lock_state(path) or {}).get("ttl_min", LOCK_TTL_MIN))
     try:
         with lock_heartbeat(path, tok, ttl):
@@ -3376,6 +3476,18 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="TOKEN",
         help="the lease token from `dmctl lock take` (or DMCTL_LOCK): needed while a session holds the Mate",
     )
+    ap.add_argument(
+        "--wait",
+        action="store_true",
+        help=f"while another session holds the Mate: wait for it (stderr says who) instead of refusing "
+        f"(exit 75); {LOCK_WAIT_ENV}=SECONDS does the same for every command",
+    )
+    ap.add_argument(
+        "--wait-timeout",
+        type=float,
+        metavar="SEC",
+        help="with --wait: give up after SEC seconds (exit 75); default: wait for ever",
+    )
     sub = ap.add_subparsers(dest="cmd")
     st = sub.add_parser(
         "status", help="measurement, UART and sampler state (default command)"
@@ -3523,13 +3635,31 @@ def build_parser() -> argparse.ArgumentParser:
     cp.add_argument("shell", choices=("bash", "zsh"))
     lk = sub.add_parser(
         "lock",
-        help="share the Mate between sessions: take / release a lease, check, run a command under it",
+        help="share the Mate between sessions: take / release a lease, status (who holds it), run a command under it",
     )
     lk.add_argument(
         "op",
         nargs="?",
         default="show",
-        choices=("show", "take", "release", "check", "run"),
+        choices=("show", "status", "who", "take", "release", "check", "run"),
+    )
+    # the same options as the global ones (SUPPRESS: the subcommand must not reset them)
+    lk.add_argument(
+        "--wait",
+        action="store_true",
+        default=argparse.SUPPRESS,
+        help="take / run / check: wait while another session holds it (stderr says who)",
+    )
+    lk.add_argument(
+        "--timeout",
+        dest="wait_timeout",
+        type=float,
+        metavar="SEC",
+        default=argparse.SUPPRESS,
+        help="with --wait: give up after SEC seconds (exit 75); default: wait for ever",
+    )
+    lk.add_argument(
+        "--json", action="store_true", help="status: the lease as JSON ({held, lease})"
     )
     lk.add_argument(
         "--who",
@@ -3963,13 +4093,18 @@ def main() -> int:
     if cmd == "completion":
         print(completion_script(ap, args.shell), end="")
         return 0
+    wait_s = lock_wait_seconds(args)
+    if wait_s:  # one setting for everything below (swd, display, `lock run`) and what they start
+        os.environ[LOCK_WAIT_ENV] = str(wait_s)
     if cmd == "lock":
         return lock_main(args, lock_serial(args))
     if not lock_read_only(cmd, args):
+        path, token = (
+            lock_path(lock_serial(args)),
+            args.lock or os.environ.get("DMCTL_LOCK"),
+        )
         try:
-            lock_guard(
-                lock_path(lock_serial(args)), args.lock or os.environ.get("DMCTL_LOCK")
-            )
+            lock_waiting(path, lambda: lock_guard(path, token), wait_s)
         except LockHeld as e:
             print(lock_held_message(e.args[0]), file=sys.stderr)
             return LOCK_EXIT

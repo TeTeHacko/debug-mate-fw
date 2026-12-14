@@ -29,7 +29,7 @@ sniff, test or simulate sensors, a logic analyzer, and updates over USB.
 | leave it on a desk, or upside down | Settings: screen saver (dims when idle), back LEDs (the set and the measured baud rate, UART activity; switchable off), display rotation 180°, corner radius, boot screen | `dmctl saver`, `leds back`, `rotate`, `boot`, `wake`, Web UI | [screen saver and LEDs](docs/USAGE.md#screen-saver-and-the-leds-on-the-back) |
 | use it from a browser / terminal | — | `dmctl web` (localhost:8080), `dmctl tui` | [getting around](docs/USAGE.md#getting-around) |
 | update it (also its bootloader and partition table), inspect a crash | — | `dmctl update [--bootloader]`, `dmctl coredump` | [updates, crashes](docs/USAGE.md#updates-crashes-and-troubleshooting) |
-| share it between agents / scripts | — | `dmctl lock take --who …`, `--lock T`, `lock release` | [sharing](docs/USAGE.md#sharing-the-mate-between-sessions) |
+| share it between agents / scripts | — | `dmctl lock take --who …`, `--lock T`, `--wait`, `lock status`, `lock release` | [sharing](docs/USAGE.md#sharing-the-mate-between-sessions) |
 
 Every `dmctl` command: [`docs/CLI.md`](docs/CLI.md). For coding agents (Claude Code, opencode):
 [`skills/debug-mate/SKILL.md`](skills/debug-mate/SKILL.md), installed with `tools/install-agent.sh`.
