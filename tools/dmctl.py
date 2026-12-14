@@ -84,6 +84,9 @@ from typing import Any
 import usb.core
 import usb.util
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import dmbootarea as ba  # the boot area checks, shared with bootarea_rom.py and the bench
+
 # Espressif's VID with the PID allocated to this firmware; older builds used TinyUSB's default
 # 0x4001 and are still found (to update them), always together with the "Debug Mate" product name.
 VID, PID = 0x303A, 0x8440
@@ -193,7 +196,24 @@ OTA_ERRORS = (
     "an image of another firmware",
     "cannot switch the boot partition",
     "data arrived when the Mate was not ready for it",
+    "the same as what is installed (nothing was written)",
+    "not acceptable as a bootloader",
+    "a partition table the rules refuse",
+    "the partition table update needs bootloader generation 2 or newer at 0x0: update the bootloader first",
+    "the boot area does not verify after the retries (do not reset: run the update again, or --via-rom)",
 )
+OTA_E_SAME, OTA_E_BADIMAGE, OTA_E_INCOMPAT, OTA_E_NEEDBL, OTA_E_COMMIT = (
+    8,
+    9,
+    10,
+    11,
+    12,
+)
+OTA_BOOTLOADER, OTA_TABLE = 1, 2  # dm_ota_target_t: the boot area targets
+BOOT_INFO_FMT = (
+    "<IB3x32s32sI16s"  # DM_REQ_OTA wValue 5: dm_bootarea.h DM_BA_INFO_SIZE (92 B)
+)
+BOOT_CUT_KEY = 0xC0DE  # wIndex that enables the cut_at test hook
 # Where releases are published: the public repo (the primary), then its GitHub mirror.
 RELEASE_APIS = (
     "https://git.rfa.cz/api/v1/repos/tth-pub/debug-mate-fw/releases/",
@@ -1149,6 +1169,7 @@ def latest_release() -> dict:
         "url": rel.get("html_url", ""),
         "zip": assets[zname],
         "sums": assets["SHA256SUMS"],
+        "assets": assets,
     }
 
 
@@ -1175,11 +1196,23 @@ def release_image(rel: dict) -> bytes:
     return app_from_zip(data)
 
 
+class OtaError(UpdateError):
+    """The update failed in the Mate: `code` is dm_ota_err_t, `esp_err` its detail (for a refused boot
+    area image the dm_ba_err_t cause: dmbootarea.ERRORS)."""
+
+    def __init__(self, msg: str, code: int = 0, esp_err: int = 0):
+        super().__init__(msg)
+        self.code = code
+        self.esp_err = esp_err
+
+
 def ota_status(dev: usb.core.Device) -> dict:
-    st, err, pending, size, written, esp_err = struct.unpack(
-        "<BBBxIII", bytes(dev.ctrl_transfer(REQ_IN, OTA, 0, 0, 16))
+    st, err, pending, target, size, written, esp_err = struct.unpack(
+        "<BBBBIII", bytes(dev.ctrl_transfer(REQ_IN, OTA, 0, 0, 16))
     )
     return {
+        "target": target,
+        "code": err,
         # the running image awaits its confirmation (dm_health.h); older firmware always sends 0
         "pending": bool(pending),
         "state": OTA_STATES[st] if st < len(OTA_STATES) else str(st),
@@ -1200,8 +1233,15 @@ def ota_wait(
     while True:
         st = call(ota_status)
         if st["state"] == "error":
-            raise UpdateError(
-                f"update failed: {st['error']} (esp_err 0x{st['esp_err']:x})"
+            cause = ""
+            if st["code"] in (OTA_E_BADIMAGE, OTA_E_INCOMPAT) and st["esp_err"] < len(
+                ba.ERRORS
+            ):
+                cause = f" [{ba.ERRORS[st['esp_err']]}]"
+            raise OtaError(
+                f"update failed: {st['error']}{cause} (esp_err 0x{st['esp_err']:x})",
+                st["code"],
+                st["esp_err"],
             )
         if st["state"] in ("ready", "done") and ok(st):
             return st
@@ -1278,12 +1318,36 @@ def ota_send(
     call: Callable[[Callable[[Any], Any]], Any],
     img: bytes,
     progress: Callable[[int, int], None] = lambda done, total: None,
+    target: int = 0,
+    cut_at: int = 0,
 ) -> None:
     """Writes the app image into the Mate's other slot and lets it reboot into it. call(fn) runs
-    fn(dev) (directly, or under the web server's lock: other requests go between the chunks)."""
+    fn(dev) (directly, or under the web server's lock: other requests go between the chunks).
+    target OTA_BOOTLOADER / OTA_TABLE: a boot area update instead (img is the bootloader.bin /
+    partition-table.bin; cut_at 1..3 = the bench's torn-commit hook)."""
     try:
-        call(lambda d: d.ctrl_transfer(REQ_OUT, OTA, 1, 0, struct.pack("<I", len(img))))
+        if target:
+            call(
+                lambda d: d.ctrl_transfer(
+                    REQ_OUT,
+                    OTA,
+                    4,
+                    BOOT_CUT_KEY if cut_at else 0,
+                    struct.pack("<IBxxxI", len(img), target, cut_at),
+                )
+            )
+        else:
+            call(
+                lambda d: d.ctrl_transfer(
+                    REQ_OUT, OTA, 1, 0, struct.pack("<I", len(img))
+                )
+            )
     except usb.core.USBError as e:
+        if target:
+            raise UpdateError(
+                "this firmware cannot update the boot area (older than the support for it): "
+                "`dmctl update` the app first, or use --via-rom"
+            ) from e
         raise UpdateError(
             "this firmware cannot update itself over USB (older than the OTA support): "
             "install the release once as described in README, then `dmctl update` works"
@@ -1392,6 +1456,11 @@ def update(dev: usb.core.Device, args: argparse.Namespace) -> int:
         sys.exit(f"ERROR: {e}")
     if verdict == "confirmed":
         print(f"confirmed: {now} passed its health check (display, sampler, USB)")
+        if not args.source:
+            with contextlib.suppress(*LINK_ERRORS, UpdateError):
+                hint = boot_hint(find(serial), rel)
+                if hint:
+                    print(hint)
         return 0
     if verdict == "rolled back":
         sys.exit(
@@ -1401,6 +1470,487 @@ def update(dev: usb.core.Device, args: argparse.Namespace) -> int:
     sys.exit(
         f"ERROR: {version} is running but not confirmed after {CONFIRM_WAIT_S:g} s "
         "(it will restart into the previous firmware)"
+    )
+
+
+# ── boot area: the bootloader at 0x0 and the partition table at 0x8000 (docs/design/bootloader-ota.md) ──
+
+
+def boot_info(dev: Any) -> dict | None:
+    """DM_REQ_OTA wValue 5: the bootloader's generation / SHA-256 / length and the table's MD5 as the Mate
+    sees them; None from a firmware without it."""
+    try:
+        raw = bytes(
+            dev.ctrl_transfer(REQ_IN, OTA, 5, 0, struct.calcsize(BOOT_INFO_FMT))
+        )
+        gen, flags, idf, sha, length, md5 = struct.unpack(BOOT_INFO_FMT, raw)
+    except (usb.core.USBError, struct.error):
+        return None
+    return {
+        "generation": gen,
+        "dirty": bool(flags & 1),
+        "idf": idf.split(b"\0")[0].decode(errors="replace"),
+        "sha256": sha.hex() if length else "",
+        "length": length,
+        "table_md5": md5,
+        "table": ba.table_kind(md5, ba.known_md5s()),
+    }
+
+
+def boot_text(i: dict) -> str:
+    bl = (
+        f"bootloader generation {i['generation']} (ESP-IDF {i['idf']}, sha256 {i['sha256'][:8]})"
+        if i["length"]
+        else "bootloader not valid"
+    )
+    kind = {
+        "A": "A (no coredump)",
+        "B": "B",
+        "unknown": "unknown",
+        "invalid": "not valid",
+    }[i["table"]]
+    return f"{bl}, partition table {kind}" + (
+        " — the last update did not verify (dirty)" if i["dirty"] else ""
+    )
+
+
+def mate_is_rust(version: str) -> bool:
+    return "-rust" in version
+
+
+def bin_kind(data: bytes) -> str:
+    """ "bootloader" / "table" / "app" / "" for a file: by its first bytes."""
+    if data[:1] == b"\xe9":
+        return (
+            "app"
+            if len(data) > 36 and data[32:36] == bytes.fromhex("3254cdab")
+            else "bootloader"
+        )
+    return "table" if data[:2] == b"\xaa\x50" else ""
+
+
+def boot_files_from_zip(data: bytes) -> tuple[bytes | None, bytes | None]:
+    with zipfile.ZipFile(iolib.BytesIO(data)) as z:
+
+        def pick(suffix: str) -> bytes | None:
+            names = [n for n in z.namelist() if n.endswith(suffix)]
+            return z.read(names[0]) if len(names) == 1 else None
+
+        return pick("bootloader/bootloader.bin"), pick(
+            "partition_table/partition-table.bin"
+        )
+
+
+def sums_of(url: str) -> dict[str, str]:
+    sums: dict[str, str] = {}
+    for line in http_get(url).decode().splitlines():
+        if line.strip():
+            digest, name = line.split(None, 1)
+            sums[name.strip().lstrip("*")] = digest
+    return sums
+
+
+def release_boot_files(rel: dict) -> tuple[bytes | None, bytes | None]:
+    """The release's bootloader.bin and partition-table.bin: its standalone assets
+    (debug-mate-fw-bootloader-<tag>.bin …), else the ones inside its zip (older releases); checked against
+    SHA256SUMS either way."""
+    tag = rel["tag"]
+    assets = rel.get("assets", {})
+    sums = sums_of(rel["sums"])
+    out: list[bytes | None] = []
+    for kind in ("bootloader", "partition-table"):
+        name = f"{PROJECT}-{kind}-{tag}.bin"
+        if name in assets:
+            data = http_get(assets[name])
+            if hashlib.sha256(data).hexdigest() != sums.get(name):
+                raise UpdateError(f"{name}: SHA-256 does not match SHA256SUMS")
+            out.append(data)
+        else:
+            out.append(None)
+    if all(out):
+        return out[0], out[1]
+    zname = rel["zip"].rsplit("/", 1)[1]
+    data = http_get(rel["zip"])
+    if hashlib.sha256(data).hexdigest() != sums.get(zname):
+        raise UpdateError(f"{zname}: SHA-256 does not match SHA256SUMS")
+    zb, zt = boot_files_from_zip(data)
+    return out[0] or zb, out[1] or zt
+
+
+def boot_sources(args: argparse.Namespace) -> tuple[bytes | None, bytes | None, str]:
+    """(bootloader, table, label) from SOURCE (a release zip, or a bootloader.bin / partition-table.bin)
+    or the latest release."""
+    if args.source:
+        data = Path(args.source).read_bytes()
+        if zipfile.is_zipfile(iolib.BytesIO(data)):
+            bl, table = boot_files_from_zip(data)
+        else:
+            kind = bin_kind(data)
+            if kind not in ("bootloader", "table"):
+                raise UpdateError(
+                    f"{args.source}: neither a bootloader nor a partition table image"
+                )
+            bl, table = (data, None) if kind == "bootloader" else (None, data)
+        return bl, table, args.source
+    rel = latest_release()
+    bl, table = release_boot_files(rel)
+    return bl, table, rel["tag"]
+
+
+def boot_plan(
+    info: dict,
+    bl: bytes | None,
+    table: bytes | None,
+    only: str | None,
+    rust: bool,
+    force: bool,
+    label: str = "the source",
+) -> dict:
+    """What `update --bootloader` has to write, from the Mate's boot_info and the new files: {"steps":
+    [("bootloader" | "table", bytes)], "notes": [...]}. The checks are the firmware's (dmbootarea.py,
+    sections 4.2 and 5.1); raises UpdateError for a refusal."""
+    steps: list[tuple[str, bytes]] = []
+    notes: list[str] = []
+    want_bl = only in (None, "bootloader")
+    want_table = only in (None, "table")
+    if want_bl and bl is None and only == "bootloader":
+        raise UpdateError(f"{label} has no bootloader image")
+    if want_table and table is None and only == "table":
+        raise UpdateError(f"{label} has no partition table image")
+    gen_after = info["generation"] if info["length"] else 0
+    if want_bl and bl is not None:
+        if len(bl) < 24:
+            raise UpdateError(f"{label}: not a bootloader image")
+        err, bi = ba.bl_check(bl, bl[2], bl[3], struct.unpack_from("<H", bl, 15)[0])
+        if err != "OK":
+            raise UpdateError(f"{label}: the bootloader is refused: {err}")
+        if info["sha256"] == bi.sha256.hex():
+            notes.append(f"bootloader generation {bi.generation}: already installed")
+        else:
+            if info["length"] and info["generation"] > bi.generation and not force:
+                raise UpdateError(
+                    f"{label} has bootloader generation {bi.generation}, the Mate runs "
+                    f"{info['generation']}: --force to install the older one"
+                )
+            steps.append(("bootloader", bl))
+            gen_after = bi.generation
+    if want_table and table is not None:
+        err, neu = ba.table_parse(table)
+        if err == "OK":
+            err = ba.table_check_host(neu, rust)
+        if err != "OK":
+            raise UpdateError(
+                f"{label}: the partition table is refused: {err} (rule {ba.RULE.get(err, 1)})"
+            )
+        if info["table_md5"] == neu.md5:
+            notes.append("partition table: already installed")
+        else:
+            if gen_after < ba.MIN_GENERATION:
+                raise UpdateError(
+                    "the partition table update needs bootloader generation 2 at 0x0 (the rescue hook): "
+                    "update the bootloader first (without --only table)"
+                )
+            if rust and ba.storage_lost(info["table_md5"], neu):
+                msg = (
+                    "this table update erases `storage`, where the Rust firmware keeps its settings "
+                    "(the C firmware's are in NVS and stay)"
+                )
+                if not force:
+                    raise UpdateError(f"{msg}: --force to go on and lose them")
+                notes.append(f"WARNING: {msg} — they are lost")
+            steps.append(("table", table))
+    return {"steps": steps, "notes": notes}
+
+
+def rom_port_of(serial: str) -> Path:
+    """The ROM download mode's serial port of the Mate with this USB serial (its MAC, without colons)."""
+    mac = ":".join(serial[i : i + 2] for i in range(0, 12, 2)).upper()
+    return Path(
+        f"/dev/serial/by-id/usb-Espressif_USB_JTAG_serial_debug_unit_{mac}-if00"
+    )
+
+
+def wait_path(path: Path, timeout: float) -> bool:
+    end = time.monotonic() + timeout
+    while time.monotonic() < end:
+        if path.exists():
+            return True
+        time.sleep(0.2)
+    return path.exists()
+
+
+def run_rom_writer(
+    port: Path,
+    bl: bytes | None,
+    table: bytes | None,
+    rust: bool,
+    force: bool,
+    backup: Path | None,
+) -> None:
+    """tools/bootarea_rom.py against the ROM's port: the same checks, the torn-write-safe order, a reset."""
+    with tempfile.TemporaryDirectory(prefix="dmctl-boot-") as tmp:
+        cmd = [str(Path(__file__).resolve().with_name("bootarea_rom.py")), str(port)]
+        for flag, data, name in (
+            ("--bootloader", bl, "bootloader.bin"),
+            ("--table", table, "partition-table.bin"),
+        ):
+            if data is not None:
+                (Path(tmp) / name).write_bytes(data)
+                cmd += [flag, str(Path(tmp) / name)]
+        if rust:
+            cmd.append("--need-storage")
+        if force:
+            cmd.append("--force")
+        if backup:
+            cmd += ["--backup", str(backup)]
+        r = subprocess.run(cmd, check=False)
+    if r.returncode:
+        raise UpdateError(
+            "the ROM write failed"
+            if r.returncode == 1
+            else "the ROM write was refused"
+            + (
+                ": the Mate stays in the ROM download mode, run it again"
+                if r.returncode == 1
+                else ""
+            )
+        )
+
+
+def boot_backup_path(serial: str) -> Path:
+    d = (
+        Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local" / "state")
+        / "dmctl"
+    )
+    d.mkdir(parents=True, exist_ok=True)
+    return d / f"bootarea-{serial}-{time.strftime('%Y%m%d-%H%M%S')}.bin"
+
+
+def boot_repair(
+    serial: str,
+    dev: Any | None,
+    bl: bytes | None,
+    table: bytes | None,
+    rust: bool,
+    force: bool,
+) -> None:
+    """Self-repair of a torn boot area update: the Mate is in (or is put into) the ROM download mode and the
+    write is finished from there. A boot-looping chip that shows up as the ROM's port is caught on its
+    first appearance."""
+    port = rom_port_of(serial)
+    if not port.exists() and dev is not None:
+        with contextlib.suppress(usb.core.USBError):
+            dev.ctrl_transfer(REQ_OUT, BOOTLOADER, 0, 0)
+    if not wait_path(port, 25.0):
+        raise UpdateError(
+            "the Mate does not show up in the ROM download mode either: hold BOOT, replug it, then "
+            "`dmctl update --bootloader --via-rom`"
+        )
+    print(f"repairing through the ROM download mode ({port.name}) …")
+    time.sleep(1.0)
+    run_rom_writer(port, bl, table, rust, force, boot_backup_path(serial))
+
+
+def update_bootarea(args: argparse.Namespace) -> int:
+    """`dmctl update --bootloader`: the boot area through the running firmware (or --via-rom)."""
+    try:
+        bl, table, label = boot_sources(args)
+        if args.via_rom:
+            return update_via_rom(args, bl, table)
+        if (
+            args.serial
+            and not find_all(args.serial)
+            and rom_port_of(args.serial.upper().replace(":", "")).exists()
+        ):
+            # no firmware running but the ROM's port is there (a torn update: the bootloader's boot loop, the
+            # rescue hook's download mode): finish the write from the ROM
+            print("the Mate is in the ROM download mode: finishing the update there")
+            args.via_rom = True
+            return update_via_rom(args, bl, table)
+        dev = find(args.serial)
+        serial = dev.serial_number or ""
+        version = bytes(dev.ctrl_transfer(REQ_IN, GET_VERSION, 0, 0, 64)).decode()
+        info = boot_info(dev)
+        if info is None:
+            raise UpdateError(
+                f"{version} cannot update the boot area itself: `dmctl update` the app first "
+                "(a release with this support), or use --via-rom"
+            )
+        rust = mate_is_rust(version)
+        print(f"Mate: {version}: {boot_text(info)}")
+        plan = boot_plan(info, bl, table, args.only, rust, args.force, label)
+        for n in plan["notes"]:
+            print(n)
+        if args.check:
+            print(
+                f"{label}: "
+                + (", ".join(n for n, _ in plan["steps"]) or "nothing")
+                + " to update"
+            )
+            return 10 if plan["steps"] else 0
+        if not plan["steps"]:
+            print("the boot area is up to date")
+            return 0
+        for name, data in plan["steps"]:
+            dev = boot_step(dev, serial, name, data, bl, table, rust, args.force)
+    except (UpdateError, OSError, zipfile.BadZipFile, KeyError) as e:
+        sys.exit(f"ERROR: {e}")
+    print("the boot area is updated")
+    return 0
+
+
+def boot_step(
+    dev: Any,
+    serial: str,
+    name: str,
+    data: bytes,
+    bl: bytes | None,
+    table: bytes | None,
+    rust: bool,
+    force: bool,
+) -> Any:
+    """One target through the firmware; returns the Mate's device handle after its reboot."""
+    target = OTA_BOOTLOADER if name == "bootloader" else OTA_TABLE
+    print(f"updating the {name} ({len(data)} B) …")
+
+    def progress(done: int, total: int) -> None:
+        print(f"\r  {100 * done // total:3d} %", end="", flush=True)
+
+    t0 = time.monotonic()
+    repair = False
+    try:
+        ota_send(lambda fn: fn(dev), data, progress, target)
+        print(f"\r  written and verified in {time.monotonic() - t0:.1f} s, rebooting …")
+        usb.util.dispose_resources(dev)
+        wait_for_mate(serial, 45)
+    except OtaError as e:
+        print()
+        if e.code == OTA_E_SAME:
+            print(f"the {name} is already installed")
+            return dev
+        if e.code != OTA_E_COMMIT:
+            raise
+        print(f"{e} — finishing it over the ROM download mode")
+        repair = True
+    except UpdateError:
+        # no Mate after the reboot: a torn commit leaves the ROM's port (bootloader) or the rescue
+        # hook's download mode (table)
+        print("\nthe Mate did not come back — looking for its ROM download mode")
+        repair = True
+    if repair:
+        boot_repair(
+            serial,
+            dev,
+            data if name == "bootloader" else None,
+            data if name == "table" else None,
+            rust,
+            force,
+        )
+        wait_for_mate(serial, 45)
+    dev = find(serial)
+    info = boot_info(dev)
+    if info is None:
+        raise UpdateError("the Mate is back, but does not report its boot area")
+    ok = (
+        info["sha256"]
+        == ba.bl_check(data, data[2], data[3], struct.unpack_from("<H", data, 15)[0])[
+            1
+        ].sha256.hex()
+        if name == "bootloader"
+        else info["table_md5"] == ba.table_parse(data)[1].md5
+    )
+    if not ok:
+        raise UpdateError(
+            f"the Mate is back, but its {name} is not the new one: {boot_text(info)}"
+        )
+    print(f"the {name} is updated: {boot_text(info)}")
+    return dev
+
+
+def update_via_rom(
+    args: argparse.Namespace, bl: bytes | None, table: bytes | None
+) -> int:
+    """`update --bootloader --via-rom`: the ROM download mode, no firmware support needed (and the repair
+    path). The Mate may be running (it is put into the ROM) or already be there (--port, or its serial)."""
+    devs = find_all(args.serial)
+    serial = args.serial.upper().replace(":", "") if args.serial else ""
+    version = ""
+    dev = None
+    if len(devs) == 1:
+        dev = devs[0]
+        serial = dev.serial_number or serial
+        version = bytes(dev.ctrl_transfer(REQ_IN, GET_VERSION, 0, 0, 64)).decode()
+        info = boot_info(dev)
+        if info:
+            print(f"Mate: {version}: {boot_text(info)}")
+    if args.only == "bootloader":
+        table = None
+    elif args.only == "table":
+        bl = None
+    if args.port:
+        port = Path(args.port)
+    elif serial:
+        port = rom_port_of(serial)
+    else:
+        raise UpdateError(
+            "no Mate running: give its ROM port with --port (/dev/serial/by-id/usb-Espressif_…)"
+        )
+    # unknown firmware (the Mate is already in the ROM): assume Rust, which needs `storage`
+    rust = mate_is_rust(version) if version else True
+    if args.check:
+        raise UpdateError("--check needs the running firmware (without --via-rom)")
+    if not port.exists():
+        if dev is None:
+            raise UpdateError(
+                f"{port} does not exist: replug the Mate (BOOT held) or run it without --via-rom"
+            )
+        print("→ the Mate goes to the ROM download mode …")
+        with contextlib.suppress(usb.core.USBError):
+            dev.ctrl_transfer(REQ_OUT, BOOTLOADER, 0, 0)
+        usb.util.dispose_resources(dev)
+        if not wait_path(port, 30.0):
+            raise UpdateError(
+                f"{port} did not appear: hold BOOT and replug, then run this again"
+            )
+        time.sleep(1.0)
+    run_rom_writer(
+        port, bl, table, rust, args.force, boot_backup_path(serial or "mate")
+    )
+    if serial:
+        now = wait_for_mate(serial, 45)
+        print(f"Mate: {now}")
+        info = boot_info(find(serial))
+        if info:
+            print(boot_text(info))
+    return 0
+
+
+def boot_hint(dev: Any, rel: dict) -> str:
+    """A line for a plain `dmctl update` when the Mate's boot area differs from the release's; "" when it is
+    the same, cannot be told, or the release has no boot area files."""
+    info = boot_info(dev)
+    if info is None:
+        return ""
+    try:
+        bl, table = release_boot_files(rel)
+    except (UpdateError, OSError, zipfile.BadZipFile, KeyError, ValueError):
+        return ""
+    differs = []
+    if (
+        bl
+        and ba.bl_check(bl, bl[2], bl[3], struct.unpack_from("<H", bl, 15)[0])[
+            1
+        ].sha256.hex()
+        != info["sha256"]
+    ):
+        differs.append("bootloader")
+    if table and ba.table_parse(table)[1].md5 != info["table_md5"]:
+        differs.append("partition table")
+    if not differs:
+        return ""
+    return (
+        f"note: the Mate's {' and '.join(differs)} differ from {rel['tag']}'s ({boot_text(info)}): "
+        "`dmctl update --bootloader` brings them up to date (not part of a plain update)"
     )
 
 
@@ -1528,8 +2078,8 @@ def coredump(dev: usb.core.Device, args: argparse.Namespace) -> int:
         sys.exit("ERROR: this firmware does not keep core dumps (older than v0.3.0)")
     if state == "no-partition":
         sys.exit(
-            "no coredump partition: this Mate's partition table predates it — install a release once "
-            "through the ROM bootloader (README, Install a release); USB updates keep the old table"
+            "no coredump partition: this Mate's partition table predates it — `dmctl update --bootloader` "
+            "brings the partition table (and the bootloader) up to date; an app update keeps the old table"
         )
     if state == "none":
         print("no crash stored")
@@ -2964,10 +3514,40 @@ def build_parser() -> argparse.ArgumentParser:
         "--crash-test", action="store_true", help="crash the Mate on purpose first"
     )
     up = sub.add_parser("update", help="firmware update over USB (latest release)")
-    up.add_argument("source", nargs="?", help="a release .zip or an app .bin instead")
+    up.add_argument(
+        "source",
+        nargs="?",
+        help="a release .zip or an app .bin instead (with --bootloader: a release .zip or a "
+        "bootloader.bin / partition-table.bin)",
+    )
     up.add_argument("--check", action="store_true", help="only compare the versions")
     up.add_argument(
-        "--force", action="store_true", help="install even the same version"
+        "--force",
+        action="store_true",
+        help="install even the same version (--bootloader: also an older bootloader, or a table "
+        "update that erases the Rust firmware's settings)",
+    )
+    up.add_argument(
+        "--bootloader",
+        action="store_true",
+        help="update the boot area instead of the app: the 2nd-stage bootloader and the partition table, "
+        "through the running firmware (a plain update never touches them)",
+    )
+    up.add_argument(
+        "--only",
+        choices=("bootloader", "table"),
+        help="with --bootloader: just the bootloader or just the partition table",
+    )
+    up.add_argument(
+        "--via-rom",
+        action="store_true",
+        help="with --bootloader: through the ROM download mode (no firmware support needed; the repair "
+        "path); the Mate may already be in it",
+    )
+    up.add_argument(
+        "--port",
+        help="with --via-rom: the ROM's port (/dev/serial/by-id/usb-Espressif_USB_JTAG_serial_debug_unit_…) "
+        "when no Mate is running",
     )
     bl = sub.add_parser(
         "backlight",
@@ -3316,6 +3896,10 @@ def main() -> int:
         return subprocess.run(
             tui + (["--serial", args.serial] if args.serial else []), check=False
         ).returncode
+    if cmd == "update" and (args.bootloader or args.via_rom or args.only):
+        if not args.bootloader:
+            sys.exit("ERROR: --via-rom and --only are options of --bootloader")
+        return update_bootarea(args)
     dev = find(args.serial)
 
     if cmd == "status":
@@ -3333,6 +3917,9 @@ def main() -> int:
         return coredump(dev, args)
     elif cmd == "version":
         print(bytes(dev.ctrl_transfer(REQ_IN, GET_VERSION, 0, 0, 64)).decode())
+        bi = boot_info(dev)
+        if bi:
+            print(boot_text(bi))
     elif cmd == "diag":
         reason, crumb = struct.unpack(
             "<II", bytes(dev.ctrl_transfer(REQ_IN, DIAG, 0, 0, 8))
@@ -3341,6 +3928,9 @@ def main() -> int:
             STATUS_FMT, bytes(dev.ctrl_transfer(REQ_IN, GET_STATUS, 0, 0, 64))
         )[-1]
         print(diag_text(reason, crumb, up_ms // 1000, time.time()))
+        bi = boot_info(dev)
+        if bi:
+            print(boot_text(bi))
         if coredump_info(dev).get("state") in ("ok", "corrupt"):
             print("a crash core dump is stored: dmctl coredump")
     elif cmd == "io":

@@ -61,7 +61,7 @@ jobs:
           set -euo pipefail
           uvx "ruff@$RUFF_VERSION" check tools tests/tools
           uvx "ruff@$RUFF_VERSION" format --check tools tests/tools
-          for t in tools/dmctl.py tools/dmplot.py tools/dmtui.py tools/dmdisplay.py tools/gen_font_extra.py tools/bench_test.py tools/fwcompare.py; do
+          for t in tools/dmctl.py tools/dmplot.py tools/dmtui.py tools/dmdisplay.py tools/gen_font_extra.py tools/bench_test.py tools/fwcompare.py tools/bootarea_rom.py; do
             uv run --no-project --with-requirements "$t" --with "mypy==$MYPY_VERSION" mypy --ignore-missing-imports "$t"
           done
           # stdlib-only scripts of the private repo (not in the public export)
@@ -93,6 +93,10 @@ jobs:
         run: uv run --no-project --with-requirements tools/bench_test.py python -m unittest discover -v -s tests/tools -p test_bench_console.py
       - name: romreset tests (the delayed watchdog reset out of the ROM)
         run: uv run --no-project --with-requirements tools/romreset.py python -m unittest discover -v -s tests/tools -p test_romreset.py
+      - name: boot area checks (dmbootarea.py over the vectors shared with dm_core's C tests)
+        run: python3 -m unittest discover -v -s tests/tools -p test_bootarea.py
+      - name: bootarea_rom tests (the ROM writer's checks and its commit order on a simulated flash, a cut at every step)
+        run: uv run --no-project --with-requirements tools/bootarea_rom.py python -m unittest discover -v -s tests/tools -p test_bootarea_rom.py
       - name: fwcompare tests (alternating order, statistics, meter parsing, the table)
         run: uv run --no-project --with-requirements tools/fwcompare.py python -m unittest discover -v -s tests/tools -p test_fwcompare.py
 
@@ -116,4 +120,9 @@ jobs:
             tools/build.sh
             ls -l build/debug-mate-fw.bin
             (cd tools/eeprom_dump && idf.py set-target esp32s3 build >/dev/null && ls -l build/eeprom_dump.bin)
-            cd tools/display-sender && idf.py build >/dev/null && ls -l build/display-sender.bin'
+            (cd tools/display-sender && idf.py build >/dev/null && ls -l build/display-sender.bin)
+            # The bootloader must build byte for byte the same anywhere (dmctl update --bootloader
+            # compares hashes): once more from a copy of the tree in another directory.
+            cp -r /w /w2 && rm -rf /w2/build && cd /w2 && tools/build.sh bootloader >/dev/null
+            cmp /w/build/bootloader/bootloader.bin /w2/build/bootloader/bootloader.bin
+            sha256sum /w/build/bootloader/bootloader.bin'

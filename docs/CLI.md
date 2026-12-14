@@ -547,15 +547,28 @@ options:
 ## update
 
 ```
-usage: dmctl update [-h] [--check] [--force] [source]
+usage: dmctl update [-h] [--check] [--force] [--bootloader] [--only {bootloader,table}]
+                    [--via-rom] [--port PORT]
+                    [source]
 
 positional arguments:
-  source      a release .zip or an app .bin instead
+  source                a release .zip or an app .bin instead (with --bootloader: a release .zip
+                        or a bootloader.bin / partition-table.bin)
 
 options:
-  -h, --help  show this help message and exit
-  --check     only compare the versions
-  --force     install even the same version
+  -h, --help            show this help message and exit
+  --check               only compare the versions
+  --force               install even the same version (--bootloader: also an older bootloader, or
+                        a table update that erases the Rust firmware's settings)
+  --bootloader          update the boot area instead of the app: the 2nd-stage bootloader and the
+                        partition table, through the running firmware (a plain update never
+                        touches them)
+  --only {bootloader,table}
+                        with --bootloader: just the bootloader or just the partition table
+  --via-rom             with --bootloader: through the ROM download mode (no firmware support
+                        needed; the repair path); the Mate may already be in it
+  --port PORT           with --via-rom: the ROM's port (/dev/serial/by-id/usb-
+                        Espressif_USB_JTAG_serial_debug_unit_…) when no Mate is running
 ```
 
 ## coredump

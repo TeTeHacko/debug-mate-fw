@@ -16,6 +16,7 @@
 #include "remote.h"
 #include "ina228.h"
 #include "coredump.h"
+#include "bootarea.h"
 #include "ota.h"
 #include "stream.h"
 #include "esp_system.h"
@@ -112,6 +113,16 @@ bool tud_vendor_control_xfer_cb(uint8_t rhport, uint8_t stage, tusb_control_requ
     if (stage == CONTROL_STAGE_DATA && req->bRequest == DM_REQ_OTA && req->bmRequestType_bit.direction == TUSB_DIR_OUT) {
         uint32_t size;
         memcpy(&size, s_buf, 4);
+        if (req->wValue == 4) { /* a boot area update: "<IBxxxI" size, target, cut_at */
+            uint32_t cut_at;
+            memcpy(&cut_at, s_buf + 8, 4);
+            uint8_t target = s_buf[4];
+            if ((target != DM_OTA_T_BOOTLOADER && target != DM_OTA_T_TABLE) || cut_at > 3 ||
+                (cut_at && req->wIndex != 0xC0DE)) { /* the test hook is for the bench only */
+                return false;
+            }
+            return ota_begin_target((dm_ota_target_t)target, size, cut_at);
+        }
         return ota_begin(size);
     }
     if (stage != CONTROL_STAGE_SETUP) {
@@ -264,10 +275,13 @@ bool tud_vendor_control_xfer_cb(uint8_t rhport, uint8_t stage, tusb_control_requ
     }
     case DM_REQ_OTA:
         if (req->bmRequestType_bit.direction == TUSB_DIR_OUT) {
-            if (req->wValue != 1 || req->wLength != 4) {
+            if (!((req->wValue == 1 && req->wLength == 4) || (req->wValue == 4 && req->wLength == 12))) {
                 return false;
             }
-            return tud_control_xfer(rhport, req, s_buf, 4); /* begin(size) in the DATA stage */
+            return tud_control_xfer(rhport, req, s_buf, req->wLength); /* begin(size) in the DATA stage */
+        }
+        if (req->wValue == 5) { /* the boot area: bootloader generation / hash, partition table MD5 */
+            return reply(rhport, req, s_buf, bootarea_info(s_buf));
         }
         if ((req->wValue == 2 && !ota_finish())) {
             return false;

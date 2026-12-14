@@ -53,6 +53,15 @@ Parts (each PASS / FAIL with what it saw; the exit code is the number of failure
   web            dmctl web: /api/status, /api/update, setting the emulated device
   ota            the build (build/debug-mate-fw.bin) over USB twice; a corrupted image and a
                  merged one refused, the Mate still runs
+  bootarea       the boot area update (dmctl update --bootloader, docs/design/bootloader-ota.md): flash
+                 0x0–0x8FFF saved over the ROM first (and put back if the part fails); the same
+                 bootloader refused as "already installed", an alternate valid one (generation + 1)
+                 installed and back; the partition table B → A → B with the C settings (NVS) kept and
+                 `dmctl coredump` telling the layout; a commit cut short (the firmware's cut_at test hook
+                 resets the chip after the first erase / in the middle / before the last write, for both
+                 targets): the Mate comes back as the app or as the ROM's port, never as nothing, and
+                 `dmctl update --bootloader` finishes it without hands; the rescue hook: an erased table →
+                 the ROM download mode within seconds, steady (no boot loop), then restored
   coredump       a crash on purpose: the dump's reason and backtrace (symbolized), then erased
   rollback       (--rollback OLD.zip, a release before the USB update) installed over USB, the
                  Mate reset through the ROM: it goes back (tools/romreset.py)
@@ -1251,6 +1260,373 @@ def t_web(b: Bench, a: argparse.Namespace) -> str:
         srv.server_close()
 
 
+# ── the boot area (bootloader at 0x0, partition table at 0x8000) ──────────
+
+
+def rom_port(b: Bench) -> Path:
+    return dm.rom_port_of((b.dev.serial_number or b.serial or "").upper())
+
+
+def enter_rom(b: Bench) -> Path:
+    """The Mate (running its app) into the ROM download mode: its port."""
+    port = rom_port(b)
+    with contextlib.suppress(*dm.LINK_ERRORS):
+        b.dev.ctrl_transfer(dm.REQ_OUT, dm.BOOTLOADER, 0, 0)
+    check(dm.wait_path(port, 30.0), f"{port.name} did not appear")
+    time.sleep(1.0)
+    return port
+
+
+def rom_tool(port: Path, *argv: str) -> str:
+    """tools/bootarea_rom.py against the ROM's port (it resets the chip when it is done)."""
+    r = subprocess.run(
+        [str(ROOT / "tools/bootarea_rom.py"), str(port), *argv],
+        capture_output=True,
+        text=True,
+        timeout=300,
+        check=False,
+    )
+    check(
+        r.returncode == 0,
+        f"bootarea_rom {' '.join(argv)}: {(r.stdout + r.stderr)[-300:]}",
+    )
+    return r.stdout
+
+
+def save_area(b: Bench) -> Path:
+    """Flash 0x0–0x8FFF over the ROM, before anything is written (the Mate back to its app after)."""
+    path = dm.boot_backup_path((b.dev.serial_number or "mate").upper())
+    port = enter_rom(b)
+    rom_tool(port, "--backup", str(path))
+    b.refind(45)
+    check(
+        path.exists() and path.stat().st_size == 0x9000,
+        "the saved area is not 0x9000 bytes",
+    )
+    return path
+
+
+def restore_area(b: Bench, saved: Path) -> None:
+    """The saved 0x0–0x8FFF put back over the ROM (what was in flash before the part)."""
+    area = saved.read_bytes()
+    n = dm.ba.bl_measure(area[: dm.ba.BL_MAX])
+    tmp = saved.with_suffix(".restore")
+    tmp.mkdir(exist_ok=True)
+    args = ["--force"]
+    if n:
+        (tmp / "bootloader.bin").write_bytes(area[:n])
+        args += ["--bootloader", str(tmp / "bootloader.bin")]
+    err, _t = dm.ba.table_parse(area[0x8000:0x9000])
+    if err == "OK":
+        (tmp / "table.bin").write_bytes(area[0x8000 : 0xC00 + 0x8000])
+        args += ["--table", str(tmp / "table.bin")]
+    port = rom_port(b)
+    if not port.exists():
+        if b.dev is not None:
+            with contextlib.suppress(*dm.LINK_ERRORS):
+                b.dev.ctrl_transfer(dm.REQ_OUT, dm.BOOTLOADER, 0, 0)
+        dm.wait_path(port, 30.0)
+        time.sleep(1.0)
+    rom_tool(port, *args, "--need-storage")
+    b.refind(60)
+
+
+def boot_send(b: Bench, data: bytes, target: int, cut_at: int = 0) -> None:
+    dm.ota_send(lambda fn: fn(b.dev), data, target=target, cut_at=cut_at)
+
+
+def boot_now(b: Bench) -> dict:
+    info = dm.boot_info(b.dev)
+    check(info is not None, "the firmware does not report its boot area")
+    assert info
+    return info
+
+
+def boot_reboot(b: Bench) -> None:
+    b.refind(45, reboot=True)
+
+
+def first_state(b: Bench, timeout: float = 45.0) -> str:
+    """After a cut commit: "app" (the Mate runs) or "rom" (its ROM download mode port), whichever shows
+    up first; "" = nothing on USB. Polls fast: a boot-looping ROM re-enumerates every ~3 s."""
+    serial = (b.dev.serial_number or b.serial or "").upper()
+    port = dm.rom_port_of(serial)
+    end = time.monotonic() + timeout
+    while time.monotonic() < end:
+        with contextlib.suppress(*dm.LINK_ERRORS):
+            if dm.find_all(serial):
+                return "app"
+        if port.exists():
+            return "rom"
+        time.sleep(0.1)
+    return ""
+
+
+def cut_cycle(
+    b: Bench, target: int, new: bytes, only: str, cut: int, label: str
+) -> str:
+    """One interrupted commit: the chip is reset at cut point `cut`, then `dmctl update --bootloader`
+    must finish it without hands. Returns what the Mate showed first."""
+    serial = (b.dev.serial_number or "").upper()
+    try:
+        boot_send(b, new, target, cut_at=cut)
+    except (dm.UpdateError, *dm.LINK_ERRORS):
+        pass  # the chip reset under the status poll
+    state = first_state(b)
+    check(state != "", f"{label}: nothing on USB after the cut")
+    src = Path(dm.boot_backup_path(serial)).with_suffix(".src.bin")
+    src.write_bytes(new)
+    r = subprocess.run(
+        DMCTL
+        + [
+            "--serial",
+            serial,
+            "update",
+            "--bootloader",
+            "--only",
+            only,
+            "--force",
+            str(src),
+        ],
+        capture_output=True,
+        text=True,
+        timeout=300,
+        check=False,
+    )
+    check(
+        r.returncode == 0,
+        f"{label}: dmctl update --bootloader: {(r.stdout + r.stderr)[-300:]}",
+    )
+    b.refind(60)
+    return state
+
+
+def t_bootarea(b: Bench, a: argparse.Namespace) -> str:
+    ba = dm.ba
+    bl = Path(a.boot_bootloader).read_bytes()
+    table = Path(a.boot_table).read_bytes()
+    err, bi = ba.bl_check(bl, bl[2], bl[3], 0)
+    check(err == "OK", f"the build's bootloader does not pass the checks: {err}")
+    terr, tb = ba.table_parse(table)
+    check(terr == "OK", f"the build's table does not pass the checks: {terr}")
+    tab_a = ba.pack_table(ba.LAYOUT_A)[:0xC00]
+    version = b.version()
+    rust = dm.mate_is_rust(version)
+    saved = save_area(b)
+    ok = False
+    notes: list[str] = []
+    try:
+        info = boot_now(b)
+        if (
+            info["generation"] < ba.MIN_GENERATION
+            or info["sha256"] != bi.sha256.hex()
+            or info["table_md5"] != tb.md5
+        ):
+            # the table steps need generation 2 at 0x0 (the rescue hook): the build's boot area over the ROM
+            notes.append(
+                f"installed the build's boot area over the ROM (was: {dm.boot_text(info)})"
+            )
+            port = enter_rom(b)
+            rom_tool(
+                port,
+                "--force",
+                "--need-storage",
+                "--bootloader",
+                a.boot_bootloader,
+                "--table",
+                a.boot_table,
+            )
+            b.refind(60)
+            info = boot_now(b)
+        check(
+            info["sha256"] == bi.sha256.hex() and info["table_md5"] == tb.md5,
+            f"info differs from the build: {dm.boot_text(info)}",
+        )
+
+        # 2. the bootloader: the same image is "already installed", an alternate valid one goes in and back
+        try:
+            boot_send(b, bl, dm.OTA_BOOTLOADER)
+            raise Fail("the installed bootloader was written again")
+        except dm.OtaError as e:
+            check(e.code == dm.OTA_E_SAME, f"same bootloader: {e}")
+        check(
+            boot_now(b)["sha256"] == bi.sha256.hex(), "the bootloader changed on E_SAME"
+        )
+        alt = ba.patch_bootloader(bl, bi.generation + 1)
+        boot_send(b, alt, dm.OTA_BOOTLOADER)
+        boot_reboot(b)
+        info = boot_now(b)
+        check(
+            info["generation"] == bi.generation + 1,
+            f"alternate bootloader: {dm.boot_text(info)}",
+        )
+        boot_send(b, bl, dm.OTA_BOOTLOADER)
+        boot_reboot(b)
+        check(
+            boot_now(b)["sha256"] == bi.sha256.hex(), "back to the build's bootloader"
+        )
+        try:  # refused images
+            bad = bytearray(bl)
+            bad[100] ^= 0x10
+            bad[200] ^= (
+                0x10  # checksum stays, the SHA-256 does not (what the ROM would still boot)
+            )
+            boot_send(b, bytes(bad), dm.OTA_BOOTLOADER)
+            raise Fail("a bootloader with a wrong SHA-256 was accepted")
+        except dm.OtaError as e:
+            check(
+                e.code == dm.OTA_E_BADIMAGE and e.esp_err == ba.ERR["BL_SHA"],
+                f"bad SHA: {e}",
+            )
+        try:
+            boot_send(b, ba.patch_bootloader(bl, 1), dm.OTA_BOOTLOADER)
+            raise Fail("a generation 1 bootloader was accepted")
+        except dm.OtaError as e:
+            check(e.code == dm.OTA_E_BADIMAGE, f"generation 1: {e}")
+
+        # 3. the table B → A → B; the settings in NVS stay, the coredump partition comes and goes
+        backlight = b.dev.ctrl_transfer(dm.REQ_IN, dm.BACKLIGHT, 0, 0, 1)[0]
+        corner = bytes(b.dev.ctrl_transfer(dm.REQ_IN, dm.GET_CORNER, 0, 0, 2))
+        try:
+            boot_send(b, table, dm.OTA_TABLE)
+            raise Fail("the installed table was written again")
+        except dm.OtaError as e:
+            check(e.code == dm.OTA_E_SAME, f"same table: {e}")
+        boot_send(b, tab_a, dm.OTA_TABLE)
+        boot_reboot(b)
+        info = boot_now(b)
+        check(info["table"] == "A", f"table A: {dm.boot_text(info)}")
+        if not rust:
+            check(
+                dm.coredump_info(b.dev).get("state") == "no-partition",
+                "no coredump partition on A",
+            )
+            check(
+                b.dev.ctrl_transfer(dm.REQ_IN, dm.BACKLIGHT, 0, 0, 1)[0] == backlight,
+                "backlight changed",
+            )
+            check(
+                bytes(b.dev.ctrl_transfer(dm.REQ_IN, dm.GET_CORNER, 0, 0, 2)) == corner,
+                "corner radius changed",
+            )
+        boot_send(b, table, dm.OTA_TABLE)
+        boot_reboot(b)
+        info = boot_now(b)
+        check(info["table_md5"] == tb.md5, f"table B again: {dm.boot_text(info)}")
+        if not rust:
+            check(
+                dm.coredump_info(b.dev).get("state") == "none",
+                "coredump partition back, empty",
+            )
+            check(
+                b.dev.ctrl_transfer(dm.REQ_IN, dm.BACKLIGHT, 0, 0, 1)[0] == backlight,
+                "backlight changed",
+            )
+            check(
+                bytes(b.dev.ctrl_transfer(dm.REQ_IN, dm.GET_CORNER, 0, 0, 2)) == corner,
+                "corner radius changed",
+            )
+        moved = ba.pack_table(
+            [
+                *ba.LAYOUT_B[:4],
+                ba.Part(0, 0x11, 0x3C0000, 0x360000, 0, "ota_1"),
+                *ba.LAYOUT_B[5:],
+            ]
+        )[:0xC00]
+        try:
+            boot_send(b, moved, dm.OTA_TABLE)
+            raise Fail("a table that moves ota_1 was accepted")
+        except dm.OtaError as e:
+            check(
+                e.code == dm.OTA_E_INCOMPAT and e.esp_err == ba.ERR["T_FIXED"],
+                f"moved ota_1: {e}",
+            )
+
+        # 4. interrupted commits: bootloader and table, three cut points each
+        shows: list[str] = []
+        for cut, what in (
+            (1, "after the first erase"),
+            (2, "in the middle"),
+            (3, "before the last write"),
+        ):
+            shows.append(
+                cut_cycle(
+                    b,
+                    dm.OTA_BOOTLOADER,
+                    alt,
+                    "bootloader",
+                    cut,
+                    f"bootloader cut {cut} ({what})",
+                )
+            )
+            check(
+                boot_now(b)["generation"] == bi.generation + 1,
+                f"bootloader cut {cut}: the new one is not installed",
+            )
+            boot_send(b, bl, dm.OTA_BOOTLOADER)
+            boot_reboot(b)
+        for cut, what in (
+            (1, "after erasing the partitions"),
+            (2, "after erasing 0x8000"),
+            (3, "before the first entry"),
+        ):
+            shows.append(
+                cut_cycle(
+                    b, dm.OTA_TABLE, tab_a, "table", cut, f"table cut {cut} ({what})"
+                )
+            )
+            check(
+                boot_now(b)["table"] == "A",
+                f"table cut {cut}: the new table is not installed",
+            )
+            boot_send(b, table, dm.OTA_TABLE)
+            boot_reboot(b)
+        check(boot_now(b)["table_md5"] == tb.md5, "table B after the cuts")
+
+        # 5. the rescue hook: the table sector erased over the ROM → the ROM download mode, and it stays
+        port = enter_rom(b)
+        rom_tool(
+            port, "--break-table"
+        )  # erases 0x8000 and resets (the port closed first)
+        t0 = time.monotonic()
+        check(
+            dm.wait_path(port, 10.0),
+            "no ROM download mode after the table was erased: the rescue hook did not fire",
+        )
+        came = time.monotonic() - t0
+        gone = 0
+        end = time.monotonic() + 8
+        while (
+            time.monotonic() < end
+        ):  # a boot loop would re-enumerate every few seconds
+            gone += not port.exists()
+            time.sleep(0.05)
+        check(
+            gone == 0,
+            f"the ROM port vanished {gone} times in 8 s: a boot loop, not the rescue hook",
+        )
+        check(
+            not dm.find_all(b.dev.serial_number),
+            "the app is running with an erased table",
+        )
+        rom_tool(port, "--table", a.boot_table, "--need-storage")
+        b.refind(60)
+        check(
+            boot_now(b)["table_md5"] == tb.md5, "table restored after the rescue test"
+        )
+        ok = True
+    finally:
+        if not ok:
+            with contextlib.suppress(Exception):
+                restore_area(b, saved)
+    kinds = ", ".join(f"{x}" for x in shows)
+    return (
+        f"{version}: bootloader gen {bi.generation} ↔ {bi.generation + 1}, table B ↔ A, "
+        f"6 cut commits repaired (first seen: {kinds}), rescue hook {came:.1f} s"
+        + ("; " + "; ".join(notes) if notes else "")
+    )
+
+
 def t_ota(b: Bench, a: argparse.Namespace) -> str:
     img = Path(a.image).read_bytes()
     _project, version = dm.image_info(img)
@@ -1394,6 +1770,7 @@ PARTS: list[tuple[str, Callable[[Bench, argparse.Namespace], str]]] = [
     ("display", t_display),
     ("display5m", t_display5m),
     ("web", t_web),
+    ("bootarea", t_bootarea),
     ("ota", t_ota),
     ("coredump", t_coredump),
     ("rollback", t_rollback),
@@ -1416,6 +1793,16 @@ def main() -> int:
     )
     ap.add_argument(
         "--rollback", help="rollback: an older release .zip / app .bin (before v0.3.0)"
+    )
+    ap.add_argument(
+        "--boot-bootloader",
+        default=str(ROOT / "build/bootloader/bootloader.bin"),
+        help="bootarea: the build's bootloader.bin",
+    )
+    ap.add_argument(
+        "--boot-table",
+        default=str(ROOT / "build/partition_table/partition-table.bin"),
+        help="bootarea: the build's partition-table.bin",
     )
     ap.add_argument("--soak", type=float, default=0, help="soak: minutes (0 = skip)")
     ap.add_argument("--sniff", type=int, default=60, help="sniff: seconds")

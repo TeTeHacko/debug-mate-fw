@@ -127,6 +127,13 @@ bool dm_port_normalize(bool grove, dm_port_mode_t *mode, dm_io_type_t *io, dm_i2
  * the role changed. */
 bool dm_port_enter(bool was_grove, dm_port_mode_t was_mode, bool grove, dm_port_mode_t mode, dm_i2c_role_t *role);
 
+/* The emulated device chosen again where it already is (same port, I2C, device role — each `dmctl i2c
+ * device …` sets the role before the kind): the running slave keeps its pins and goes on.
+ * Reconfiguring them, or restarting it, cut a transfer in flight. `role` is the role after
+ * dm_port_enter / dm_port_normalize. */
+bool dm_port_keeps_device(bool was_grove, dm_port_mode_t was_mode, dm_i2c_role_t was_role, bool grove,
+                          dm_port_mode_t mode, dm_i2c_role_t role);
+
 /* Actions for the surroundings (HW) that the state machine does not perform itself. */
 typedef enum {
     DM_ACT_NONE = 0,

@@ -451,6 +451,18 @@ works as without it.
   firmware (in the 60 s case it restarts by itself). It needs no PC program running: only the USB
   enumeration. `dmctl update` waits for the verdict (up to 75 s) and prints `confirmed`, or
   `rolled back` with the version the Mate runs again.
+- **Boot area update (bootloader and partition table):** a plain update changes only the app. When
+  `dmctl version` / `dmctl update` say the bootloader or the partition table differ from the release's
+  (a newer bootloader fix, the `coredump` partition of v0.3.0 on a Mate installed from v0.1.0 / v0.2.0),
+  `dmctl update --bootloader [--check] [--only bootloader|table]` brings them up to date through the
+  running firmware: the bootloader first, then the table, each verified after the Mate's reboot.
+  `--via-rom` does it through the ROM download mode instead (a firmware without the support, or a
+  repair); `--force` allows an older bootloader or a table change that erases `storage`, where the
+  **Rust firmware keeps its settings** (the C firmware's are in NVS and stay). A write that is
+  interrupted (a power cut) is finished by `dmctl update --bootloader` again, without hands: the
+  Mate shows up as the ROM's USB port. Only if even that fails: hold BOOT while connecting USB, then
+  `dmctl update --bootloader --via-rom`. Moving `nvs`, `otadata` or the app slots is refused (a ROM
+  install, README).
 - **After a crash:** `dmctl diag` names the reason of the last reset; `dmctl coredump` shows the
   panic reason, the task and its backtrace as functions and source lines (the release's ELF is
   fetched by its SHA, or `--elf` of your build); `-o core.bin` saves the dump for `esp-coredump

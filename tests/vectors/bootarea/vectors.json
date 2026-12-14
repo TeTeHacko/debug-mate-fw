@@ -1,0 +1,1001 @@
+{
+ "ref": {
+  "spi_mode": 2,
+  "spi_speed_size": 63,
+  "chip_rev": 2
+ },
+ "bootloaders": [
+  {
+   "file": "bl_good.bin",
+   "err": "OK",
+   "length": 22368,
+   "generation": 2,
+   "sha256": "01d448f8d21f67ff8b64925b8092f4092e5c25c4994b91920f2e2cd827769f20"
+  },
+  {
+   "file": "bl_gen3.bin",
+   "err": "OK",
+   "length": 22368,
+   "generation": 3,
+   "sha256": "8a6f91ffc465dea8c205a6f29474b08a51ca9a9f73fd904d67cf1a531f4f6fe3"
+  },
+  {
+   "file": "bl_gen1.bin",
+   "err": "BL_GENERATION",
+   "length": 22368,
+   "generation": 1,
+   "sha256": "b6227b277e44e169a24b7451976f5c600f872cef9f8258744730794bc7be12ce"
+  },
+  {
+   "file": "bl_empty.bin",
+   "err": "BL_SIZE"
+  },
+  {
+   "file": "bl_truncated.bin",
+   "err": "BL_SIZE"
+  },
+  {
+   "file": "bl_trailing.bin",
+   "err": "BL_SIZE"
+  },
+  {
+   "file": "bl_too_big.bin",
+   "err": "BL_SIZE"
+  },
+  {
+   "file": "bl_wrong_magic.bin",
+   "err": "BL_MAGIC"
+  },
+  {
+   "file": "bl_wrong_chip.bin",
+   "err": "BL_CHIP"
+  },
+  {
+   "file": "bl_other_rev.bin",
+   "err": "BL_CHIP"
+  },
+  {
+   "file": "bl_flash_mode.bin",
+   "err": "BL_FLASHMODE"
+  },
+  {
+   "file": "bl_flash_size.bin",
+   "err": "BL_FLASHMODE"
+  },
+  {
+   "file": "bl_bad_segment.bin",
+   "err": "BL_SEGMENT",
+   "length": 22368,
+   "generation": 2,
+   "sha256": "8697f8a475041f790cfeac3e1011b41d6a888b98a69b3f0c7a3650cdb557f58f"
+  },
+  {
+   "file": "bl_bad_checksum.bin",
+   "err": "BL_CHECKSUM",
+   "length": 22368,
+   "generation": 2,
+   "sha256": "b9763090a3aec41d0594057f1b111bf57cfa5250c29d823d50e9c94767e3caeb"
+  },
+  {
+   "file": "bl_bad_sha.bin",
+   "err": "BL_SHA",
+   "length": 22368,
+   "generation": 2,
+   "sha256": "6ecfb036ea0394ac4993e48f58cf8ac13ebfb4b404327c684764adcbd6c47518"
+  },
+  {
+   "file": "bl_no_hash.bin",
+   "err": "BL_NOHASH",
+   "length": 22336,
+   "generation": 2,
+   "sha256": "a26a37ab84352b134de1b4fdbbe2f6fe2395b411f883d576ba11b1278cb4d3d9"
+  },
+  {
+   "file": "bl_no_desc.bin",
+   "err": "BL_NODESC",
+   "length": 22368,
+   "generation": 0,
+   "sha256": "d3edb7eb26a22975da641eb1b96cfe0db7621137edb81bbe4baf0f8481e70d11"
+  }
+ ],
+ "tables": [
+  {
+   "file": "table_A.bin",
+   "err": "OK",
+   "n": 6,
+   "md5": "e37bfe74bd792f187a2d833c286d2e4c"
+  },
+  {
+   "file": "table_B.bin",
+   "err": "OK",
+   "n": 7,
+   "md5": "573dd625874937cb8383ffa89e6bda5a"
+  },
+  {
+   "file": "table_B_no_storage.bin",
+   "err": "OK",
+   "n": 6,
+   "md5": "6c6342c28fdcb8a886f906a73611e28e"
+  },
+  {
+   "file": "table_two_coredump.bin",
+   "err": "OK",
+   "n": 8,
+   "md5": "b07299a0a479c6a38ef950e74503750c"
+  },
+  {
+   "file": "table_moved_ota1.bin",
+   "err": "OK",
+   "n": 7,
+   "md5": "85b98aeaafadb67cc4c674775dd175c7"
+  },
+  {
+   "file": "table_nvs_resized.bin",
+   "err": "OK",
+   "n": 7,
+   "md5": "eef166e5496022bb6551132a68cb0bf7"
+  },
+  {
+   "file": "table_otadata_flags.bin",
+   "err": "OK",
+   "n": 7,
+   "md5": "066767a31d67c5078713a949d14524bc"
+  },
+  {
+   "file": "table_overlap.bin",
+   "err": "T_OVERLAP"
+  },
+  {
+   "file": "table_in_staging.bin",
+   "err": "OK",
+   "n": 8,
+   "md5": "f2782d1835c9cc1dcbcd24979176c83a"
+  },
+  {
+   "file": "table_in_boot_area.bin",
+   "err": "OK",
+   "n": 8,
+   "md5": "f528821510558b36c27c3167e6601ed8"
+  },
+  {
+   "file": "table_dup_label.bin",
+   "err": "T_LABEL"
+  },
+  {
+   "file": "table_empty_label.bin",
+   "err": "T_LABEL"
+  },
+  {
+   "file": "table_range.bin",
+   "err": "T_RANGE"
+  },
+  {
+   "file": "table_align.bin",
+   "err": "T_ALIGN"
+  },
+  {
+   "file": "table_app_align.bin",
+   "err": "T_ALIGN"
+  },
+  {
+   "file": "table_no_md5.bin",
+   "err": "T_NOMD5"
+  },
+  {
+   "file": "table_torn_two_entries.bin",
+   "err": "T_NOMD5"
+  },
+  {
+   "file": "table_empty.bin",
+   "err": "T_FORMAT"
+  },
+  {
+   "file": "table_bad_md5.bin",
+   "err": "T_MD5"
+  },
+  {
+   "file": "table_bad_magic.bin",
+   "err": "T_FORMAT"
+  },
+  {
+   "file": "table_after_md5.bin",
+   "err": "T_FORMAT"
+  }
+ ],
+ "compat": [
+  {
+   "cur": "table_B.bin",
+   "new": "table_A.bin",
+   "need_storage": false,
+   "err": "OK",
+   "erase": [
+    [
+     7471104,
+     917504
+    ]
+   ]
+  },
+  {
+   "cur": "table_A.bin",
+   "new": "table_A.bin",
+   "need_storage": false,
+   "err": "OK",
+   "erase": []
+  },
+  {
+   "cur": "table_B.bin",
+   "new": "table_A.bin",
+   "need_storage": true,
+   "err": "OK",
+   "erase": [
+    [
+     7471104,
+     917504
+    ]
+   ]
+  },
+  {
+   "cur": "table_B.bin",
+   "new": "table_B.bin",
+   "need_storage": false,
+   "err": "OK",
+   "erase": []
+  },
+  {
+   "cur": "table_A.bin",
+   "new": "table_B.bin",
+   "need_storage": false,
+   "err": "OK",
+   "erase": [
+    [
+     7471104,
+     786432
+    ],
+    [
+     8257536,
+     131072
+    ]
+   ]
+  },
+  {
+   "cur": "table_B.bin",
+   "new": "table_B.bin",
+   "need_storage": true,
+   "err": "OK",
+   "erase": []
+  },
+  {
+   "cur": "table_B.bin",
+   "new": "table_B_no_storage.bin",
+   "need_storage": false,
+   "err": "OK",
+   "erase": []
+  },
+  {
+   "cur": "table_A.bin",
+   "new": "table_B_no_storage.bin",
+   "need_storage": false,
+   "err": "OK",
+   "erase": [
+    [
+     8257536,
+     131072
+    ]
+   ]
+  },
+  {
+   "cur": "table_B.bin",
+   "new": "table_B_no_storage.bin",
+   "need_storage": true,
+   "err": "T_STORAGE",
+   "erase": []
+  },
+  {
+   "cur": "table_B.bin",
+   "new": "table_two_coredump.bin",
+   "need_storage": false,
+   "err": "T_COREDUMP",
+   "erase": []
+  },
+  {
+   "cur": "table_A.bin",
+   "new": "table_two_coredump.bin",
+   "need_storage": false,
+   "err": "T_COREDUMP",
+   "erase": []
+  },
+  {
+   "cur": "table_B.bin",
+   "new": "table_two_coredump.bin",
+   "need_storage": true,
+   "err": "T_COREDUMP",
+   "erase": []
+  },
+  {
+   "cur": "table_B.bin",
+   "new": "table_moved_ota1.bin",
+   "need_storage": false,
+   "err": "T_FIXED",
+   "erase": []
+  },
+  {
+   "cur": "table_A.bin",
+   "new": "table_moved_ota1.bin",
+   "need_storage": false,
+   "err": "T_FIXED",
+   "erase": []
+  },
+  {
+   "cur": "table_B.bin",
+   "new": "table_moved_ota1.bin",
+   "need_storage": true,
+   "err": "T_FIXED",
+   "erase": []
+  },
+  {
+   "cur": "table_B.bin",
+   "new": "table_nvs_resized.bin",
+   "need_storage": false,
+   "err": "T_FIXED",
+   "erase": []
+  },
+  {
+   "cur": "table_A.bin",
+   "new": "table_nvs_resized.bin",
+   "need_storage": false,
+   "err": "T_FIXED",
+   "erase": []
+  },
+  {
+   "cur": "table_B.bin",
+   "new": "table_nvs_resized.bin",
+   "need_storage": true,
+   "err": "T_FIXED",
+   "erase": []
+  },
+  {
+   "cur": "table_B.bin",
+   "new": "table_otadata_flags.bin",
+   "need_storage": false,
+   "err": "T_FIXED",
+   "erase": []
+  },
+  {
+   "cur": "table_A.bin",
+   "new": "table_otadata_flags.bin",
+   "need_storage": false,
+   "err": "T_FIXED",
+   "erase": []
+  },
+  {
+   "cur": "table_B.bin",
+   "new": "table_otadata_flags.bin",
+   "need_storage": true,
+   "err": "T_FIXED",
+   "erase": []
+  },
+  {
+   "cur": "table_B.bin",
+   "new": "table_in_staging.bin",
+   "need_storage": false,
+   "err": "T_RESERVED",
+   "erase": []
+  },
+  {
+   "cur": "table_A.bin",
+   "new": "table_in_staging.bin",
+   "need_storage": false,
+   "err": "T_RESERVED",
+   "erase": []
+  },
+  {
+   "cur": "table_B.bin",
+   "new": "table_in_staging.bin",
+   "need_storage": true,
+   "err": "T_RESERVED",
+   "erase": []
+  },
+  {
+   "cur": "table_B.bin",
+   "new": "table_in_boot_area.bin",
+   "need_storage": false,
+   "err": "T_RESERVED",
+   "erase": []
+  },
+  {
+   "cur": "table_A.bin",
+   "new": "table_in_boot_area.bin",
+   "need_storage": false,
+   "err": "T_RESERVED",
+   "erase": []
+  },
+  {
+   "cur": "table_B.bin",
+   "new": "table_in_boot_area.bin",
+   "need_storage": true,
+   "err": "T_RESERVED",
+   "erase": []
+  }
+ ],
+ "plans": {
+  "bootloader": [
+   {
+    "length": 22368,
+    "ops": [
+     [
+      "erase",
+      0,
+      0,
+      4096
+     ],
+     [
+      "erase",
+      4096,
+      4096,
+      4096
+     ],
+     [
+      "write",
+      4096,
+      4096,
+      4096
+     ],
+     [
+      "erase",
+      8192,
+      8192,
+      4096
+     ],
+     [
+      "write",
+      8192,
+      8192,
+      4096
+     ],
+     [
+      "erase",
+      12288,
+      12288,
+      4096
+     ],
+     [
+      "write",
+      12288,
+      12288,
+      4096
+     ],
+     [
+      "erase",
+      16384,
+      16384,
+      4096
+     ],
+     [
+      "write",
+      16384,
+      16384,
+      4096
+     ],
+     [
+      "erase",
+      20480,
+      20480,
+      4096
+     ],
+     [
+      "write",
+      20480,
+      20480,
+      1888
+     ],
+     [
+      "write",
+      256,
+      256,
+      3840
+     ],
+     [
+      "write",
+      0,
+      0,
+      256
+     ],
+     [
+      "verify",
+      0,
+      0,
+      22368
+     ]
+    ],
+    "restart": 0,
+    "cut": [
+     1,
+     6,
+     12
+    ]
+   },
+   {
+    "length": 28672,
+    "ops": [
+     [
+      "erase",
+      0,
+      0,
+      4096
+     ],
+     [
+      "erase",
+      4096,
+      4096,
+      4096
+     ],
+     [
+      "write",
+      4096,
+      4096,
+      4096
+     ],
+     [
+      "erase",
+      8192,
+      8192,
+      4096
+     ],
+     [
+      "write",
+      8192,
+      8192,
+      4096
+     ],
+     [
+      "erase",
+      12288,
+      12288,
+      4096
+     ],
+     [
+      "write",
+      12288,
+      12288,
+      4096
+     ],
+     [
+      "erase",
+      16384,
+      16384,
+      4096
+     ],
+     [
+      "write",
+      16384,
+      16384,
+      4096
+     ],
+     [
+      "erase",
+      20480,
+      20480,
+      4096
+     ],
+     [
+      "write",
+      20480,
+      20480,
+      4096
+     ],
+     [
+      "erase",
+      24576,
+      24576,
+      4096
+     ],
+     [
+      "write",
+      24576,
+      24576,
+      4096
+     ],
+     [
+      "write",
+      256,
+      256,
+      3840
+     ],
+     [
+      "write",
+      0,
+      0,
+      256
+     ],
+     [
+      "verify",
+      0,
+      0,
+      28672
+     ]
+    ],
+    "restart": 0,
+    "cut": [
+     1,
+     7,
+     14
+    ]
+   },
+   {
+    "length": 32768,
+    "ops": [
+     [
+      "erase",
+      0,
+      0,
+      4096
+     ],
+     [
+      "erase",
+      4096,
+      4096,
+      4096
+     ],
+     [
+      "write",
+      4096,
+      4096,
+      4096
+     ],
+     [
+      "erase",
+      8192,
+      8192,
+      4096
+     ],
+     [
+      "write",
+      8192,
+      8192,
+      4096
+     ],
+     [
+      "erase",
+      12288,
+      12288,
+      4096
+     ],
+     [
+      "write",
+      12288,
+      12288,
+      4096
+     ],
+     [
+      "erase",
+      16384,
+      16384,
+      4096
+     ],
+     [
+      "write",
+      16384,
+      16384,
+      4096
+     ],
+     [
+      "erase",
+      20480,
+      20480,
+      4096
+     ],
+     [
+      "write",
+      20480,
+      20480,
+      4096
+     ],
+     [
+      "erase",
+      24576,
+      24576,
+      4096
+     ],
+     [
+      "write",
+      24576,
+      24576,
+      4096
+     ],
+     [
+      "erase",
+      28672,
+      28672,
+      4096
+     ],
+     [
+      "write",
+      28672,
+      28672,
+      4096
+     ],
+     [
+      "write",
+      256,
+      256,
+      3840
+     ],
+     [
+      "write",
+      0,
+      0,
+      256
+     ],
+     [
+      "verify",
+      0,
+      0,
+      32768
+     ]
+    ],
+    "restart": 0,
+    "cut": [
+     1,
+     8,
+     16
+    ]
+   },
+   {
+    "length": 4096,
+    "ops": [
+     [
+      "erase",
+      0,
+      0,
+      4096
+     ],
+     [
+      "write",
+      256,
+      256,
+      3840
+     ],
+     [
+      "write",
+      0,
+      0,
+      256
+     ],
+     [
+      "verify",
+      0,
+      0,
+      4096
+     ]
+    ],
+    "restart": 0,
+    "cut": [
+     1,
+     1,
+     2
+    ]
+   },
+   {
+    "length": 4608,
+    "ops": [
+     [
+      "erase",
+      0,
+      0,
+      4096
+     ],
+     [
+      "erase",
+      4096,
+      4096,
+      4096
+     ],
+     [
+      "write",
+      4096,
+      4096,
+      512
+     ],
+     [
+      "write",
+      256,
+      256,
+      3840
+     ],
+     [
+      "write",
+      0,
+      0,
+      256
+     ],
+     [
+      "verify",
+      0,
+      0,
+      4608
+     ]
+    ],
+    "restart": 0,
+    "cut": [
+     1,
+     2,
+     4
+    ]
+   },
+   {
+    "length": 768,
+    "ops": [
+     [
+      "erase",
+      0,
+      0,
+      4096
+     ],
+     [
+      "write",
+      256,
+      256,
+      512
+     ],
+     [
+      "write",
+      0,
+      0,
+      256
+     ],
+     [
+      "verify",
+      0,
+      0,
+      768
+     ]
+    ],
+    "restart": 0,
+    "cut": [
+     1,
+     1,
+     2
+    ]
+   }
+  ],
+  "table": [
+   {
+    "erase": [],
+    "ops": [
+     [
+      "erase",
+      32768,
+      0,
+      4096
+     ],
+     [
+      "write",
+      32800,
+      32,
+      4064
+     ],
+     [
+      "write",
+      32768,
+      0,
+      32
+     ],
+     [
+      "verify",
+      32768,
+      0,
+      4096
+     ]
+    ],
+    "restart": 0,
+    "cut": [
+     0,
+     1,
+     2
+    ]
+   },
+   {
+    "erase": [
+     [
+      7471104,
+      786432
+     ],
+     [
+      8257536,
+      131072
+     ]
+    ],
+    "ops": [
+     [
+      "erase",
+      7471104,
+      0,
+      786432
+     ],
+     [
+      "erase",
+      8257536,
+      0,
+      131072
+     ],
+     [
+      "erase",
+      32768,
+      0,
+      4096
+     ],
+     [
+      "write",
+      32800,
+      32,
+      4064
+     ],
+     [
+      "write",
+      32768,
+      0,
+      32
+     ],
+     [
+      "verify",
+      32768,
+      0,
+      4096
+     ]
+    ],
+    "restart": 2,
+    "cut": [
+     2,
+     3,
+     4
+    ]
+   },
+   {
+    "erase": [
+     [
+      7471104,
+      917504
+     ]
+    ],
+    "ops": [
+     [
+      "erase",
+      7471104,
+      0,
+      917504
+     ],
+     [
+      "erase",
+      32768,
+      0,
+      4096
+     ],
+     [
+      "write",
+      32800,
+      32,
+      4064
+     ],
+     [
+      "write",
+      32768,
+      0,
+      32
+     ],
+     [
+      "verify",
+      32768,
+      0,
+      4096
+     ]
+    ],
+    "restart": 1,
+    "cut": [
+     1,
+     2,
+     3
+    ]
+   }
+  ]
+ }
+}

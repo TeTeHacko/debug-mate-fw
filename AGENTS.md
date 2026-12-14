@@ -82,6 +82,10 @@ firmware, see its header). Test sender of the display protocol (`docs/DISPLAY.md
 `tools/display-sender/` for a XIAO ESP32-S3 (`run.sh PORT` builds and flashes it over the XIAO's own USB). After OpenOCD the nRF52 debug interface stays powered (~+1 mA, System OFF only
 emulated) — `tools/xiao-console/run.sh` powers it down.
 
+The release procedure (bench, assets, the boot area and its bootloader generation, the Rust pre-release): `docs/RELEASING.md`.
+The boot area (bootloader + partition table) is updated through the firmware with `dmctl update --bootloader`
+(`docs/design/bootloader-ota.md`); the bench part `bootarea` tests it and is required when it changed.
+
 Before a release: `TARGET_DEVICEID="…" tools/bench_test.py --soak 30 --rollback debug-mate-fw-v0.2.0.zip` on the bench (a release before v0.3.0: later ones confirm themselves after an update, so the rollback part needs an older one)
 (the test XIAO in the socket running the console): every port mode, the simulator, OTA and rollback, a soak.
 **Long soaks (`--soak 30` and more) only before a release** — while developing, verify with the bench and a

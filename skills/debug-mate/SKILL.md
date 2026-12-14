@@ -133,6 +133,7 @@ dmctl la --trigger start --ms 50 --i2c -o cap.vcd    # trigger now|edge|start; V
 
 ```bash
 dmctl update --check; dmctl update   # firmware update over USB from the latest release
+dmctl update --bootloader --check    # does the bootloader / partition table differ from the release's? (drop --check: update them; --via-rom = through the ROM)
 dmctl diag; dmctl coredump           # last reset reason; a crash's backtrace with source lines
 dmctl screenshot screen.png          # what the display shows
 dmctl leds off; dmctl backlight 0    # dark Mate (not saved; the wheel / `leds on` / `backlight N` undo it)
