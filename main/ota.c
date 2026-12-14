@@ -23,6 +23,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "esp_timer.h"
+#include "bootarea.h"
 #include "dm_health.h"
 #include "tusb.h"
 #include "ui.h"
@@ -40,6 +41,12 @@ static uint32_t s_fill; /* bytes of the chunk being received */
 static TaskHandle_t s_task;
 static const esp_partition_t *s_part;
 static esp_ota_handle_t s_handle;
+/* A boot area update (bootarea.h) in place of the app slot: its staging area is erased and receives the chunks. */
+static bool s_boot_active;
+static uint32_t s_cut_at; /* the test hook of the boot area commit (DM_REQ_OTA wValue 4, wIndex 0xC0DE) */
+/* The boot area commit runs for seconds (erasing a partition, the table): the inactivity timeout and the health
+ * restart must not fire in the middle of it. */
+static volatile bool s_committing;
 /* The commands. They are set together with the update's state in one critical section (a begin / finish
  * the task has not taken yet) and carry the update's generation: an abort or a new begin in between makes
  * them stale, and the task drops them. The task notification only wakes it up. */
@@ -98,7 +105,7 @@ static void fail(uint32_t gen, dm_ota_err_t err, esp_err_t e)
 /* Confirms the new image when it is healthy, restarts into the previous one when it is not (60 s). */
 static void check_health(bool *pending)
 {
-    if (!*pending) {
+    if (!*pending || s_committing) {
         return;
     }
     if (tud_mounted()) {
@@ -145,12 +152,14 @@ static void ota_task(void *arg)
         /* Take what is pending, drop what an abort / new begin made stale; BEGIN and FINISH are decided
          * in one critical section with the state, so a command is never missed. */
         taskENTER_CRITICAL(&s_mux);
-        bool expired = dm_ota_expire(&s_o, now_ms()); /* logged below: no logging inside a critical section */
+        bool expired = !s_committing && dm_ota_expire(&s_o, now_ms()); /* logged below: no logging inside a critical section */
         uint32_t gen = s_o.gen;
         bool live = s_o.state == DM_OTA_BUSY || s_o.state == DM_OTA_READY;
         bool begin = s_begin_pending && s_begin_gen == gen && s_o.state == DM_OTA_BUSY;
         bool finish = s_finish_pending && s_finish_gen == gen && s_o.state == DM_OTA_BUSY;
         uint32_t size = s_o.size;
+        dm_ota_target_t target = (dm_ota_target_t)s_o.target;
+        uint32_t cut_at = s_cut_at;
         s_begin_pending = s_finish_pending = false;
         taskEXIT_CRITICAL(&s_mux);
         if (expired) {
@@ -161,15 +170,30 @@ static void ota_task(void *arg)
             esp_ota_abort(s_handle);
             s_handle = 0;
         }
+        if (!live || begin) {
+            s_boot_active = false;
+        }
         if (begin) {
-            s_part = esp_ota_get_next_update_partition(NULL);
-            esp_err_t e = s_part ? esp_ota_begin(s_part, size, &s_handle) : ESP_ERR_NOT_FOUND;
+            esp_err_t e;
+            if (target == DM_OTA_T_APP) {
+                s_part = esp_ota_get_next_update_partition(NULL);
+                e = s_part ? esp_ota_begin(s_part, size, &s_handle) : ESP_ERR_NOT_FOUND;
+                if (e == ESP_OK) {
+                    ESP_LOGI(TAG, "update of %lu B into %s", (unsigned long)size, s_part->label);
+                }
+            } else {
+                e = bootarea_stage_begin(target);
+                s_boot_active = e == ESP_OK;
+                if (e == ESP_OK) {
+                    ESP_LOGI(TAG, "boot area update (%s) of %lu B staged", target == DM_OTA_T_TABLE ? "table" : "bootloader",
+                             (unsigned long)size);
+                }
+            }
             if (e != ESP_OK) {
                 s_handle = 0;
                 fail(gen, DM_OTA_E_BEGIN, e);
                 continue;
             }
-            ESP_LOGI(TAG, "update of %lu B into %s", (unsigned long)size, s_part->label);
             taskENTER_CRITICAL(&s_mux);
             if (s_o.gen == gen) {
                 dm_ota_ready(&s_o);
@@ -177,8 +201,11 @@ static void ota_task(void *arg)
             }
             taskEXIT_CRITICAL(&s_mux);
             if (!alive(gen)) { /* aborted while the slot was erased */
-                esp_ota_abort(s_handle);
+                if (s_handle) {
+                    esp_ota_abort(s_handle);
+                }
                 s_handle = 0;
+                s_boot_active = false;
                 continue;
             }
         }
@@ -187,10 +214,11 @@ static void ota_task(void *arg)
             uint32_t len = s_o.gen == gen ? dm_ota_to_write(&s_o) : 0;
             uint32_t at = s_o.written;
             taskEXIT_CRITICAL(&s_mux);
-            if (!len || !s_handle) {
+            if (!len || !(s_handle || s_boot_active)) {
                 break;
             }
-            esp_err_t e = esp_ota_write(s_handle, s_buf[at / DM_OTA_CHUNK % DM_OTA_BUFFERS], len);
+            const uint8_t *chunk = s_buf[at / DM_OTA_CHUNK % DM_OTA_BUFFERS];
+            esp_err_t e = s_boot_active ? bootarea_stage_write(target, at, chunk, len) : esp_ota_write(s_handle, chunk, len);
             if (e != ESP_OK) {
                 fail(gen, DM_OTA_E_WRITE, e);
                 break;
@@ -201,6 +229,40 @@ static void ota_task(void *arg)
                 dm_ota_touch(&s_o, now_ms());
             }
             taskEXIT_CRITICAL(&s_mux);
+        }
+        if (finish && s_boot_active) {
+            s_boot_active = false;
+            uint32_t detail = 0;
+            s_committing = true;
+            dm_ota_err_t r = bootarea_commit(target, size, (int)cut_at, &detail);
+            s_committing = false;
+            if (r == DM_OTA_OK) {
+                ESP_LOGI(TAG, "boot area updated, rebooting");
+            } else if (r == DM_OTA_E_SAME) {
+                ESP_LOGI(TAG, "boot area already up to date");
+            }
+            if (r == DM_OTA_E_SAME) {
+                taskENTER_CRITICAL(&s_mux);
+                if (s_o.gen == gen) {
+                    dm_ota_fail(&s_o, DM_OTA_E_SAME, 0);
+                }
+                taskEXIT_CRITICAL(&s_mux);
+                continue;
+            }
+            if (r != DM_OTA_OK) {
+                taskENTER_CRITICAL(&s_mux);
+                if (s_o.gen == gen) {
+                    dm_ota_fail(&s_o, r, detail);
+                }
+                taskEXIT_CRITICAL(&s_mux);
+                continue; /* E_COMMIT: stay up, the 1200 bps touch still works */
+            }
+            taskENTER_CRITICAL(&s_mux);
+            dm_ota_done(&s_o);
+            taskEXIT_CRITICAL(&s_mux);
+            ui_settings_flush();
+            vTaskDelay(pdMS_TO_TICKS(1000));
+            usb_restart();
         }
         if (finish && s_handle) {
             esp_err_t e = esp_ota_end(s_handle);
@@ -266,10 +328,16 @@ int ota_percent(void)
 
 bool ota_begin(uint32_t size)
 {
+    return ota_begin_target(DM_OTA_T_APP, size, 0);
+}
+
+bool ota_begin_target(dm_ota_target_t target, uint32_t size, uint32_t cut_at)
+{
     uint32_t cap = slot_size();
     s_fill = 0;
     taskENTER_CRITICAL(&s_mux);
-    bool ok = dm_ota_begin(&s_o, size, cap); /* always: a stale update is replaced */
+    bool ok = dm_ota_begin_target(&s_o, target, size, cap); /* always: a stale update is replaced */
+    s_cut_at = cut_at;
     dm_ota_touch(&s_o, now_ms());
     bool go = ok && s_o.state == DM_OTA_BUSY;
     s_begin_pending = go;

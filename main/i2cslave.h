@@ -24,4 +24,10 @@ typedef struct {
 esp_err_t i2cs_start(int sda, int scl, uint8_t addr, bool pullups, i2cs_write_cb_t on_write,
                      i2cs_read_cb_t on_read, i2cs_done_cb_t on_done, void *arg);
 void i2cs_stop(void);
+/* Stops the slave if no transfer to it is in flight (not addressed, no address match waiting for the
+ * interrupt), or anyway with `force`; true if it was idle. Stopped in the middle of a read, the slave
+ * let go of SDA while SCL was high — a STOP inside a byte — which left the XIAO console's TWIM unable
+ * to finish a transfer again. The check and the release of the pins are one critical section: a
+ * START right after it meets a slave that is gone before the address byte ends (a NACK). */
+bool i2cs_stop_if_idle(bool force);
 void i2cs_get_stats(i2cs_stats_t *st);

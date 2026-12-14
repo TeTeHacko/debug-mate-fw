@@ -28,3 +28,5 @@ debug = 2
 # The USB OTG driver with a control-pipe fix backported from 0.5.0 (vendor/embassy-usb-synopsys-otg/PATCHED.md).
 [patch.crates-io]
 embassy-usb-synopsys-otg = { path = "vendor/embassy-usb-synopsys-otg" }
+# esp-storage with a constant flash size (vendor/esp-storage/PATCHED.md).
+esp-storage = { path = "vendor/esp-storage" }

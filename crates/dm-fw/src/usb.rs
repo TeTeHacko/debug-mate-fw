@@ -551,6 +551,10 @@ impl Handler for Remote {
                 reply(buf, want, &b[..n])
             }
             req::OTA => {
+                if r.value == 5 {
+                    // the boot area: bootloader generation / hash, partition table MD5
+                    return reply(buf, want, &crate::bootarea::info_bytes());
+                }
                 if (r.value == 2 && !ota::finish()) || r.value > 3 {
                     return Some(InResponse::Rejected);
                 }
@@ -639,9 +643,24 @@ impl Handler for Remote {
                 true
             }
             req::OTA => {
-                r.value == 1
-                    && data.len() == 4
-                    && ota::begin(u32::from_le_bytes([data[0], data[1], data[2], data[3]]))
+                let size = data
+                    .first_chunk::<4>()
+                    .map_or(0, |b| u32::from_le_bytes(*b));
+                if r.value == 4 && data.len() == 12 {
+                    // a boot area update: "<IBxxxI" size, target, cut_at (the test hook is for
+                    // the bench only: wIndex 0xC0DE)
+                    let cut = u32::from_le_bytes([data[8], data[9], data[10], data[11]]);
+                    match dm_core::ota::Target::from_wire(data[4]) {
+                        Some(
+                            t @ (dm_core::ota::Target::Bootloader | dm_core::ota::Target::Table),
+                        ) if cut <= 3 && (cut == 0 || r.index == 0xC0DE) => {
+                            ota::begin_target(t, size, cut as u8)
+                        }
+                        _ => false,
+                    }
+                } else {
+                    r.value == 1 && data.len() == 4 && ota::begin(size)
+                }
             }
             _ => false,
         };

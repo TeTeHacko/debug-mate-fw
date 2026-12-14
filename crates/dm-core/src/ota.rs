@@ -9,7 +9,7 @@
 /// Size of one bulk chunk (and of a receive buffer).
 pub const CHUNK: u32 = 4096;
 /// Size of the packed status (`"<BBBBIII"`: state, error, the running image awaits its
-/// confirmation, 0, size, written, `esp_err_t`).
+/// confirmation, target, size, written, `esp_err_t`).
 pub const STATUS_SIZE: usize = 16;
 /// Chunks received but not written yet, at most.
 pub const BUFFERS: u32 = 2;
@@ -55,6 +55,44 @@ pub enum Error {
     Boot = 6,
     /// Data arrived when the Mate was not ready for it.
     Data = 7,
+    /// Boot area target: equal to what is installed, nothing was written (the host counts it as
+    /// success).
+    Same = 8,
+    /// Not acceptable as a bootloader / table (the `esp_err` is the [`crate::bootarea::Cause`]).
+    BadImage = 9,
+    /// A table the rules of `bootarea` refuse (the `esp_err` is the cause).
+    Incompat = 10,
+    /// A table update, but the bootloader at 0x0 is older than generation 2.
+    NeedBl = 11,
+    /// The read-back is still wrong after the retries: the boot area is dirty, no reboot.
+    Commit = 12,
+}
+
+/// What an update replaces (`dm_ota_target_t`); the discriminants are the wire values (status
+/// byte 3; an older firmware reports 0 = the app).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[repr(u8)]
+pub enum Target {
+    /// The other app slot.
+    #[default]
+    App = 0,
+    /// The 2nd-stage bootloader at 0x0 (through the staging area, `bootarea`).
+    Bootloader = 1,
+    /// The partition table at 0x8000 (through the staging area).
+    Table = 2,
+}
+
+impl Target {
+    /// From the wire value; `None` for an unknown one.
+    #[must_use]
+    pub fn from_wire(v: u8) -> Option<Self> {
+        match v {
+            0 => Some(Self::App),
+            1 => Some(Self::Bootloader),
+            2 => Some(Self::Table),
+            _ => None,
+        }
+    }
 }
 
 /// The update state (`dm_ota_t`).
@@ -64,6 +102,8 @@ pub struct Ota {
     pub state: State,
     /// Error code, meaningful in [`State::Error`].
     pub err: Error,
+    /// What the update replaces.
+    pub target: Target,
     /// Image size announced by `begin`.
     pub size: u32,
     /// Bytes in complete chunks received over USB.
@@ -88,9 +128,21 @@ impl Ota {
     /// died mid-update): an update in progress is dropped and the new one starts over. The result
     /// is BUSY, or ERROR/[`Error::Size`] for a bad size (the status tells why).
     pub fn begin(&mut self, size: u32, cap: u32) -> bool {
+        self.begin_target(Target::App, size, cap)
+    }
+
+    /// Port of `dm_ota_begin_target()`: the same for a `target`; the capacity of a boot area
+    /// target is its staging area's (`bootarea::CAP_*`), `cap` is ignored for it.
+    pub fn begin_target(&mut self, target: Target, size: u32, cap: u32) -> bool {
         let touched = self.touched;
         *self = Self::new();
         self.touched = touched;
+        self.target = target;
+        let cap = match target {
+            Target::App => cap,
+            Target::Bootloader => crate::bootarea::CAP_BOOTLOADER,
+            Target::Table => crate::bootarea::CAP_TABLE,
+        };
         self.size = size;
         if size == 0 || size > cap {
             self.fail(Error::Size, 0);
@@ -205,6 +257,7 @@ impl Ota {
         out[8..12].copy_from_slice(&self.written.to_le_bytes());
         out[12..16].copy_from_slice(&self.esp_err.to_le_bytes());
         out[2] = u8::from(unconfirmed);
+        out[3] = self.target as u8;
         out
     }
 }

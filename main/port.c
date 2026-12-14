@@ -1222,6 +1222,16 @@ static void emu_stop(void)
 
 static void emu_start(void)
 {
+    if (s_slave) { /* a restart: between two transfers (i2cs_stop_if_idle), at most 100 ms later */
+        bool idle = false;
+        for (int i = 0; i < 100 && !(idle = i2cs_stop_if_idle(false)); i++) {
+            vTaskDelay(1);
+        }
+        if (!idle) {
+            i2cs_stop_if_idle(true);
+            bridge_log_text("(i2c device: restarted in the middle of a transfer)");
+        }
+    }
     emu_stop();
     portENTER_CRITICAL(&s_emu_mux);
     uint8_t addr = s_emu.addr;
@@ -1491,8 +1501,10 @@ void port_set(bool grove, dm_port_mode_t mode, dm_io_type_t io, dm_i2c_role_t ro
     }
     xSemaphoreTake(s_lock, portMAX_DELAY);
     dm_port_mode_t was_mode = s_mode;
+    dm_i2c_role_t was_role = s_role;
     xSemaphoreGive(s_lock);
-    dm_port_enter(bridge_get_grove(), was_mode, grove, mode, &role); /* XIAO: arrive as the sniffer */
+    bool was_grove = bridge_get_grove();
+    dm_port_enter(was_grove, was_mode, grove, mode, &role); /* XIAO: arrive as the sniffer */
     dm_port_normalize(grove, &mode, &io, &role);
     s_master_pu = !grove && mode == DM_PORT_I2C && role == DM_I2C_MASTER;
     s_mbus = &s_bus; /* the wiring is found again */
@@ -1501,6 +1513,9 @@ void port_set(bool grove, dm_port_mode_t mode, dm_io_type_t io, dm_i2c_role_t ro
     }
     bool sniff = mode == DM_PORT_I2C && role != DM_I2C_MASTER;
     bool device = mode == DM_PORT_I2C && role == DM_I2C_DEVICE;
+    /* the device role chosen again (each `dmctl i2c device …`): the slave keeps its pins and goes on —
+     * reconfiguring them cut a transfer in flight (a STOP inside a byte, see i2cs_stop_if_idle) */
+    bool device_kept = s_slave && dm_port_keeps_device(was_grove, was_mode, was_role, grove, mode, role);
     if (!device && s_slave) {
         /* the emulator's task releases the pins (gpio reset): wait for it before anything else
          * takes them, or it would reset them under the UART / the next mode */
@@ -1524,15 +1539,17 @@ void port_set(bool grove, dm_port_mode_t mode, dm_io_type_t io, dm_i2c_role_t ro
         if (mode == DM_PORT_IO) {
             gpio_set_direction(IO_PIN2, GPIO_MODE_INPUT); /* pin 2 stays an input */
         }
-    } else if (mode != DM_PORT_UART) {
+    } else if (mode != DM_PORT_UART && !device_kept) {
         pins_config(GPIO_MODE_INPUT);
-    } else if (!was_uart) {
+    } else if (mode == DM_PORT_UART && !was_uart) {
         bridge_attach(true);
     }
     if (sniff) {
         sniff_enable(true);
     }
-    emu_enable(device);
+    if (!device_kept) {
+        emu_enable(device);
+    }
     if (mode != s_mode || io != s_io || role != s_role) {
         ESP_LOGI(TAG, "%s %s %s", grove ? "Grove" : "XIAO", dm_port_mode_name[mode],
                  mode == DM_PORT_IO ? dm_io_type_name[io] : mode == DM_PORT_I2C ? dm_i2c_role_name[role] : "");

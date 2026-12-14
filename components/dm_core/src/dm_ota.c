@@ -20,7 +20,18 @@ static void restart(dm_ota_t *o)
 
 bool dm_ota_begin(dm_ota_t *o, uint32_t size, uint32_t cap)
 {
+    return dm_ota_begin_target(o, DM_OTA_T_APP, size, cap);
+}
+
+bool dm_ota_begin_target(dm_ota_t *o, dm_ota_target_t target, uint32_t size, uint32_t cap)
+{
     restart(o);
+    o->target = (uint8_t)target;
+    if (target == DM_OTA_T_BOOTLOADER) {
+        cap = DM_OTA_CAP_BOOTLOADER;
+    } else if (target == DM_OTA_T_TABLE) {
+        cap = DM_OTA_CAP_TABLE;
+    }
     o->size = size;
     if (size == 0 || size > cap) {
         dm_ota_fail(o, DM_OTA_E_SIZE, 0);
@@ -121,7 +132,7 @@ void dm_ota_status_pack(const dm_ota_t *o, uint8_t out[DM_OTA_STATUS_SIZE])
     out[0] = o->state;
     out[1] = o->err;
     out[2] = o->pending ? 1 : 0;
-    out[3] = 0;
+    out[3] = o->target;
     uint8_t *p = put_u32(out + 4, o->size);
     p = put_u32(p, o->written);
     put_u32(p, o->esp_err);

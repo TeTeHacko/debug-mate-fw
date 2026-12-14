@@ -83,7 +83,7 @@ pub mod req {
     pub const PULLUP: u8 = 0x2a;
     /// IN: capture bytes from offset wValue | wIndex \<\< 16, up to wLength (≤ 4096): 4 samples per byte, bit 1 = pin 2, bit 0 = pin 1
     pub const LA_READ: u8 = 0x29;
-    /// firmware update (dm_ota.h): OUT wValue 1 + "\<I" size = begin; IN wValue 0 = status, 2 = finish (STALL until all written), 3 = abort; IN returns the dm_ota status (16 B); the image goes to bulk OUT 0x04 in 4 KB chunks, each after READY
+    /// firmware update (dm_ota.h): OUT wValue 1 + "\<I" size = begin; IN wValue 0 = status, 2 = finish (STALL until all written), 3 = abort; IN returns the dm_ota status (16 B); the image goes to bulk OUT 0x04 in 4 KB chunks, each after READY. Boot area (`bootarea`): OUT wValue 4 + "\<IBxxxI" size, target (1 bootloader, 2 partition table), cut_at (test hook, only with wIndex 0xC0DE) = begin; IN wValue 5 = "\<IB3x32s32sI16s" bootloader generation, flags (bit 0 dirty), IDF version, SHA-256 and length of the bootloader at 0x0 (0 = none), MD5 of the table at 0x8000 (zero = invalid). Older firmware STALLs both; the status byte 3 is the target
     pub const OTA: u8 = 0x2b;
     /// IN: the stored crash core dump's summary (dm_coredump_text); wValue 1 = erase it, 2 with wIndex 0xC0DE = crash test (abort after the answer)
     pub const COREDUMP: u8 = 0x2d;

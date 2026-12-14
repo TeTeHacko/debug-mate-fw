@@ -165,6 +165,13 @@ bool dm_port_enter(bool was_grove, dm_port_mode_t was_mode, bool grove, dm_port_
     return false;
 }
 
+bool dm_port_keeps_device(bool was_grove, dm_port_mode_t was_mode, dm_i2c_role_t was_role, bool grove,
+                          dm_port_mode_t mode, dm_i2c_role_t role)
+{
+    return was_grove == grove && was_mode == DM_PORT_I2C && was_role == DM_I2C_DEVICE && mode == DM_PORT_I2C &&
+           role == DM_I2C_DEVICE;
+}
+
 const char *const dm_port_view_name[DM_PORT_VIEWS] = {"main", "log", "logic", "display"};
 
 bool dm_ui_view_allowed(const dm_ui_t *ui, dm_port_view_t v)

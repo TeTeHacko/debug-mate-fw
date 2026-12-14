@@ -56,3 +56,11 @@ CONFIG_APP_RETRIEVE_LEN_ELF_SHA=16
 # The UART bridge's interrupt runs while the cache is off (flash writes: NVS, OTA) instead of waiting
 # for it — at 5 Mbaud its 128-byte RX FIFO fills in 256 µs
 CONFIG_UART_ISR_IN_IRAM=y
+
+# The 2nd-stage bootloader (bootloader_components/usj_detach): reproducible — no build date in
+# esp_bootloader_desc_t, so "does the Mate's bootloader differ from the release's" is a plain hash
+# compare (dmctl update --bootloader) — and a generation number, bumped BY HAND with every change
+# of the bootloader's sources or config (1 = every release before the rescue hook, 2 = usj_detach +
+# the partition table rescue hook; docs/RELEASING.md). The firmware refuses a bootloader below 2.
+CONFIG_BOOTLOADER_COMPILE_TIME_DATE=n
+CONFIG_BOOTLOADER_PROJECT_VER=2

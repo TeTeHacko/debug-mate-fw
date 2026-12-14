@@ -19,6 +19,8 @@ size_t ota_status(uint8_t out[DM_OTA_STATUS_SIZE]);
 /* 0..100 while an update runs (written of its size), else -1: the menu shows it. */
 int ota_percent(void);
 bool ota_begin(uint32_t size);
+/* A boot area update (dm_ota_target_t BOOTLOADER / TABLE, bootarea.h); cut_at 1..3 = the test hook (DM_REQ_OTA). */
+bool ota_begin_target(dm_ota_target_t target, uint32_t size, uint32_t cut_at);
 void ota_rx(const uint8_t *d, uint32_t n); /* a packet from the stream interface's bulk OUT endpoint */
 bool ota_finish(void);
 void ota_abort(void);

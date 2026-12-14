@@ -7,6 +7,7 @@
 #![no_std]
 
 pub mod appimage;
+pub mod bootarea;
 pub mod bridge;
 pub mod bytering;
 pub mod chart;
@@ -14,6 +15,7 @@ pub mod coredump;
 pub mod current;
 pub mod dark;
 pub mod display;
+pub mod hash;
 pub mod health;
 pub mod i2ccensus;
 pub mod i2cdev;

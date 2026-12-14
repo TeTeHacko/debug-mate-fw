@@ -20,7 +20,17 @@ extern "C" {
 #endif
 
 #define DM_OTA_CHUNK 4096u
-#define DM_OTA_STATUS_SIZE 16 /* "<BBBBIII" state, error, pending, 0, size, written, esp_err_t */
+#define DM_OTA_STATUS_SIZE 16 /* "<BBBBIII" state, error, pending, target, size, written, esp_err_t */
+
+/* What an update replaces. The boot area targets (dm_bootarea.h, docs/design/bootloader-ota.md) go through
+ * the same chunked transfer into a staging area and then a commit; the status says which one it is. */
+typedef enum {
+    DM_OTA_T_APP, /* the other app slot (older firmware always reports this) */
+    DM_OTA_T_BOOTLOADER,
+    DM_OTA_T_TABLE,
+} dm_ota_target_t;
+#define DM_OTA_CAP_BOOTLOADER 0x8000u
+#define DM_OTA_CAP_TABLE 0x1000u
 
 typedef enum {
     DM_OTA_IDLE,  /* nothing in progress */
@@ -39,10 +49,17 @@ typedef enum {
     DM_OTA_E_PROJECT, /* a valid image of another firmware (project name) */
     DM_OTA_E_BOOT,    /* esp_ota_set_boot_partition failed */
     DM_OTA_E_DATA,    /* data arrived when the Mate was not ready for it */
+    /* the boot area targets */
+    DM_OTA_E_SAME,     /* equal to what is installed: nothing was written (the host counts it as success) */
+    DM_OTA_E_BADIMAGE, /* not acceptable as a bootloader / table (esp_err = the dm_ba_err_t cause) */
+    DM_OTA_E_INCOMPAT, /* a table the rules of 5.1 refuse (esp_err = the dm_ba_err_t cause) */
+    DM_OTA_E_NEEDBL,   /* a table update, but the bootloader at 0x0 is older than generation 2 */
+    DM_OTA_E_COMMIT,   /* the read-back is still wrong after the retries: the boot area is dirty, no reboot */
 } dm_ota_err_t;
 
 typedef struct {
     uint8_t state, err;
+    uint8_t target; /* dm_ota_target_t */
     uint32_t size;
     uint32_t received; /* bytes in complete chunks received over USB */
     uint32_t written;  /* bytes written to flash */
@@ -63,6 +80,9 @@ void dm_ota_init(dm_ota_t *o);
 /* A new update of `size` bytes into a slot of `cap` bytes. Always accepted: an update in progress
  * (BUSY, READY, a stale one of a dead host) is dropped and this one starts over. → BUSY (or ERROR). */
 bool dm_ota_begin(dm_ota_t *o, uint32_t size, uint32_t cap);
+/* The same for a target: the capacity is the staging area's (DM_OTA_CAP_*), `cap` is ignored for the boot
+ * area targets. */
+bool dm_ota_begin_target(dm_ota_t *o, dm_ota_target_t target, uint32_t size, uint32_t cap);
 
 /* How many bytes the next chunk to receive has: 0 = not ready for data (not READY, all received,
  * or both buffers full). Its buffer: (received / DM_OTA_CHUNK) % DM_OTA_BUFFERS. */
@@ -82,7 +102,7 @@ void dm_ota_touch(dm_ota_t *o, uint32_t now_ms);  /* progress or a command: rest
 bool dm_ota_expire(dm_ota_t *o, uint32_t now_ms); /* the watchdog: aborts a BUSY / READY update silent for DM_OTA_TIMEOUT_MS */
 
 /* "<BBBBIII": state, error, pending (1 = the running image awaits its confirmation, 0 = confirmed;
- * older firmware sends 0 here), 0, size, written, esp_err. */
+ * older firmware sends 0 here), target (older firmware: 0 = app), size, written, esp_err. */
 void dm_ota_status_pack(const dm_ota_t *o, uint8_t out[DM_OTA_STATUS_SIZE]);
 
 #ifdef __cplusplus

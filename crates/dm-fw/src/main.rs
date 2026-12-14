@@ -5,6 +5,7 @@
 #![no_std]
 #![no_main]
 
+mod bootarea;
 mod bridge;
 mod calib;
 mod cdcring;
@@ -81,7 +82,7 @@ async fn main(spawner: Spawner) -> ! {
     psram::init(p.PSRAM);
     let mut fs = FlashStorage::new(p.FLASH);
     crash::load(&mut fs);
-    ota::load(&mut fs);
+    let ba_bufs = ota::load(&mut fs);
     flash::init(fs);
     spawner.spawn(crash::task().expect("spawned once"));
     spawner.spawn(crash::crash_test_task().expect("spawned once"));
@@ -165,7 +166,7 @@ async fn main(spawner: Spawner) -> ! {
         fast.spawn(bridge::cdc_task(cdc_tx).expect("spawned once"));
         fast
     };
-    spawner.spawn(ota::task(esp_hal::sha::Sha::new(p.SHA)).expect("spawned once"));
+    spawner.spawn(ota::task(esp_hal::sha::Sha::new(p.SHA), ba_bufs).expect("spawned once"));
     spawner.spawn(ota::health_task().expect("spawned once"));
     spawner.spawn(usbwatch::task().expect("spawned once"));
     let uart = bridge::Hw {

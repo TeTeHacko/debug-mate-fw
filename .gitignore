@@ -12,3 +12,4 @@ __pycache__/
 .claude/settings.local.json
 /target/
 .claude/worktrees/
+!tests/vectors/**/*.bin

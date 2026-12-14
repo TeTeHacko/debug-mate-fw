@@ -50,9 +50,14 @@ panic (it resets) or a hang (5 s watchdog) before that makes the bootloader go b
 firmware. Back to C on purpose: `tools/dmctl.py update <C release .zip>` through the Rust OTA, or
 `tools/flash.sh` (1200 bps touch → ROM; BOOT button + USB if nothing answers).
 
-The bootloader is not part of a Rust pre-release (an app image, like every update over USB): a changed
-bootloader reaches a Mate only with the C release's zip flashed over the ROM (`tools/flash.sh`, or
-`esptool` with the zip's `flash_args`) — do that first, then the Rust image is a plain `dmctl update`.
+The boot area (the 2nd-stage bootloader and the partition table) updates through the Rust firmware
+as through the C one: `dmctl update --bootloader` (a plain update never touches it), the same requests
+and status bytes (`crates/dm-core/src/bootarea.rs`, `crates/dm-fw/src/bootarea.rs`, design in
+`docs/design/bootloader-ota.md`). A Rust pre-release carries `debug-mate-fw-bootloader-<tag>.bin` and
+`debug-mate-fw-partition-table-<tag>.bin` built from the same sources as the C release. The Rust firmware
+needs the `storage` partition (the settings): a table without one is refused, and a table that moves or
+resizes it erases the settings (`dmctl` warns first, `--force` accepts). A Mate that does not start goes
+through the ROM (`dmctl update --via-rom`).
 
 Settings: the Rust firmware keeps its own in the `storage` partition and starts with defaults
 once; the C firmware's NVS is left alone.

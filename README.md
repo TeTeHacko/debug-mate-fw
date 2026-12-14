@@ -28,7 +28,7 @@ sniff, test or simulate sensors, a logic analyzer, and updates over USB.
 | show the board's own picture, play with the PC's keys | Port → View → display | `dmctl display`, Web UI ([protocol](docs/DISPLAY.md): COBS frames over the UART) | [display](docs/USAGE.md#the-boards-own-picture-dmctl-display) |
 | leave it on a desk, or upside down | Settings: screen saver (dims when idle), back LEDs (the set and the measured baud rate, UART activity; switchable off), display rotation 180°, corner radius, boot screen | `dmctl saver`, `leds back`, `rotate`, `boot`, `wake`, Web UI | [screen saver and LEDs](docs/USAGE.md#screen-saver-and-the-leds-on-the-back) |
 | use it from a browser / terminal | — | `dmctl web` (localhost:8080), `dmctl tui` | [getting around](docs/USAGE.md#getting-around) |
-| update it, inspect a crash | — | `dmctl update`, `dmctl coredump` | [updates, crashes](docs/USAGE.md#updates-crashes-and-troubleshooting) |
+| update it (also its bootloader and partition table), inspect a crash | — | `dmctl update [--bootloader]`, `dmctl coredump` | [updates, crashes](docs/USAGE.md#updates-crashes-and-troubleshooting) |
 | share it between agents / scripts | — | `dmctl lock take --who …`, `--lock T`, `lock release` | [sharing](docs/USAGE.md#sharing-the-mate-between-sessions) |
 
 Every `dmctl` command: [`docs/CLI.md`](docs/CLI.md). For coding agents (Claude Code, opencode):
@@ -136,7 +136,8 @@ dmctl update debug-mate-fw-<tag>.zip   # or a downloaded release / build/debug-m
 Also the Web UI's Settings → Firmware. It writes the other app slot, verifies it and only then
 reboots into it; the settings stay; a new firmware that resets before the PC sees it rolls back.
 
-The first install, a new partition table (v0.3.0 adds the `coredump` partition) or a Mate that does
+A newer bootloader or partition table (v0.3.0 added the `coredump` partition) is updated on request:
+`dmctl update --bootloader` (a plain update never touches them). The first install or a Mate that does
 not start goes through the ROM bootloader. Every
 [release](https://git.rfa.cz/tth-pub/debug-mate-fw/releases) (also on the [GitHub mirror](https://github.com/TeTeHacko/debug-mate-fw/releases)) carries (with `SHA256SUMS`):
 

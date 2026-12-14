@@ -323,6 +323,20 @@ static void test_port_modes()
     CHECK(!dm_port_enter(false, DM_PORT_I2C, false, DM_PORT_I2C, &role) && role == DM_I2C_MASTER,
           "chosen within I2C on XIAO: kept");
     CHECK(!dm_port_enter(false, DM_PORT_UART, true, DM_PORT_I2C, &role) && role == DM_I2C_MASTER, "Grove: kept");
+    // the device role chosen again where it runs: the slave keeps its pins (a transfer in flight was
+    // cut); anything else that ends in the device role (re)starts it
+    CHECK(dm_port_keeps_device(false, DM_PORT_I2C, DM_I2C_DEVICE, false, DM_PORT_I2C, DM_I2C_DEVICE),
+          "XIAO device again: kept");
+    CHECK(dm_port_keeps_device(true, DM_PORT_I2C, DM_I2C_DEVICE, true, DM_PORT_I2C, DM_I2C_DEVICE),
+          "Grove device again: kept");
+    CHECK(!dm_port_keeps_device(true, DM_PORT_I2C, DM_I2C_DEVICE, false, DM_PORT_I2C, DM_I2C_DEVICE),
+          "Grove → XIAO: restarted");
+    CHECK(!dm_port_keeps_device(false, DM_PORT_UART, DM_I2C_DEVICE, false, DM_PORT_I2C, DM_I2C_DEVICE),
+          "from UART: started");
+    CHECK(!dm_port_keeps_device(false, DM_PORT_I2C, DM_I2C_SNIFF, false, DM_PORT_I2C, DM_I2C_DEVICE),
+          "sniff → device: started");
+    CHECK(!dm_port_keeps_device(false, DM_PORT_I2C, DM_I2C_DEVICE, false, DM_PORT_I2C, DM_I2C_SNIFF),
+          "device → sniff");
     m = DM_PORT_IO, io = DM_IO_OUTPUT;
     CHECK(dm_port_normalize(false, &m, &io, &role) && m == DM_PORT_IO && io == DM_IO_LEVELS, "output on XIAO → levels");
     CHECK(!dm_port_normalize(true, &m, &io, &role), "Grove allows everything");

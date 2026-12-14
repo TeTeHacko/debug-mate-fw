@@ -19,6 +19,8 @@
 #include "esp_intr_alloc.h"
 #include "esp_private/periph_ctrl.h"
 #include "esp_rom_gpio.h"
+#include "freertos/FreeRTOS.h"
+#include "soc/gpio_sig_map.h"
 #include "hal/i2c_ll.h"
 #include "hal/i2c_periph.h"
 
@@ -36,6 +38,7 @@ static uint8_t s_tx[I2CS_MAX];
 static size_t s_txn, s_txpos;
 static bool s_reading;
 static i2cs_stats_t s_stats;
+static portMUX_TYPE s_mux = portMUX_INITIALIZER_UNLOCKED;
 
 #define INTR (I2C_TRANS_COMPLETE_INT_ENA_M | I2C_RXFIFO_WM_INT_ENA_M | I2C_SLAVE_STRETCH_INT_ENA_M)
 
@@ -208,6 +211,27 @@ void i2cs_stop(void)
             i2c_ll_enable_bus_clock(0, false);
         }
     }
+}
+
+bool i2cs_stop_if_idle(bool force)
+{
+    if (s_sda < 0) {
+        return true;
+    }
+    portENTER_CRITICAL(&s_mux);
+    /* `sr.bus_busy` is the master's only and `sr.scl_main_state_last` keeps the last state after a
+     * STOP (found on HW): neither tells */
+    bool idle = !hw->sr.slave_addressed && !hw->int_raw.slave_stretch_int_raw;
+    if (idle || force) {
+        i2c_ll_disable_intr_mask(hw, I2C_LL_INTR_MASK);
+        esp_rom_gpio_connect_out_signal(s_sda, SIG_GPIO_OUT_IDX, false, false); /* level 1: released */
+        esp_rom_gpio_connect_out_signal(s_scl, SIG_GPIO_OUT_IDX, false, false);
+    }
+    portEXIT_CRITICAL(&s_mux);
+    if (idle || force) {
+        i2cs_stop();
+    }
+    return idle;
 }
 
 void i2cs_get_stats(i2cs_stats_t *st)

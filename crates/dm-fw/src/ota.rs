@@ -19,11 +19,11 @@
 //! Code that must keep running (the UART RX interrupt, phase 2) has to live in RAM.
 
 use core::cell::RefCell;
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::{AtomicU8, AtomicU32, Ordering};
 
 use dm_core::appimage::{self, Verifier};
 use dm_core::health::{self, Health, Verdict};
-use dm_core::ota::{self, CHUNK, Ota, State};
+use dm_core::ota::{self, CHUNK, Ota, State, Target};
 use embassy_futures::select::{Either, select};
 use embassy_futures::yield_now;
 use embassy_sync::blocking_mutex::Mutex;
@@ -43,7 +43,7 @@ use core::fmt::Write as _;
 use dm_core::target::FixedStr;
 
 use crate::usb::EpOut;
-use crate::{bridge, flash};
+use crate::{bootarea, bridge, flash};
 
 /// Project name an image must carry (`esp_app_desc_t.project_name`, as the C firmware's).
 pub const PROJECT: &[u8] = b"debug-mate-fw";
@@ -51,6 +51,7 @@ pub const PROJECT: &[u8] = b"debug-mate-fw";
 static STATE: Mutex<CriticalSectionRawMutex, RefCell<Ota>> = Mutex::new(RefCell::new(Ota {
     state: State::Idle,
     err: ota::Error::Ok,
+    target: Target::App,
     size: 0,
     received: 0,
     written: 0,
@@ -60,6 +61,8 @@ static STATE: Mutex<CriticalSectionRawMutex, RefCell<Ota>> = Mutex::new(RefCell:
 /// Size of the app slot, set at start (`begin` refuses larger images).
 static SLOT: Mutex<CriticalSectionRawMutex, RefCell<u32>> = Mutex::new(RefCell::new(0));
 static CMD: Signal<CriticalSectionRawMutex, Cmd> = Signal::new();
+/// The `cut_at` test hook of the update begun (0 = none), see `bootarea`.
+static CUT: AtomicU8 = AtomicU8::new(0);
 /// Updates begun: the receiver drops a partial chunk of an earlier one.
 static GEN: AtomicU32 = AtomicU32::new(0);
 /// The received chunks waiting to be written: chunk `n` in `BUFS[n % BUFFERS]` (`dm_core::ota`
@@ -93,12 +96,19 @@ fn now_ms() -> u32 {
 /// always finds the command that belongs to it (a command signalled after the state change let
 /// the task take the new BUSY for "nothing to do" and wedge in it).
 pub fn begin(size: u32) -> bool {
+    begin_target(Target::App, size, 0)
+}
+
+/// `OTA` OUT, wValue 4: a boot area update (`target` bootloader or table) of `size` bytes, with
+/// the `cut_at` test hook (0 = none).
+pub fn begin_target(target: Target, size: u32, cut: u8) -> bool {
     let cap = SLOT.lock(|s| *s.borrow());
     STATE.lock(|o| {
         let mut o = o.borrow_mut();
-        let ok = o.begin(size, cap);
+        let ok = o.begin_target(target, size, cap);
         o.touch(now_ms());
         if ok && o.state == State::Busy {
+            CUT.store(cut, Ordering::SeqCst);
             GEN.fetch_add(1, Ordering::SeqCst);
             CMD.signal(Cmd::Begin);
         }
@@ -192,6 +202,10 @@ pub async fn health_task() -> ! {
                 .await;
                 bridge::log_text("(ota: the new firmware works: confirmed)");
             }
+            Verdict::Restart(_) if bootarea::committing() => {
+                // a boot area commit is running: a reset in the middle of it is what it survives,
+                // but it must not be caused by the check; the next poll asks again
+            }
             Verdict::Restart(missing) => {
                 let mut line: FixedStr<96> = FixedStr::new();
                 let _ = write!(
@@ -218,6 +232,16 @@ fn fail_gen(g: u32, err: ota::Error) {
         let mut o = o.borrow_mut();
         if matches!(o.state, State::Busy | State::Ready) && GEN.load(Ordering::SeqCst) == g {
             o.fail(err, 0);
+        }
+    });
+}
+
+/// A failure of update `g` with the detail the host reads as `esp_err` (a boot area cause).
+fn fail_gen_detail(g: u32, err: ota::Error, detail: u32) {
+    STATE.lock(|o| {
+        let mut o = o.borrow_mut();
+        if matches!(o.state, State::Busy | State::Ready) && GEN.load(Ordering::SeqCst) == g {
+            o.fail(err, detail);
         }
     });
 }
@@ -289,12 +313,38 @@ const ERASE_STEP: usize = 65536;
 /// synchronously): `begin` compares an update's size with it. It used to be set by [`task`] after
 /// its first flash operation — an update begun before that (right after a boot, the host busy
 /// with other control requests) saw 0 and was refused as too large (found on HW, 3 in 40 OTAs).
-pub fn load(flash: &mut FlashStorage<'static>) {
+pub fn load(flash: &mut FlashStorage<'static>) -> Option<bootarea::Bufs> {
     let mut pt_buf = [0u8; partitions::PARTITION_TABLE_MAX_LEN];
     let slot = OtaUpdater::new(flash, &mut pt_buf)
         .and_then(|mut u| u.next_partition().map(|(r, _)| r.partition_size() as u32))
         .unwrap_or(0);
     SLOT.lock(|s| *s.borrow_mut() = slot);
+    // The boot info (bootloader generation, table MD5) is answered from what is read here: a
+    // control request cannot wait for the flash.
+    let mut bufs = bootarea::Bufs::take();
+    if let Some(b) = bufs.as_mut() {
+        let mut tmp = [0u8; 4096];
+        bootarea::refresh_info(flash, b, &mut tmp);
+    }
+    bufs
+}
+
+/// Erases the staging area of a boot area target (16 KB per flash lock, as the app slot goes by
+/// blocks); stops early when the update is aborted or replaced (the caller checks).
+async fn erase_stage(t: Target, g: u32) -> Result<(), ()> {
+    let (base, cap) = bootarea::stage(t);
+    for at in (0..cap).step_by(0x4000) {
+        if !alive(g) {
+            break;
+        }
+        STATE.lock(|o| o.borrow_mut().touch(now_ms()));
+        let to = (at + 0x4000).min(cap);
+        flash::with(|flash| flash.erase(base + at, base + to))
+            .await
+            .map_err(|_| ())?;
+        yield_now().await;
+    }
+    Ok(())
 }
 
 /// Erases what update `g`'s image needs, one block per flash lock; stops early when the update
@@ -319,9 +369,44 @@ async fn erase(
     Ok(())
 }
 
+/// A boot area update's finish: the staged copy is checked, compared and committed in one flash
+/// lock (`bootarea::commit`). A success restarts the chip; every other end leaves the state it
+/// set (an error with its cause, or an abort).
+async fn finish_boot_area(
+    target: Target,
+    size: u32,
+    g: u32,
+    ba: &mut Option<bootarea::Bufs>,
+    chunk: &mut [u8; CHUNK as usize],
+) {
+    if !alive(g) {
+        return; // aborted while the last chunks were written: leave the boot area alone
+    }
+    let Some(b) = ba.as_mut() else {
+        fail_gen(g, ota::Error::Begin);
+        return;
+    };
+    let cut = CUT.load(Ordering::SeqCst);
+    bootarea::set_committing(true);
+    let r = flash::with(|flash| {
+        bootarea::commit(flash, b, chunk, target, size, cut, || {
+            STATE.lock(|o| o.borrow_mut().touch(now_ms()));
+        })
+    })
+    .await;
+    bootarea::set_committing(false);
+    if let Err((e, detail)) = r {
+        fail_gen_detail(g, e, detail);
+        return;
+    }
+    STATE.lock(|o| o.borrow_mut().done());
+    Timer::after(Duration::from_secs(1)).await; // the host reads DONE first
+    crate::usb::restart();
+}
+
 /// Receives chunks from bulk OUT `0x04` and writes them; verifies and activates on finish.
 #[embassy_executor::task]
-pub async fn task(mut sha: esp_hal::sha::Sha<'static>) -> ! {
+pub async fn task(mut sha: esp_hal::sha::Sha<'static>, mut ba: Option<bootarea::Bufs>) -> ! {
     let mut pt_buf = [0u8; partitions::PARTITION_TABLE_MAX_LEN];
     let mut chunk = [0u8; CHUNK as usize];
     // A command that arrived while receiving and still has to be acted on.
@@ -351,15 +436,24 @@ pub async fn task(mut sha: esp_hal::sha::Sha<'static>) -> ! {
         // lock with a yield between. Interrupts are off for a block (~0.3 s): that used to lose
         // EP0 packets in the USB driver, fixed since (vendor/embassy-usb-synopsys-otg/PATCHED.md);
         // control transfers wait it out (the host's time-outs are seconds).
-        let Ok(slot) = flash::with(|flash| next_slot(flash, &mut pt_buf)).await else {
-            fail_gen(g, ota::Error::Begin);
-            continue;
+        let target = STATE.lock(|o| o.borrow().target);
+        let dest = if target == Target::App {
+            let Ok(slot) = flash::with(|flash| next_slot(flash, &mut pt_buf)).await else {
+                fail_gen(g, ota::Error::Begin);
+                continue;
+            };
+            if erase(slot, size, g).await.is_err() {
+                fail_gen(g, ota::Error::Begin);
+                continue;
+            }
+            Dest::Slot(slot)
+        } else {
+            if erase_stage(target, g).await.is_err() {
+                fail_gen(g, ota::Error::Begin);
+                continue;
+            }
+            Dest::Stage(bootarea::stage(target).0)
         };
-        let erased = erase(slot, size, g).await;
-        if erased.is_err() {
-            fail_gen(g, ota::Error::Begin);
-            continue;
-        }
         let go = STATE.lock(|o| {
             let ok = o.borrow().state == State::Busy && GEN.load(Ordering::SeqCst) == g;
             if ok {
@@ -373,13 +467,17 @@ pub async fn task(mut sha: esp_hal::sha::Sha<'static>) -> ! {
             continue; // aborted or replaced while erasing: the slot stays unactivated
         }
 
-        match receive(slot, &mut chunk, g).await {
+        match receive(dest, &mut chunk, g).await {
             Outcome::Finish => {}
             Outcome::Restart => {
                 next = Some(Cmd::Begin);
                 continue;
             }
             Outcome::Stop => continue, // aborted or failed: the status says which
+        }
+        if target != Target::App {
+            finish_boot_area(target, size, g, &mut ba, &mut chunk).await;
+            continue; // an error or an abort (a success restarts)
         }
         let activated = flash::with(|flash| {
             OtaUpdater::new(flash, &mut pt_buf)
@@ -413,6 +511,15 @@ pub async fn task(mut sha: esp_hal::sha::Sha<'static>) -> ! {
     }
 }
 
+/// Where the chunks of an update go.
+#[derive(Clone, Copy)]
+enum Dest {
+    /// The other app slot.
+    Slot(partitions::PartitionEntry),
+    /// The staging area of a boot area target (flash address).
+    Stage(u32),
+}
+
 /// How the chunk phase of an update ended.
 enum Outcome {
     /// `finish`: verify and activate.
@@ -424,11 +531,7 @@ enum Outcome {
 }
 
 /// Writes the chunks [`rx_task`] received, until `finish` (or a new `begin`, an abort, an error).
-async fn receive(
-    slot: partitions::PartitionEntry,
-    chunk: &mut [u8; CHUNK as usize],
-    g: u32,
-) -> Outcome {
+async fn receive(dest: Dest, chunk: &mut [u8; CHUNK as usize], g: u32) -> Outcome {
     loop {
         let (state, len) = STATE.lock(|o| {
             let o = o.borrow();
@@ -461,8 +564,7 @@ async fn receive(
         }
         // Every chunk received so far in one flash operation: core 1 (the receiver, the samplers)
         // is paused once for them, not once per chunk.
-        let wrote: Result<(), partitions::Error> = flash::with(|flash| {
-            let mut region = slot.as_flash_region(flash);
+        let wrote: Result<(), ()> = flash::with(|flash| {
             loop {
                 let (len, at) = STATE.lock(|o| {
                     let o = o.borrow();
@@ -476,7 +578,19 @@ async fn receive(
                     chunk[..n]
                         .copy_from_slice(&b.borrow()[((at / CHUNK) % ota::BUFFERS) as usize][..n]);
                 });
-                region.write(at, &chunk[..n])?;
+                match dest {
+                    Dest::Slot(slot) => slot
+                        .as_flash_region(flash)
+                        .write(at, &chunk[..n])
+                        .map_err(|_| ())?,
+                    Dest::Stage(base) => {
+                        // whole words only: the staged image is word-sized anyway, a stray
+                        // tail byte is padded (the checks refuse such an image later)
+                        let m = n.next_multiple_of(4);
+                        chunk[n..m].fill(0xFF);
+                        flash.write_nor(base + at, &chunk[..m]).map_err(|_| ())?;
+                    }
+                }
                 STATE.lock(|o| {
                     let mut o = o.borrow_mut();
                     o.wrote(len);
