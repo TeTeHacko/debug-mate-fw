@@ -97,6 +97,8 @@ jobs:
         run: python3 -m unittest discover -v -s tests/tools -p test_bootarea.py
       - name: bootarea_rom tests (the ROM writer's checks and its commit order on a simulated flash, a cut at every step)
         run: uv run --no-project --with-requirements tools/bootarea_rom.py python -m unittest discover -v -s tests/tools -p test_bootarea_rom.py
+      - name: shared protocol vectors (dmctl's stream decoder and status parsers, dmdisplay's receiver, over the C reference's vectors)
+        run: uv run --no-project --with-requirements tools/dmctl.py python -m unittest discover -v -s tests/tools -p test_vectors.py
       - name: fwcompare tests (alternating order, statistics, meter parsing, the table)
         run: uv run --no-project --with-requirements tools/fwcompare.py python -m unittest discover -v -s tests/tools -p test_fwcompare.py
 

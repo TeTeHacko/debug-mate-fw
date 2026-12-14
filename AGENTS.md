@@ -62,6 +62,10 @@ its "What it does" table (a new feature gets a row there and a section in USAGE)
 is the skill for coding agents (keep its recipes working); `tools/install-agent.sh` links it and `dmctl` into
 the user's PATH / agent skill directories.
 
+Shared protocol vectors (`tests/vectors/proto`: stream frames, status replies, display packets with the expected
+outcome; the Rust crate `dm-proto`, `dmctl.py` and `dmdisplay.py` read them too): the C code is the reference —
+change `tests/native/gen_vectors.cpp` / `vectors_ref.h`, run `make -C tests/native vectors` and commit the result.
+
 Host tools are [uv](https://docs.astral.sh/uv/) scripts with exact PEP 723 pins; CI runs their tests with exactly
 those pins (`uv run --with-requirements tools/dmctl.py …`). The Web UI page is checked against `dmctl web`'s
 API by `tests/tools/test_dmctl.py`; headless check: `chromium --headless=new --screenshot=… http://127.0.0.1:8080/`.

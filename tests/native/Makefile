@@ -24,7 +24,7 @@ INC      := -I$(CORE)/include
 CORE_SRCS := $(wildcard $(CORE)/src/*.c)
 CORE_OBJS := $(patsubst $(CORE)/src/%.c,$(BUILD)/core_%.o,$(CORE_SRCS))
 
-TESTS := $(BUILD)/test_current $(BUILD)/test_ui $(BUILD)/test_power $(BUILD)/test_bridge $(BUILD)/test_remote $(BUILD)/test_settings $(BUILD)/test_sampler $(BUILD)/test_stream $(BUILD)/test_chart $(BUILD)/test_uartlog $(BUILD)/test_target $(BUILD)/test_nrfpins $(BUILD)/test_i2c $(BUILD)/test_io $(BUILD)/test_i2csniff $(BUILD)/test_i2cemu $(BUILD)/test_i2ccensus $(BUILD)/test_la $(BUILD)/test_i2cwatch $(BUILD)/test_uartrx $(BUILD)/test_ota $(BUILD)/test_coredump $(BUILD)/test_display $(BUILD)/test_dispenc $(BUILD)/test_cmsis_dap $(BUILD)/test_usbwatch $(BUILD)/test_pcbar $(BUILD)/test_rxsense $(BUILD)/test_dark $(BUILD)/test_saver $(BUILD)/test_steps $(BUILD)/test_health $(BUILD)/test_bootarea
+TESTS := $(BUILD)/test_current $(BUILD)/test_ui $(BUILD)/test_power $(BUILD)/test_bridge $(BUILD)/test_remote $(BUILD)/test_settings $(BUILD)/test_sampler $(BUILD)/test_stream $(BUILD)/test_chart $(BUILD)/test_uartlog $(BUILD)/test_target $(BUILD)/test_nrfpins $(BUILD)/test_i2c $(BUILD)/test_io $(BUILD)/test_i2csniff $(BUILD)/test_i2cemu $(BUILD)/test_i2ccensus $(BUILD)/test_la $(BUILD)/test_i2cwatch $(BUILD)/test_uartrx $(BUILD)/test_ota $(BUILD)/test_coredump $(BUILD)/test_display $(BUILD)/test_dispenc $(BUILD)/test_cmsis_dap $(BUILD)/test_usbwatch $(BUILD)/test_pcbar $(BUILD)/test_rxsense $(BUILD)/test_dark $(BUILD)/test_saver $(BUILD)/test_steps $(BUILD)/test_health $(BUILD)/test_bootarea $(BUILD)/test_vectors
 
 .PHONY: all test clean
 all: $(TESTS)
@@ -56,6 +56,18 @@ $(BUILD)/test_%: test_%.cpp check.h $(CORE_OBJS) | $(BUILD)
 # test_display: zlib stands in for the ROM's inflate (DEFLATE-encoded pixels)
 $(BUILD)/test_display: test_display.cpp check.h $(CORE_OBJS) | $(BUILD)
 	$(CXX) $(CXXFLAGS) $(INC) $< $(CORE_OBJS) -lm -lz -o $@
+
+# test_vectors / gen_vectors: the shared protocol vectors (../vectors/proto); zlib deflates / inflates the
+# display's DEFLATE pixels. `make vectors` rewrites the committed files from the C reference.
+$(BUILD)/test_vectors: test_vectors.cpp check.h minijson.h vectors_ref.h $(CORE_OBJS) | $(BUILD)
+	$(CXX) $(CXXFLAGS) $(INC) $< $(CORE_OBJS) -lm -lz -o $@
+
+$(BUILD)/gen_vectors: gen_vectors.cpp vectors_ref.h $(CORE_OBJS) | $(BUILD)
+	$(CXX) $(CXXFLAGS) $(INC) $< $(CORE_OBJS) -lm -lz -o $@
+
+.PHONY: vectors
+vectors: $(BUILD)/gen_vectors
+	$(BUILD)/gen_vectors ../vectors/proto
 
 # test_cmsis_dap: the vendored ARM CMSIS-DAP core against mocked pins (cmsis_dap_host/DAP_config.h).
 # ARM code: compiled without -Werror. -D__CC_ARM picks DAP.h's plain C PIN_DELAY_SLOW loop; -O0 keeps
