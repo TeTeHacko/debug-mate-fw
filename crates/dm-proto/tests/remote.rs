@@ -79,7 +79,8 @@ fn sampler_layout() {
         win_max_a: 0.052,
         stream_frames: 123_456,
         stream_dropped: 9,
-        ..SamplerStatus::default()
+        lcd_flushes: 321,
+        lcd_pixels: 654_321,
     };
     let b = s.pack();
     assert_eq!(b.len(), remote::SAMPLER_STATUS_SIZE);
@@ -95,6 +96,10 @@ fn sampler_layout() {
     assert!(
         u32le(&b[28..]) == 123_456 && u32le(&b[32..]) == 9,
         "stream counters"
+    );
+    assert!(
+        u32le(&b[36..]) == 321 && u32le(&b[40..]) == 654_321,
+        "lcd counters"
     );
 }
 

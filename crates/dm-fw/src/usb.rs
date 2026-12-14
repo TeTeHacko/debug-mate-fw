@@ -286,6 +286,7 @@ impl Handler for Remote {
             req::GET_SAMPLER => {
                 let p = power::get();
                 let (stream_frames, stream_dropped) = stream::counters();
+                let (lcd_flushes, lcd_pixels) = crate::ui::flush_counters();
                 reply(
                     buf,
                     want,
@@ -299,7 +300,8 @@ impl Handler for Remote {
                         win_max_a: p.win_max_a as f32,
                         stream_frames,
                         stream_dropped,
-                        ..SamplerStatus::default()
+                        lcd_flushes,
+                        lcd_pixels,
                     }
                     .pack(),
                 )

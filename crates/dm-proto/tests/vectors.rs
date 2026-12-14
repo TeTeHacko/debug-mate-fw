@@ -2,7 +2,7 @@
 //! `tests/native/gen_vectors.cpp`): this crate must reach the same outcome on every case, however
 //! the input is cut into reads. `dmctl.py` and `dmdisplay.py` read the same files.
 use dm_proto::display::{self, Rx, RxEvent, Screen};
-use dm_proto::remote::{SamplerStatus, Status, UnpackError};
+use dm_proto::remote::{self, SamplerStatus, Status, UnpackError};
 use dm_proto::stream::{Decoder, Sample};
 use dm_proto::vectors;
 use miniz_oxide::inflate::TINFLStatus;
@@ -209,6 +209,10 @@ fn sampler_cases() {
             .map(|k| bits(&e[k])),
             "{name}"
         );
+        // what the C firmware sent is what the Rust firmware packs, byte for byte
+        if raw.len() == remote::SAMPLER_STATUS_SIZE {
+            assert_eq!(s.pack().as_slice(), raw, "{name}: pack is not C's bytes");
+        }
     }
 }
 

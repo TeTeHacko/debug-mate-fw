@@ -47,6 +47,17 @@ const HEIGHT: usize = crate::display::HEIGHT;
 /// stage = that stage failed (with the error's code in bits 8..).
 pub static STATE: AtomicU32 = AtomicU32::new(0);
 
+static FLUSHES: AtomicU32 = AtomicU32::new(0);
+static PIXELS: AtomicU32 = AtomicU32::new(0);
+
+/// Display flushes and flushed pixels, total (C: `display_flush_counters`).
+pub fn flush_counters() -> (u32, u32) {
+    (
+        FLUSHES.load(Ordering::Relaxed),
+        PIXELS.load(Ordering::Relaxed),
+    )
+}
+
 /// Records a failed stage.
 pub fn failed(stage: u32, e: crate::display::Error) {
     let code = match e {
@@ -873,6 +884,8 @@ impl Runner {
                 w: WIDTH as u16,
                 h: (y1 - y0) as u16,
             };
+            FLUSHES.fetch_add(1, Ordering::Relaxed);
+            PIXELS.fetch_add(u32::from(rect.w) * u32::from(rect.h), Ordering::Relaxed);
             match self.display.flush(frame, rect).await {
                 Ok(()) => {
                     STATE.store(3, Ordering::Relaxed);

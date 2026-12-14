@@ -39,7 +39,7 @@ pub mod req {
     pub const SET_CORNER: u8 = 0x09;
     /// IN: u16 LE current corner mask radius
     pub const GET_CORNER: u8 = 0x0a;
-    /// IN: dm_sampler_status (36 B, "\<IIIIIffII")
+    /// IN: dm_sampler_status (44 B, "\<IIIIIffIIII"; older firmware sends 28 or 36 B)
     pub const GET_SAMPLER: u8 = 0x0c;
     /// IN: raw INA228 register wValue, wLength = 2 or 3 bytes (MSB first); read-only
     pub const INA_READ: u8 = 0x0b;
@@ -121,10 +121,10 @@ pub const STATUS_SIZE: usize = 44;
 /// Maximum payload of `UART_TX` (`DM_UART_TX_MAX`).
 pub const UART_TX_MAX: usize = 256;
 /// Size of the packed sampler status (`DM_SAMPLER_STATUS_SIZE`).
-pub const SAMPLER_STATUS_SIZE: usize = 36;
-/// Size of the sampler status the C firmware sends (`DM_SAMPLER_STATUS_SIZE`: [`SAMPLER_STATUS_SIZE`]
-/// plus the display's LCD counters). Older firmware sends the first 28 or 36 bytes.
-pub const SAMPLER_STATUS_FULL_SIZE: usize = 44;
+pub const SAMPLER_STATUS_SIZE: usize = 44;
+/// The full sampler status (same as [`SAMPLER_STATUS_SIZE`]); older firmware sends the first 28 or
+/// 36 bytes, which [`SamplerStatus::unpack`] still accepts.
+pub const SAMPLER_STATUS_FULL_SIZE: usize = SAMPLER_STATUS_SIZE;
 /// The shortest sampler status a host accepts.
 pub const SAMPLER_STATUS_MIN_SIZE: usize = 28;
 
@@ -182,7 +182,7 @@ impl Status {
     }
 }
 
-/// Sampler health (`GET_SAMPLER`, `dm_sampler_status_t`), little endian `"<IIIIIffII"`.
+/// Sampler health (`GET_SAMPLER`, `dm_sampler_status_t`), little endian `"<IIIIIffIIII"`.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct SamplerStatus {
     /// Samples per second.
@@ -203,10 +203,9 @@ pub struct SamplerStatus {
     pub stream_frames: u32,
     /// Stream frames lost on the device.
     pub stream_dropped: u32,
-    /// LCD flush calls (only in the 44-byte reply of the C firmware; the Rust firmware does not
-    /// count them and [`SamplerStatus::pack`] leaves them out).
+    /// LCD flush calls, cumulative (C: LVGL flush calls; Rust: one per flushed band).
     pub lcd_flushes: u32,
-    /// Flushed LCD pixels (same as `lcd_flushes`).
+    /// Flushed LCD pixels, cumulative (area width × height).
     pub lcd_pixels: u32,
 }
 
@@ -224,6 +223,8 @@ impl SamplerStatus {
         w.f32(self.win_max_a);
         w.u32(self.stream_frames);
         w.u32(self.stream_dropped);
+        w.u32(self.lcd_flushes);
+        w.u32(self.lcd_pixels);
         w.finish()
     }
 }
