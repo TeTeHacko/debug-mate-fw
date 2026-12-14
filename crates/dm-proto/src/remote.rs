@@ -6,10 +6,12 @@
 //! This is a wire protocol shared with the host: request numbers and payload layouts are
 //! byte-exact (little endian, independent of any struct layout) and tested against the C header.
 //!
-//! Status (`GET_STATUS`, IN) — Python struct format `"<BBBBIfffffIIII"` (44 B):
+//! Status (`GET_STATUS`, IN) — Python struct format `"<BBBBIfffffIIIIB"` (45 B; firmware before the
+//! backlight byte sends the first 44 B, which [`Status::unpack`] still accepts):
 //! `u8` version (=1), `u8` target (0 XIAO, 1 Grove), `u8` range, `u8` flags, `u32` baud,
 //! `f32` `voltage_v`, `current_a`, `power_w`, `f32` `charge_ah`, `energy_wh` (session statistics),
-//! `u32` `elapsed_s`, `uart_rx`, `uart_tx`, `uptime_ms`.
+//! `u32` `elapsed_s`, `uart_rx`, `uart_tx`, `uptime_ms`, `u8` `backlight` (offset 44, display
+//! backlight %, 5..100 in steps of 5; 0 = not reported).
 
 /// Protocol version in the first status byte (`DM_REMOTE_VERSION`).
 pub const REMOTE_VERSION: u8 = 1;
@@ -19,7 +21,7 @@ pub const REMOTE_VERSION: u8 = 1;
 /// and must not be reused.
 #[allow(clippy::doc_markdown)] // the docs are the C header's prose, full of identifiers
 pub mod req {
-    /// IN: dm_status (44 B)
+    /// IN: dm_status (45 B; older firmware sends 44 B without the backlight)
     pub const GET_STATUS: u8 = 0x01;
     /// wValue: 0 = XIAO, 1 = Grove
     pub const SET_TARGET: u8 = 0x02;
@@ -117,7 +119,9 @@ pub const STATUS_FLAG_USB_OPEN: u8 = 1 << 2;
 pub const STATUS_FLAG_RAW: u8 = 1 << 3;
 
 /// Size of the packed status (`DM_STATUS_SIZE`).
-pub const STATUS_SIZE: usize = 44;
+pub const STATUS_SIZE: usize = 45;
+/// The status of firmware before the backlight byte (`DM_STATUS_SIZE_V0`), the shortest a host accepts.
+pub const STATUS_MIN_SIZE: usize = 44;
 /// Maximum payload of `UART_TX` (`DM_UART_TX_MAX`).
 pub const UART_TX_MAX: usize = 256;
 /// Size of the packed sampler status (`DM_SAMPLER_STATUS_SIZE`).
@@ -157,6 +161,8 @@ pub struct Status {
     pub uart_tx: u32,
     /// Uptime, ms.
     pub uptime_ms: u32,
+    /// Display backlight, % (the saved level, 5..100; 0 = unknown, what firmware without this byte reads as).
+    pub backlight: u8,
 }
 
 impl Status {
@@ -178,6 +184,7 @@ impl Status {
         w.u32(self.uart_rx);
         w.u32(self.uart_tx);
         w.u32(self.uptime_ms);
+        w.u8(self.backlight);
         w.finish()
     }
 }
@@ -317,16 +324,18 @@ impl Reader<'_> {
 }
 
 impl Status {
-    /// Parses a `GET_STATUS` reply: exactly [`STATUS_SIZE`] bytes of version [`REMOTE_VERSION`].
+    /// Parses a `GET_STATUS` reply of [`STATUS_MIN_SIZE`] to [`STATUS_SIZE`] bytes (or more: a newer
+    /// firmware's extra bytes are ignored) of version [`REMOTE_VERSION`]; a missing backlight byte
+    /// reads as 0.
     ///
     /// # Errors
-    /// [`UnpackError::BadLength`] for any other length, [`UnpackError::Version`] for another
-    /// version byte.
+    /// [`UnpackError::BadLength`] for a reply shorter than [`STATUS_MIN_SIZE`],
+    /// [`UnpackError::Version`] for another version byte.
     pub fn unpack(b: &[u8]) -> Result<Self, UnpackError> {
-        if b.len() != STATUS_SIZE {
+        if b.len() < STATUS_MIN_SIZE {
             return Err(UnpackError::BadLength {
                 got: b.len(),
-                expected: STATUS_SIZE,
+                expected: STATUS_MIN_SIZE,
             });
         }
         if b[0] != REMOTE_VERSION {
@@ -347,6 +356,7 @@ impl Status {
             uart_rx: r.u32(),
             uart_tx: r.u32(),
             uptime_ms: r.u32(),
+            backlight: r.u8(),
         })
     }
 }

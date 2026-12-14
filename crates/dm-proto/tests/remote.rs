@@ -27,6 +27,7 @@ fn status_layout() {
         uart_rx: 123_456,
         uart_tx: 42,
         uptime_ms: 0xDEAD_BEEF,
+        backlight: 65,
     };
     let b = s.pack();
     assert_eq!(b.len(), remote::STATUS_SIZE);
@@ -46,6 +47,10 @@ fn status_layout() {
             && u32le(&b[36..]) == 42
             && u32le(&b[40..]) == 0xDEAD_BEEF,
         "u32 fields"
+    );
+    assert!(
+        b[44] == 65 && remote::STATUS_SIZE == 45,
+        "backlight byte after the 44 B of the older reply"
     );
 }
 

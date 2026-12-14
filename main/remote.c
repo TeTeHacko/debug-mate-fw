@@ -75,6 +75,7 @@ static void fill_status(dm_status_t *st)
         .uart_rx = b.rx_bytes,
         .uart_tx = b.tx_bytes,
         .uptime_ms = (uint32_t)(esp_timer_get_time() / 1000),
+        .backlight = (uint8_t)display_get_brightness(),
     };
 }
 

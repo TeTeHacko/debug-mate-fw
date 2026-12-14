@@ -31,6 +31,7 @@ files!(
     "sampler_zero.bin",
     "status_empty.bin",
     "status_extremes.bin",
+    "status_old44.bin",
     "status_short.bin",
     "status_typical.bin",
     "status_version2.bin",

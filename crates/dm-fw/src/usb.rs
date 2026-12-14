@@ -208,6 +208,7 @@ fn status() -> Status {
         uart_rx,
         uart_tx,
         uptime_ms: (p.now_us / 1000) as u32,
+        backlight: ui::backlight(),
     }
 }
 

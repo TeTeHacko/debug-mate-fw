@@ -90,7 +90,7 @@ class Status(unittest.TestCase):
             for py, js in (("voltage", "voltage_bits"), ("current", "current_bits"), ("power", "power_bits"),
                            ("charge", "charge_bits"), ("energy", "energy_bits")):  # fmt: skip
                 self.assertEqual(bits(s[py]), e[js], f"{c['name']} {py}")
-            for k in ("elapsed_s", "uart_rx", "uart_tx", "uptime_ms"):
+            for k in ("elapsed_s", "uart_rx", "uart_tx", "uptime_ms", "backlight"):
                 self.assertEqual(s[k], e[k], f"{c['name']} {k}")
 
     def test_sampler(self) -> None:

@@ -330,14 +330,14 @@ proptest! {
 
     #[test]
     fn status_roundtrip(
-        target in any::<u8>(), range in any::<u8>(), flags in any::<u8>(), baud in any::<u32>(),
+        target in any::<u8>(), range in any::<u8>(), flags in any::<u8>(), baud in any::<u32>(), backlight in any::<u8>(),
         f in prop::array::uniform5(any::<u32>()), u in prop::array::uniform4(any::<u32>()),
     ) {
         let s = Status {
             target, range, flags, baud,
             voltage_v: f32::from_bits(f[0]), current_a: f32::from_bits(f[1]), power_w: f32::from_bits(f[2]),
             charge_ah: f32::from_bits(f[3]), energy_wh: f32::from_bits(f[4]),
-            elapsed_s: u[0], uart_rx: u[1], uart_tx: u[2], uptime_ms: u[3],
+            elapsed_s: u[0], uart_rx: u[1], uart_tx: u[2], uptime_ms: u[3], backlight,
         };
         // NaNs compare unequal: the bytes are the check
         prop_assert_eq!(Status::unpack(&s.pack()).unwrap().pack(), s.pack());

@@ -256,7 +256,7 @@ CRASH_REASONS = {
 }  # the breadcrumb tells where the I2C sniffer was only after these
 EOL = {"none": b"", "cr": b"\r", "lf": b"\n", "crlf": b"\r\n"}
 EVENTS = {"cw": 0, "ccw": 1, "click": 2, "long": 3}
-STATUS_FMT = "<BBBBIfffffIIII"  # 44 B, see dm_remote.h
+STATUS_FMT = "<BBBBIfffffIIII"  # the first 44 B of the reply (45 B: + u8 backlight %), see dm_remote.h
 VIEWS = {
     "u": 0,
     "low": 1,
@@ -510,6 +510,7 @@ def diag_text(reason: int, crumb: int, uptime_s: int, now: float) -> str:
 STATUS_KEYS = (
     "version", "target", "range", "flags", "baud", "voltage", "current", "power",
     "charge", "energy", "elapsed_s", "uart_rx", "uart_tx", "uptime_ms",
+    "backlight",
 )  # fmt: skip
 SAMPLER_FMT = "<IIIIIffIIII"  # 44 B; older firmware sends the first 28 or 36 B
 SAMPLER_KEYS = (
@@ -518,13 +519,20 @@ SAMPLER_KEYS = (
 )  # fmt: skip
 
 
+def status_fields(raw: bytes) -> tuple[Any, ...]:
+    """The 14 fields of the 44 B every GET_STATUS reply starts with (a newer one may be longer)."""
+    size = struct.calcsize(STATUS_FMT)
+    if len(raw) < size:
+        raise ValueError(f"status reply has {len(raw)} B, expected at least {size}")
+    return struct.unpack_from(STATUS_FMT, raw)
+
+
 def parse_status(raw: bytes) -> dict[str, Any]:
-    """GET_STATUS reply (exactly 44 B) by field; vectors: tests/vectors/proto."""
-    if len(raw) != struct.calcsize(STATUS_FMT):
-        raise ValueError(
-            f"status reply has {len(raw)} B, expected {struct.calcsize(STATUS_FMT)}"
-        )
-    return dict(zip(STATUS_KEYS, struct.unpack(STATUS_FMT, raw), strict=True))
+    """GET_STATUS reply (45 B; 44 B from older firmware) by field; vectors: tests/vectors/proto.
+
+    `backlight` (display backlight %, 5..100) is 0 when the firmware does not send it."""
+    vals = (*status_fields(raw), raw[44] if len(raw) > 44 else 0)
+    return dict(zip(STATUS_KEYS, vals, strict=True))
 
 
 def parse_sampler(raw: bytes) -> dict[str, Any]:
@@ -539,9 +547,28 @@ def parse_sampler(raw: bytes) -> dict[str, Any]:
 
 def status(dev: usb.core.Device) -> str:
     raw = bytes(dev.ctrl_transfer(REQ_IN, GET_STATUS, 0, 0, 64))
-    ver, target, rng, flags, baud, u, i, p, ah, wh, el, rx, tx, up = parse_status(
-        raw
-    ).values()
+    st = parse_status(raw)
+    ver, target, rng, flags, baud = (
+        st["version"],
+        st["target"],
+        st["range"],
+        st["flags"],
+        st["baud"],
+    )
+    u, i, p, ah, wh = (
+        st["voltage"],
+        st["current"],
+        st["power"],
+        st["charge"],
+        st["energy"],
+    )
+    el, rx, tx, up, bl = (
+        st["elapsed_s"],
+        st["uart_rx"],
+        st["uart_tx"],
+        st["uptime_ms"],
+        st["backlight"],
+    )
     if ver != 1:
         return f"unknown status version {ver}"
     tags = [t for bit, t in ((1, "INA"), (2, "CAL"), (4, "PC-open")) if flags & bit]
@@ -553,7 +580,9 @@ def status(dev: usb.core.Device) -> str:
         f"U {si(u, 'V')}  I {si(i, 'A')}  P {si(p, 'W')}  [{RANGES.get(rng, '?')} range]  "
         f"Q {si(ah, 'Ah')}  E {si(wh, 'Wh')}  t {hms}\n"
         f"UART {'Grove' if target else 'XIAO'} {baud} Bd  RX {rx} B  TX {tx} B  "
-        f"flags {','.join(tags) or '-'}  uptime {up / 1000:.0f} s" + hint
+        f"flags {','.join(tags) or '-'}  uptime {up / 1000:.0f} s"
+        + (f"  backlight {bl} %" if bl else "")
+        + hint
     )
 
 
@@ -577,11 +606,7 @@ def autobaud(dev: usb.core.Device) -> int:
 
 
 def status_baud(dev: usb.core.Device) -> int:
-    return int(
-        struct.unpack(
-            STATUS_FMT, bytes(dev.ctrl_transfer(REQ_IN, GET_STATUS, 0, 0, 64))
-        )[4]
-    )
+    return int(status_fields(bytes(dev.ctrl_transfer(REQ_IN, GET_STATUS, 0, 0, 64)))[4])
 
 
 def log_line(dev: usb.core.Device, back: int) -> tuple[int, int, int, str] | None:
@@ -595,9 +620,7 @@ def log_line(dev: usb.core.Device, back: int) -> tuple[int, int, int, str] | Non
 
 def log(dev: usb.core.Device, args: argparse.Namespace) -> int:
     """Print the scrollback; with --ts the device time (ms since boot) becomes local wall time."""
-    up_ms = struct.unpack(
-        STATUS_FMT, bytes(dev.ctrl_transfer(REQ_IN, GET_STATUS, 0, 0, 64))
-    )[13]
+    up_ms = status_fields(bytes(dev.ctrl_transfer(REQ_IN, GET_STATUS, 0, 0, 64)))[13]
     boot = time.time() - up_ms / 1000
 
     def show(t_ms: int, flags: int, text: str) -> None:
@@ -2681,9 +2704,7 @@ def lock_held_serials() -> list[str]:
 def web_status(dev: usb.core.Device) -> dict:
     """/api/status for the Web UI, assembled from USB vendor requests."""
     raw = bytes(dev.ctrl_transfer(REQ_IN, GET_STATUS, 0, 0, 64))
-    _v, target, rng, flags, baud, u, i, p, ah, wh, el, rx, tx, up = struct.unpack(
-        STATUS_FMT, raw
-    )
+    _v, target, rng, flags, baud, u, i, p, ah, wh, el, rx, tx, up = status_fields(raw)
     sm = bytes(dev.ctrl_transfer(REQ_IN, GET_SAMPLER, 0, 0, 64))
     rate, _a, errs, _sw, _bl, wmin, wmax = struct.unpack_from("<IIIIIff", sm)
     iavg, imin, imax, pmax = struct.unpack(
@@ -2764,9 +2785,7 @@ def web_log(dev: usb.core.Device, after: int, max_n: int) -> dict:
         if line is None or line[0] <= after:
             break
         lines.append(line)
-    up_ms = struct.unpack(
-        STATUS_FMT, bytes(dev.ctrl_transfer(REQ_IN, GET_STATUS, 0, 0, 64))
-    )[13]
+    up_ms = status_fields(bytes(dev.ctrl_transfer(REQ_IN, GET_STATUS, 0, 0, 64)))[13]
     # Over USB the open-line state is unknown: treat the newest line as open so the page
     # re-fetches it until the next one starts (same effect as the firmware's flag).
     return {
@@ -4149,9 +4168,9 @@ def main() -> int:
         reason, crumb = struct.unpack(
             "<II", bytes(dev.ctrl_transfer(REQ_IN, DIAG, 0, 0, 8))
         )
-        up_ms = struct.unpack(
-            STATUS_FMT, bytes(dev.ctrl_transfer(REQ_IN, GET_STATUS, 0, 0, 64))
-        )[-1]
+        up_ms = status_fields(bytes(dev.ctrl_transfer(REQ_IN, GET_STATUS, 0, 0, 64)))[
+            13
+        ]
         print(diag_text(reason, crumb, up_ms // 1000, time.time()))
         bi = boot_info(dev)
         if bi:

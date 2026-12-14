@@ -142,7 +142,18 @@ fn status_cases() {
                 ["elapsed_s", "uart_rx", "uart_tx", "uptime_ms"].map(|k| bits(&e[k])),
                 "{name}"
             );
-            assert_eq!(&s.pack()[..], raw, "{name}: packs back to the file");
+            assert_eq!(u32::from(s.backlight), bits(&e["backlight"]), "{name}");
+            if raw.len() == remote::STATUS_MIN_SIZE {
+                // firmware before the backlight byte: the 44 B, the backlight reads as 0
+                assert_eq!(s.backlight, 0, "{name}");
+                assert_eq!(
+                    &s.pack()[..raw.len()],
+                    raw,
+                    "{name}: packs back to the file's 44 B"
+                );
+            } else {
+                assert_eq!(&s.pack()[..], raw, "{name}: packs back to the file");
+            }
         } else if e["err"] == "length" {
             assert!(
                 matches!(got, Err(UnpackError::BadLength { .. })),

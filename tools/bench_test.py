@@ -1727,16 +1727,15 @@ def t_soak(b: Bench, a: argparse.Namespace) -> str:
     b.exerciser()
     b.emulate("bme280", 0x76, temp=20.5, press=990.0, rh=55)
     expect_decode(b, r"data -> 20\.5 C  990\.0 hPa")
-    up0 = struct.unpack(
-        dm.STATUS_FMT, bytes(b.dev.ctrl_transfer(dm.REQ_IN, dm.GET_STATUS, 0, 0, 64))
-    )[-1]
+    up0 = dm.status_fields(
+        bytes(b.dev.ctrl_transfer(dm.REQ_IN, dm.GET_STATUS, 0, 0, 64))
+    )[13]
     heap_min, rate_min, n = 1 << 30, 1 << 30, 0
     end = time.monotonic() + a.soak * 60
     while time.monotonic() < end:
-        up = struct.unpack(
-            dm.STATUS_FMT,
+        up = dm.status_fields(
             bytes(b.dev.ctrl_transfer(dm.REQ_IN, dm.GET_STATUS, 0, 0, 64)),
-        )[-1]
+        )[13]
         check(up >= up0, f"the Mate restarted (uptime {up0} → {up} ms)")
         heap = struct.unpack(
             "<IIII", bytes(b.dev.ctrl_transfer(dm.REQ_IN, dm.GET_HEAP, 0, 0, 16))
