@@ -7,6 +7,7 @@ license.workspace = true
 publish = false
 
 [dependencies]
+dm-proto = { path = "../dm-proto" }
 # log10/floor/ceil/round for the chart axis (no_std has no libm of its own).
 libm = "=0.2.16"
 

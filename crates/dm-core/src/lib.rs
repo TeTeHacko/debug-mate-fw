@@ -6,6 +6,9 @@
 //! (`dm_current.c` → [`current`], …) so the two can be compared side by side while both exist.
 #![no_std]
 
+// The wire protocols live in `dm-proto` (shared with dmctl and the Android app); the paths stay.
+pub use dm_proto::{display, stream};
+
 pub mod appimage;
 pub mod bootarea;
 pub mod bridge;
@@ -14,7 +17,6 @@ pub mod chart;
 pub mod coredump;
 pub mod current;
 pub mod dark;
-pub mod display;
 pub mod hash;
 pub mod health;
 pub mod i2ccensus;
@@ -39,7 +41,6 @@ pub mod sampler;
 pub mod saver;
 pub mod settings;
 pub mod steps;
-pub mod stream;
 pub mod swi2c;
 pub mod target;
 pub mod targetprobe;

@@ -43,7 +43,7 @@ impl FrameSource for Rgb565Frame<'_> {
     }
 }
 
-impl FrameSource for Screen<'_> {
+impl<B: AsRef<[u8]> + AsMut<[u8]>> FrameSource for Screen<B> {
     fn size(&self) -> (u16, u16) {
         (self.w, self.h)
     }
@@ -51,7 +51,7 @@ impl FrameSource for Screen<'_> {
         (self.aspect_w, self.aspect_h)
     }
     fn pixel(&self, x: usize, y: usize) -> u16 {
-        self.shown_pal[usize::from(self.shown[y * usize::from(self.w) + x])]
+        self.shown_pal[usize::from(self.shown()[y * usize::from(self.w) + x])]
     }
 }
 

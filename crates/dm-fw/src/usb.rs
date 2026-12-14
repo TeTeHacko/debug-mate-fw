@@ -299,6 +299,7 @@ impl Handler for Remote {
                         win_max_a: p.win_max_a as f32,
                         stream_frames,
                         stream_dropped,
+                        ..SamplerStatus::default()
                     }
                     .pack(),
                 )

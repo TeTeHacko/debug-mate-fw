@@ -354,6 +354,66 @@ MAGIC = 0x4D44
 EP_STREAM_IN = 0x84
 
 
+class StreamDecoder:
+    """Frames of the sample stream out of any chunking of the bulk IN data (the reference semantics are
+    tests/native/vectors_ref.h, the vectors tests/vectors/proto). A frame is FRAME bytes; an invalid
+    header starts a resync (counted once per run, `bad`), a short tail waits for the next read,
+    frames of another session are `stale`, `lost` counts the seq gaps (a seq behind is not a loss)."""
+
+    HEAD = b"DM\x01"  # magic 0x4D44 LE + version 1
+    MAX_COUNT = (FRAME - FRAME_HDR.size) // FRAME_SAMPLE.size
+
+    def __init__(self, session: int) -> None:
+        self.session = session
+        self.buf = bytearray()
+        self.resync = False
+        self.expect: int | None = None
+        self.frames = self.samples = self.lost = self.bad = self.stale = 0
+
+    @property
+    def carry(self) -> int:
+        return len(self.buf)
+
+    def feed(self, data: bytes) -> list[tuple[int, int, int, float, float]]:
+        """The samples the data completes: (t_us, range, flags, current_A, voltage_V)."""
+        self.buf += data
+        buf = self.buf
+        out: list[tuple[int, int, int, float, float]] = []
+        pos = 0
+        while len(buf) - pos >= 4:
+            if bytes(buf[pos : pos + 3]) != self.HEAD or buf[pos + 3] > self.MAX_COUNT:
+                if not self.resync:
+                    self.bad += 1
+                    self.resync = True
+                nxt = buf.find(self.HEAD, pos + 1)
+                pos = nxt if nxt >= 0 else max(pos + 1, len(buf) - 3)
+                continue
+            if len(buf) - pos < FRAME:
+                break
+            self.resync = False
+            _magic, _ver, count, sess, seq, t0 = FRAME_HDR.unpack_from(buf, pos)
+            body = pos + FRAME_HDR.size
+            pos += FRAME
+            if sess != self.session:
+                self.stale += 1
+                continue
+            if self.expect is not None:
+                gap = (seq - self.expect + (1 << 31)) % (1 << 32) - (1 << 31)
+                if gap > 0:
+                    self.lost += gap
+            self.expect = (seq + 1) & 0xFFFFFFFF
+            self.frames += 1
+            t = t0
+            for dt, rng, flags, cur, volt in FRAME_SAMPLE.iter_unpack(
+                buf[body : body + count * FRAME_SAMPLE.size]
+            ):
+                t += dt
+                out.append((t, rng, flags, cur, volt))
+            self.samples += count
+        del buf[:pos]
+        return out
+
+
 def stream(dev: usb.core.Device, args: argparse.Namespace) -> int:
     """Read the sample stream; lost frames show up as seq gaps (device queue overflow)."""
     try:
@@ -371,8 +431,7 @@ def stream(dev: usb.core.Device, args: argparse.Namespace) -> int:
     if csv:
         csv.write("t_s,current_A,voltage_V,range,flags\n")
     t_start = None
-    expect = 0
-    lost = frames = samples = 0
+    decoder = StreamDecoder(session)
     win: list[float] = []
     win_v = 0.0
     last_report = time.monotonic()
@@ -385,37 +444,20 @@ def stream(dev: usb.core.Device, args: argparse.Namespace) -> int:
             except usb.core.USBTimeoutError:
                 print("no data for 2 s", file=sys.stderr)
                 continue
-            for off in range(0, len(data) - FRAME + 1, FRAME):
-                magic, ver, count, sess, seq, t0 = FRAME_HDR.unpack_from(data, off)
-                if magic != MAGIC or ver != 1 or sess != session:
-                    continue  # stale frame from an earlier session
-                if seq != expect:
-                    lost += seq - expect
-                expect = seq + 1
-                frames += 1
-                t = t0
+            for t, rng, flags, cur, volt in decoder.feed(data):
                 if t_start is None:
-                    t_start = t0
-                for dt, rng, flags, cur, volt in FRAME_SAMPLE.iter_unpack(
-                    data[
-                        off + FRAME_HDR.size : off
-                        + FRAME_HDR.size
-                        + count * FRAME_SAMPLE.size
-                    ]
-                ):
-                    t += dt
-                    samples += 1
-                    win.append(cur)
-                    win_v = volt
-                    if csv:
-                        csv.write(
-                            f"{(t - t_start) / 1e6:.6f},{cur:.9g},{volt:.6g},{rng},{flags}\n"
-                        )
-                    if args.plot:
-                        dec += 1
-                        if dec >= args.decimate:
-                            dec = 0
-                            print(f"{cur * 1e3:.6g},{volt:.5g}", flush=True)
+                    t_start = t
+                win.append(cur)
+                win_v = volt
+                if csv:
+                    csv.write(
+                        f"{(t - t_start) / 1e6:.6f},{cur:.9g},{volt:.6g},{rng},{flags}\n"
+                    )
+                if args.plot:
+                    dec += 1
+                    if dec >= args.decimate:
+                        dec = 0
+                        print(f"{cur * 1e3:.6g},{volt:.5g}", flush=True)
             now = time.monotonic()
             if now - last_report >= 1.0 and not args.plot:
                 rate = len(win) / (now - last_report)
@@ -423,7 +465,7 @@ def stream(dev: usb.core.Device, args: argparse.Namespace) -> int:
                 lo, hi = (min(win), max(win)) if win else (0.0, 0.0)
                 print(
                     f"{rate:6.0f} S/s  I {si(mean, 'A')} ({si(lo, 'A')} .. {si(hi, 'A')})  "
-                    f"U {si(win_v, 'V')}  frames {frames}  lost {lost}",
+                    f"U {si(win_v, 'V')}  frames {decoder.frames}  lost {decoder.lost}",
                     file=sys.stderr if csv is None and args.plot else sys.stdout,
                     flush=True,
                 )
@@ -438,10 +480,15 @@ def stream(dev: usb.core.Device, args: argparse.Namespace) -> int:
         if csv:
             csv.close()
     print(
-        f"total: {frames} frames, {samples} samples, {lost} frames lost",
+        f"total: {decoder.frames} frames, {decoder.samples} samples, {decoder.lost} frames lost"
+        + (
+            f", {decoder.bad} bad, {decoder.stale} stale"
+            if decoder.bad or decoder.stale
+            else ""
+        ),
         file=sys.stderr,
     )
-    return 1 if lost else 0
+    return 1 if decoder.lost else 0
 
 
 def diag_text(reason: int, crumb: int, uptime_s: int, now: float) -> str:
@@ -459,11 +506,41 @@ def diag_text(reason: int, crumb: int, uptime_s: int, now: float) -> str:
     return "\n".join(lines)
 
 
+STATUS_KEYS = (
+    "version", "target", "range", "flags", "baud", "voltage", "current", "power",
+    "charge", "energy", "elapsed_s", "uart_rx", "uart_tx", "uptime_ms",
+)  # fmt: skip
+SAMPLER_FMT = "<IIIIIffIIII"  # 44 B; older firmware sends the first 28 or 36 B
+SAMPLER_KEYS = (
+    "sample_rate", "alert_rate", "i2c_errors", "range_switches", "blanked", "win_min",
+    "win_max", "stream_frames", "stream_dropped", "lcd_flushes", "lcd_pixels",
+)  # fmt: skip
+
+
+def parse_status(raw: bytes) -> dict[str, Any]:
+    """GET_STATUS reply (exactly 44 B) by field; vectors: tests/vectors/proto."""
+    if len(raw) != struct.calcsize(STATUS_FMT):
+        raise ValueError(
+            f"status reply has {len(raw)} B, expected {struct.calcsize(STATUS_FMT)}"
+        )
+    return dict(zip(STATUS_KEYS, struct.unpack(STATUS_FMT, raw), strict=True))
+
+
+def parse_sampler(raw: bytes) -> dict[str, Any]:
+    """GET_SAMPLER reply (28, 36 or 44 B): what an older firmware does not send reads as 0."""
+    size = struct.calcsize(SAMPLER_FMT)
+    if len(raw) < 28:
+        raise ValueError(f"sampler reply has {len(raw)} B, expected at least 28")
+    vals = struct.unpack(SAMPLER_FMT, bytes(raw[:size]).ljust(size, b"\0"))
+    # fields past the reply's end are zero: the 4-byte fields are zeroed whole
+    return dict(zip(SAMPLER_KEYS, vals, strict=True))
+
+
 def status(dev: usb.core.Device) -> str:
     raw = bytes(dev.ctrl_transfer(REQ_IN, GET_STATUS, 0, 0, 64))
-    ver, target, rng, flags, baud, u, i, p, ah, wh, el, rx, tx, up = struct.unpack(
-        STATUS_FMT, raw
-    )
+    ver, target, rng, flags, baud, u, i, p, ah, wh, el, rx, tx, up = parse_status(
+        raw
+    ).values()
     if ver != 1:
         return f"unknown status version {ver}"
     tags = [t for bit, t in ((1, "INA"), (2, "CAL"), (4, "PC-open")) if flags & bit]

@@ -36,7 +36,7 @@ const CLICK_MS: u32 = 120;
 
 struct State {
     rx: Rx,
-    screen: Screen<'static>,
+    screen: Screen<&'static mut [u8]>,
     /// Loss counters already answered with a "hello".
     loss_seen: u32,
     last_hello_ms: u32,

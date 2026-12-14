@@ -40,6 +40,10 @@ cargo fmt --all --check
 cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
 cargo build --locked --release -p dm-core --target $TARGET -Zbuild-std=core
+# dm-proto is shared with the Android app and dmctl: it must stay pure no_std (no std, no ESP / embassy),
+# also on a bare-metal target that has neither atomics nor an allocator
+cargo build --locked --release -p dm-proto --no-default-features --target thumbv6m-none-eabi -Zbuild-std=core
+cargo build --locked --release -p dm-proto --no-default-features --features alloc --target thumbv6m-none-eabi -Zbuild-std=core,alloc
 cargo build --locked --release -p dm-dap --target $TARGET -Zbuild-std=core
 cargo build --locked --release -p dm-ui --target $TARGET -Zbuild-std=core
 cargo clippy --locked --release -p dm-fw --target $TARGET -Zbuild-std=core,alloc -- -D warnings

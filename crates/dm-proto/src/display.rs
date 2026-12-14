@@ -364,12 +364,11 @@ pub fn rgb565(r: u8, g: u8, b: u8) -> u16 {
 /// The receiver's frame (`dm_disp_screen_t`). Packets build the next frame in `build` / `pal`;
 /// `FRAME` copies it to `shown` / `shown_pal`, which is all a renderer looks at: a `HELLO` (it
 /// clears `build`) or the rows of the next frame never show half done. Buffers come from the
-/// caller (PSRAM).
-pub struct Screen<'a> {
-    /// The frame being built.
-    pub build: &'a mut [u8],
-    /// The last complete frame, for the renderer.
-    pub shown: &'a mut [u8],
+/// caller (PSRAM on the firmware: `Screen<&'static mut [u8]>`; a host owns them: `Screen<Box<[u8]>>`
+/// or `Screen<Vec<u8>>`).
+pub struct Screen<B> {
+    build: B,
+    shown: B,
     cap: usize,
     /// Mode width (0 = no `HELLO` yet).
     pub w: u16,
@@ -399,11 +398,11 @@ pub struct Screen<'a> {
     pub inflate: Option<InflateFn>,
 }
 
-impl<'a> Screen<'a> {
+impl<B: AsRef<[u8]> + AsMut<[u8]>> Screen<B> {
     /// Port of `dm_disp_screen_init()`; the capacity in pixels is the shorter buffer.
     #[must_use]
-    pub fn new(build: &'a mut [u8], shown: &'a mut [u8]) -> Self {
-        let cap = build.len().min(shown.len());
+    pub fn new(build: B, shown: B) -> Self {
+        let cap = build.as_ref().len().min(shown.as_ref().len());
         let mut pal = [0u16; 256];
         for (i, p) in pal.iter_mut().enumerate() {
             *p = rgb565(i as u8, i as u8, i as u8);
@@ -435,7 +434,7 @@ impl<'a> Screen<'a> {
             return false;
         }
         let n = usize::from(self.w) * usize::from(self.h);
-        self.shown[..n].copy_from_slice(&self.build[..n]);
+        self.shown.as_mut()[..n].copy_from_slice(&self.build.as_ref()[..n]);
         self.shown_pal = self.pal;
         self.have = true;
         self.copy_pending = false;
@@ -466,7 +465,7 @@ impl<'a> Screen<'a> {
                 self.h = h;
                 self.aspect_w = if n >= 7 { p[5] } else { 0 };
                 self.aspect_h = if n >= 7 { p[6] } else { 0 };
-                self.build[..usize::from(w) * usize::from(h)].fill(0);
+                self.build.as_mut()[..usize::from(w) * usize::from(h)].fill(0);
                 self.copy_pending = false;
                 false
             }
@@ -500,9 +499,9 @@ impl<'a> Screen<'a> {
                 }
                 let len = n - 5;
                 if p[4] == ENC_RAW && len <= total - off {
-                    self.build[off..off + len].copy_from_slice(&p[5..]);
+                    self.build.as_mut()[off..off + len].copy_from_slice(&p[5..]);
                 } else if let (ENC_DEFLATE, Some(inflate)) = (p[4], self.inflate) {
-                    if inflate(&p[5..], &mut self.build[off..total]).is_none() {
+                    if inflate(&p[5..], &mut self.build.as_mut()[off..total]).is_none() {
                         // a broken stream, or one that runs past the frame: what it wrote is
                         // overdrawn by the next frame
                         self.bad += 1;
@@ -532,6 +531,44 @@ impl<'a> Screen<'a> {
         }
     }
 
+    /// The buffer the next frame is built in (the whole buffer, not only `w`×`h`).
+    #[must_use]
+    pub fn build(&self) -> &[u8] {
+        self.build.as_ref()
+    }
+
+    /// The last complete frame's buffer (the whole buffer; the picture is its first `w`×`h` indices).
+    #[must_use]
+    pub fn shown(&self) -> &[u8] {
+        self.shown.as_ref()
+    }
+
+    /// The last complete frame as `w`×`h` RGBA, 4 bytes per pixel in the order R, G, B, A (opaque):
+    /// what Android's `Bitmap.copyPixelsFromBuffer` takes for `ARGB_8888`. The palette is the
+    /// RGB565 one the screen keeps, expanded by replicating the high bits (so 0xF800 is 255, 0, 0).
+    /// Returns the bytes written, or `None` when no frame was shown yet or `dst` is shorter than
+    /// `w * h * 4`.
+    pub fn to_rgba8888(&self, dst: &mut [u8]) -> Option<usize> {
+        let n = usize::from(self.w) * usize::from(self.h);
+        if !self.have || dst.len() < n * 4 {
+            return None;
+        }
+        let mut lut = [[0u8; 4]; 256];
+        for (l, &c) in lut.iter_mut().zip(self.shown_pal.iter()) {
+            let (r, g, b) = ((c >> 11) as u8 & 31, (c >> 5) as u8 & 63, c as u8 & 31);
+            *l = [r << 3 | r >> 2, g << 2 | g >> 4, b << 3 | b >> 2, 255];
+        }
+        for (d, &i) in dst
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .zip(&self.shown.as_ref()[..n])
+        {
+            *d = lut[usize::from(i)];
+        }
+        Some(n * 4)
+    }
+
     /// Port of `dm_disp_scale565()`: `shown` scaled (nearest) to `out_w`×`out_h` in RGB565, written
     /// at `dst` (row stride `dst_stride` pixels).
     pub fn scale565(&self, dst: &mut [u16], dst_stride: usize, out_w: usize, out_h: usize) {
@@ -542,7 +579,7 @@ impl<'a> Screen<'a> {
         let sx_step = (u32::from(self.w) << 16) / out_w as u32;
         for y in 0..out_h {
             let src_y = (y as u32).wrapping_mul(u32::from(self.h)) / out_h as u32;
-            let row = &self.shown[src_y as usize * w..][..w];
+            let row = &self.shown.as_ref()[src_y as usize * w..][..w];
             let d = &mut dst[y * dst_stride..][..out_w];
             let mut sx = 0u32;
             for px in d.iter_mut() {
@@ -675,6 +712,54 @@ impl Wheel {
         };
         self.held = 0;
         Some(e)
+    }
+}
+
+/// The keys a receiver has told the sender are down (`KEY` packets), so that none stays held when the
+/// view goes away: the Android app and `dmctl display` release everything on detach.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct KeyState {
+    held: [u32; 8],
+}
+
+impl KeyState {
+    /// Nothing held.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self { held: [0; 8] }
+    }
+
+    /// Records a press or a release and returns the event to send (a press of a held key is sent
+    /// again, like a key's auto-repeat).
+    pub fn event(&mut self, usage: u8, down: bool) -> KeyEvent {
+        let (word, bit) = (usize::from(usage >> 5), 1u32 << (usage & 31));
+        if down {
+            self.held[word] |= bit;
+        } else {
+            self.held[word] &= !bit;
+        }
+        KeyEvent { usage, down }
+    }
+
+    /// Whether `usage` is held.
+    #[must_use]
+    pub fn is_held(&self, usage: u8) -> bool {
+        self.held[usize::from(usage >> 5)] & (1 << (usage & 31)) != 0
+    }
+
+    /// Whether any key is held.
+    #[must_use]
+    pub fn any_held(&self) -> bool {
+        self.held.iter().any(|&w| w != 0)
+    }
+
+    /// Releases every held key (lowest usage first), calling `f` with each release.
+    pub fn release_all(&mut self, mut f: impl FnMut(KeyEvent)) {
+        for usage in 0..=u8::MAX {
+            if self.is_held(usage) {
+                f(self.event(usage, false));
+            }
+        }
     }
 }
 

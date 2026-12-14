@@ -10,6 +10,7 @@ endpoints, so `dmctl`, the Web UI, `dmtui` and OpenOCD work unchanged. The C fir
 | Crate | What | Tested |
 |---|---|---|
 | `crates/dm-core` | `components/dm_core` in Rust (all 27 modules) + `appimage` (OTA image check) | host: the C suites' cases, the stock golden hashes read from `tests/native/` |
+| `crates/dm-proto` | the wire protocols — sample stream (frames, host `Decoder`), display (COBS packets, `Rx`, `Screen`, wheel / keys), vendor control requests (status parsers, `Command` → control transfer) — pure `no_std`, `Apache-2.0 OR MIT`; shared with `dmctl` and the Android app; `dm-core` re-exports it | host: the vectors the C reference generates (`tests/vectors/proto`), property tests; CI also builds it for `thumbv6m-none-eabi` |
 | `crates/dm-dap` | CMSIS-DAP v2 + SWD bit-bang, pure Rust (port of ARM's `DAP.c` / `SW_DP.c`) | host: a simulated SWD target |
 | `crates/dm-ui` | the display pages, fonts, drawing (LVGL's look, no LVGL) | host: pages rendered and hashed |
 | `crates/dm-fw` | the firmware (Xtensa only): the thin hardware layer under the crates above | build only — on the bench below |

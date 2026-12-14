@@ -1,5 +1,5 @@
 //! Sample stream framing — port of `tests/native/test_stream.cpp`.
-use dm_core::stream::{
+use dm_proto::stream::{
     F_VBUS, FRAME_SIZE, HDR_SIZE, Header, MAX_SAMPLES, Packer, SAMPLE_SIZE, Sample, unpack,
 };
 

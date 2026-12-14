@@ -1,7 +1,9 @@
 //! `tools/xiao-console/dispenc.h` (the test console's `disp` sender) against `dm_display` — the
 //! Rust twin of `tests/native/test_dispenc.cpp`: the same packets byte for byte, and the picture
 //! it sends decodes into the frame the bench expects.
-use dm_core::display::{self, FRAME, HELLO, PIXELS, Rx, RxEvent, Screen, WIRE_MAX_PACKET, dispenc};
+use dm_proto::display::{
+    self, FRAME, HELLO, PIXELS, Rx, RxEvent, Screen, WIRE_MAX_PACKET, dispenc,
+};
 
 #[test]
 fn packets() {
@@ -47,7 +49,7 @@ fn packets() {
 fn picture() {
     let mut scratch = [0u8; dispenc::PACKET_MAX];
     let (mut build, mut shown) = (vec![0u8; 64 * 48], vec![0u8; 64 * 48]);
-    let mut s = Screen::new(&mut build, &mut shown);
+    let mut s = Screen::new(&mut build[..], &mut shown[..]);
     let mut rx = Box::new(Rx::new());
     let mut wire: Vec<u8> = b"disp 3 frames\r\n".to_vec(); // text between the packets
     for n in [0xA5C1u16, 0xA5C2, 0xA5C3] {
@@ -78,13 +80,13 @@ fn picture() {
     let mut bad = 0;
     for y in 0..48u32 {
         for x in 0..64u32 {
-            bad += u32::from(s.shown[(y * 64 + x) as usize] != dispenc::pixel(x, y, 0xA5C3));
+            bad += u32::from(s.shown()[(y * 64 + x) as usize] != dispenc::pixel(x, y, 0xA5C3));
         }
     }
     assert_eq!(bad, 0, "wrong pixels");
     // 0xA5C3 = 1010...: the first cell is a set bit
     assert!(
-        s.shown[0] == 1 && s.shown[63] == 8 && s.shown[40 * 64] == 9,
+        s.shown()[0] == 1 && s.shown()[63] == 8 && s.shown()[40 * 64] == 9,
         "bars and counter"
     );
     assert!(

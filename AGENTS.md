@@ -63,9 +63,15 @@ is the skill for coding agents (keep its recipes working); `tools/install-agent.
 the user's PATH / agent skill directories.
 
 **Rust port (branch `rust`):** a Cargo workspace (`crates/`, `dm-core` = `components/dm_core` in `no_std` Rust,
-its tests share the golden hashes of `tests/native`). `tools/rust.sh` runs everything in the pinned
+its tests share the golden hashes of `tests/native`). `crates/dm-proto` holds the wire protocols (stream, display, control requests) as a pure `no_std`
+crate shared with the Android app — a protocol change = the C code, `make -C tests/native vectors`, then `dm-proto`;
+keep it free of ESP / embassy dependencies and of `unsafe`. `tools/rust.sh` runs everything in the pinned
 `espressif/idf-rust` image (podman, else docker) — the same container and Xtensa toolchain as CI; bare
 `tools/rust.sh` = fmt, clippy, host tests and the ESP32-S3 build. Bring-up on the Mate: `docs/RUST.md`.
+
+Shared protocol vectors (`tests/vectors/proto`: stream frames, status replies, display packets with the expected
+outcome; the Rust crate `dm-proto`, `dmctl.py` and `dmdisplay.py` read them too): the C code is the reference —
+change `tests/native/gen_vectors.cpp` / `vectors_ref.h`, run `make -C tests/native vectors` and commit the result.
 
 Host tools are [uv](https://docs.astral.sh/uv/) scripts with exact PEP 723 pins; CI runs their tests with exactly
 those pins (`uv run --with-requirements tools/dmctl.py …`). The Web UI page is checked against `dmctl web`'s

@@ -1,6 +1,6 @@
 //! Display protocol: the encoder and decoder, byte-exact with `tools/dmdisplay.py` — the Rust twin
 //! of `tests/native/test_display.cpp`.
-use dm_core::display::{
+use dm_proto::display::{
     self, ENC_DEFLATE, FRAME, HELLO, MAX_PACKET, PALETTE, PIXELS, Rx, RxEvent, Screen,
     WIRE_MAX_PACKET, Wheel,
 };
@@ -188,7 +188,7 @@ fn cobs_malformed() {
     assert_eq!(display::cobs_decode_in_place(&mut buf, 3), None);
 }
 
-fn apply_packet(sc: &mut Screen, wire: &[u8], may_copy: bool) {
+fn apply_packet(sc: &mut Screen<&mut [u8]>, wire: &[u8], may_copy: bool) {
     let mut r = Box::new(Rx::new());
     for &b in wire {
         if let RxEvent::Packet { ty, payload } = r.byte(b) {
@@ -197,7 +197,7 @@ fn apply_packet(sc: &mut Screen, wire: &[u8], may_copy: bool) {
     }
 }
 
-fn apply(sc: &mut Screen, f: impl FnOnce(&mut [u8]) -> Option<usize>) {
+fn apply(sc: &mut Screen<&mut [u8]>, f: impl FnOnce(&mut [u8]) -> Option<usize>) {
     let w = wire(f);
     apply_packet(sc, &w, true);
 }
@@ -205,7 +205,7 @@ fn apply(sc: &mut Screen, f: impl FnOnce(&mut [u8]) -> Option<usize>) {
 #[test]
 fn screen() {
     let (mut build, mut shown) = ([0u8; 16], [0u8; 16]);
-    let mut s = Screen::new(&mut build, &mut shown);
+    let mut s = Screen::new(&mut build[..], &mut shown[..]);
     apply(&mut s, |o| display::pixels(0, &[1, 1], o));
     apply(&mut s, |o| display::frame(1, o));
     assert!(
@@ -222,7 +222,7 @@ fn screen() {
     assert!(!s.have, "nothing shown before FRAME");
     apply(&mut s, |o| display::frame(7, o));
     assert!(
-        s.have && s.frames == 1 && s.shown[0] == 1 && s.shown[4] == 0,
+        s.have && s.frames == 1 && s.shown()[0] == 1 && s.shown()[4] == 0,
         "frame shown"
     );
     assert_eq!(s.shown_pal[1], 0xF800, "red in RGB565");
@@ -230,17 +230,17 @@ fn screen() {
     // a HELLO clears what is being built, not what is shown
     apply(&mut s, |o| display::hello(4, 4, 0, 0, o));
     assert!(
-        s.have && s.shown[0] == 1 && s.build[0] == 0,
+        s.have && s.shown()[0] == 1 && s.build()[0] == 0,
         "the shown frame stays"
     );
 
     // the renderer holds `shown`: the copy waits
     let w = wire(|o| display::frame(9, o));
     apply_packet(&mut s, &w, false);
-    assert!(s.copy_pending && s.shown[0] == 1, "pending");
+    assert!(s.copy_pending && s.shown()[0] == 1, "pending");
     assert_eq!(s.lost, 1, "frame 8 lost");
     assert!(
-        s.publish() && s.shown[0] == 0 && !s.copy_pending,
+        s.publish() && s.shown()[0] == 0 && !s.copy_pending,
         "published"
     );
 
@@ -306,7 +306,7 @@ fn fit_and_scale() {
     );
 
     let (mut build, mut shown) = ([0u8; 4], [0u8; 4]);
-    let mut s = Screen::new(&mut build, &mut shown);
+    let mut s = Screen::new(&mut build[..], &mut shown[..]);
     s.apply(HELLO, &[2, 0, 2, 0, 0, 0, 0], true);
     s.apply(PIXELS, &[0, 0, 0, 0, 0, 10, 20, 30, 40], true);
     s.apply(FRAME, &[0, 0], true);
@@ -340,7 +340,7 @@ fn inflate(input: &[u8], out: &mut [u8]) -> Option<usize> {
 #[test]
 fn deflate() {
     let (mut build, mut shown) = ([0u8; 64], [0u8; 64]);
-    let mut s = Screen::new(&mut build, &mut shown);
+    let mut s = Screen::new(&mut build[..], &mut shown[..]);
     s.apply(HELLO, &[8, 0, 8, 0, 0, 0, 0], true);
     let px: Vec<u8> = (0..16usize).map(|i| (i / 4 + 1) as u8).collect();
     let z = compress_to_vec(&px, 1);
@@ -348,11 +348,14 @@ fn deflate() {
     // no inflate supplied: a bad packet
     let w = wire(|o| display::pixels_enc(8, ENC_DEFLATE, &z, o));
     apply_packet(&mut s, &w, true);
-    assert!(s.bad == 1 && s.build[8] == 0, "no inflate: bad");
+    assert!(s.bad == 1 && s.build()[8] == 0, "no inflate: bad");
 
     s.inflate = Some(inflate);
     apply_packet(&mut s, &w, true);
-    assert!(s.bad == 1 && s.build[8..24] == px[..], "rows 1-2 inflated");
+    assert!(
+        s.bad == 1 && s.build()[8..24] == px[..],
+        "rows 1-2 inflated"
+    );
 
     // a stream that would run past the frame's end
     let w = wire(|o| display::pixels_enc(56, ENC_DEFLATE, &z, o));

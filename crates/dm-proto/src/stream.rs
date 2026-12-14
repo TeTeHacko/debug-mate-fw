@@ -185,3 +185,174 @@ pub fn unpack(frame: &[u8; FRAME_SIZE], samples: &mut [Sample; MAX_SAMPLES]) -> 
     }
     Some(h)
 }
+
+// ── the host side ─────────────────────────────────────────────────────────────────────────────
+
+/// What a [`Decoder`] has seen so far.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Stats {
+    /// Frames of the session decoded.
+    pub frames: u64,
+    /// Samples in them.
+    pub samples: u64,
+    /// Frames lost on the device: the gaps in `seq`.
+    pub lost: u64,
+    /// Runs of bytes that were no frame (a damaged header: the decoder resynced).
+    pub bad: u64,
+    /// Frames of another session (what was in flight when streaming was restarted).
+    pub stale: u64,
+}
+
+/// A frame header at the start of `b` (4 bytes decide): the magic, the version and a sample count
+/// that fits. What the decoder looks for when it resyncs.
+#[must_use]
+pub fn header_ok(b: &[u8]) -> bool {
+    b.len() >= 4
+        && u16::from_le_bytes([b[0], b[1]]) == MAGIC
+        && b[2] == VERSION
+        && usize::from(b[3]) <= MAX_SAMPLES
+}
+
+/// Frames out of any chunking of the bulk IN data, as `dmctl stream` and the Android app read them.
+///
+/// * a frame is [`FRAME_SIZE`] bytes; a read may end anywhere, the rest waits ([`Decoder::carry`]);
+/// * a header that is not valid ([`header_ok`]) starts a resync: bytes are skipped one by one until
+///   a valid header; that run is one `bad` however many bytes it spans or how the reads cut it;
+/// * a frame of another session than the one begun is `stale` and dropped;
+/// * `lost` counts the frames missing before a frame (a `seq` ahead of the expected one, 32 bit
+///   wrapping); a `seq` behind (the device restarted its counter) only resets the expectation;
+/// * the sample times are `t0` plus the running sum of the frame's `dt`.
+///
+/// The outcome never depends on the chunking and no input panics: the vectors of the C reference
+/// (`tests/vectors/proto`) and property tests check both.
+#[derive(Clone, Debug)]
+pub struct Decoder {
+    session: u8,
+    resync: bool,
+    expect: Option<u32>,
+    carry: [u8; FRAME_SIZE],
+    fill: usize,
+    stats: Stats,
+}
+
+impl Decoder {
+    /// A decoder for the frames of `session` (what `STREAM` start answered).
+    #[must_use]
+    pub const fn new(session: u8) -> Self {
+        Self {
+            session,
+            resync: false,
+            expect: None,
+            carry: [0; FRAME_SIZE],
+            fill: 0,
+            stats: Stats {
+                frames: 0,
+                samples: 0,
+                lost: 0,
+                bad: 0,
+                stale: 0,
+            },
+        }
+    }
+
+    /// Starts over for a new streaming session: forgets the carry, the expected `seq` and the counters.
+    pub fn begin(&mut self, session: u8) {
+        *self = Self::new(session);
+    }
+
+    /// The session being decoded.
+    #[must_use]
+    pub fn session(&self) -> u8 {
+        self.session
+    }
+
+    /// The counters.
+    #[must_use]
+    pub fn stats(&self) -> Stats {
+        self.stats
+    }
+
+    /// Bytes of an unfinished frame (or of an undecided header) waiting for the next read.
+    #[must_use]
+    pub fn carry(&self) -> usize {
+        self.fill
+    }
+
+    /// Feeds the bytes of one read; `sink` gets every sample of every frame the data completes, in
+    /// order.
+    pub fn push(&mut self, mut data: &[u8], mut sink: impl FnMut(&Sample)) {
+        while !data.is_empty() {
+            if self.fill == 0 {
+                let used = self.process(data, &mut sink);
+                data = &data[used..];
+                // what is left cannot be decided yet: it is shorter than a frame
+                self.carry[..data.len()].copy_from_slice(data);
+                self.fill = data.len();
+                return;
+            }
+            let take = (FRAME_SIZE - self.fill).min(data.len());
+            self.carry[self.fill..self.fill + take].copy_from_slice(&data[..take]);
+            self.fill += take;
+            data = &data[take..];
+            let window = self.carry;
+            let used = self.process(&window[..self.fill], &mut sink);
+            self.carry.copy_within(used..self.fill, 0);
+            self.fill -= used;
+        }
+    }
+
+    /// Decodes as much of `win` as can be decided; returns the bytes consumed. What remains is
+    /// shorter than a frame.
+    fn process(&mut self, win: &[u8], sink: &mut impl FnMut(&Sample)) -> usize {
+        let mut pos = 0;
+        while win.len() - pos >= 4 {
+            let rest = &win[pos..];
+            if !header_ok(rest) {
+                if !self.resync {
+                    self.stats.bad += 1;
+                    self.resync = true;
+                }
+                pos += 1;
+                continue;
+            }
+            if rest.len() < FRAME_SIZE {
+                break;
+            }
+            self.resync = false;
+            self.frame(&rest[..FRAME_SIZE], sink);
+            pos += FRAME_SIZE;
+        }
+        pos
+    }
+
+    fn frame(&mut self, f: &[u8], sink: &mut impl FnMut(&Sample)) {
+        let le32 = |o: usize| u32::from_le_bytes([f[o], f[o + 1], f[o + 2], f[o + 3]]);
+        if f[4] != self.session {
+            self.stats.stale += 1;
+            return;
+        }
+        let seq = le32(8);
+        if let Some(expect) = self.expect {
+            let gap = seq.wrapping_sub(expect) as i32;
+            if gap > 0 {
+                self.stats.lost += u64::from(gap.unsigned_abs());
+            }
+        }
+        self.expect = Some(seq.wrapping_add(1));
+        self.stats.frames += 1;
+        let count = usize::from(f[3]);
+        self.stats.samples += count as u64;
+        let mut t = u64::from(le32(12)) | u64::from(le32(16)) << 32;
+        for i in 0..count {
+            let o = HDR_SIZE + i * SAMPLE_SIZE;
+            t = t.wrapping_add(u64::from(u16::from_le_bytes([f[o], f[o + 1]])));
+            sink(&Sample {
+                t_us: t,
+                current_a: f32::from_bits(le32(o + 4)),
+                voltage_v: f32::from_bits(le32(o + 8)),
+                range: f[o + 2],
+                flags: f[o + 3],
+            });
+        }
+    }
+}
