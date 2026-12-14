@@ -3,10 +3,13 @@
 //! `dm_core::display`), and the wheel / button go back to it as HID key events.
 //!
 //! While the view is shown the bridge's RX task hands the received bytes here instead of to the
-//! scrollback (frames are not text). Decoding runs right in that task: the UART's DMA ring (32 KB)
-//! absorbs the time a DEFLATE packet takes, where C needed a separate task and a stream buffer.
-//! On a loss (damaged packet, a gap in the frame numbers) the view asks the board for its mode and
-//! a whole frame ("hello"), at most once a second, as C does.
+//! scrollback (frames are not text). It only copies them into [`QUEUE`] (64 KB of PSRAM, ~130 ms at
+//! 5 Mbaud; what does not fit is dropped and counted) and [`task`] decodes them, as C's stream
+//! buffer and decoder task. Decoding in the RX task itself made it wait for [`STATE`] while the UI
+//! drew a frame and for the DEFLATE packets: RX turns of up to 45 ms, the UART's DMA ring overran
+//! and its RX FIFO overflowed at 5 Mbaud (found on HW).
+//! On a loss (bytes dropped, a damaged packet, a gap in the frame numbers) the view asks the board
+//! for its mode and a whole frame ("hello"), at most once a second, as C does.
 
 use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -20,11 +23,14 @@ use miniz_oxide::inflate::TINFLStatus;
 use miniz_oxide::inflate::core::{DecompressorOxide, decompress, inflate_flags};
 
 use crate::bridge;
+use crate::cdcring::CdcRing;
 
 /// The largest mode taken (pixels, one byte each: a palette index), as C's `CAP`.
 const CAP: usize = 320 * 240;
 /// "hello": the board answers with its mode and a whole frame (with the literal's trailing 0).
 const HELLO: &[u8] = b"\0hello\r\n\0";
+/// Received bytes waiting for the decoder (PSRAM), as C's `QUEUE`.
+const QUEUE_LEN: usize = 64 * 1024;
 /// Enter + Ctrl stay down this long (a game reads keys once a tic).
 const CLICK_MS: u32 = 120;
 
@@ -44,12 +50,16 @@ static ACTIVE: AtomicBool = AtomicBool::new(false);
 /// invalidation; a 10 ms redraw loop kept core 0 busy and USB waiting behind it).
 pub static NEW_FRAME: embassy_sync::signal::Signal<CriticalSectionRawMutex, ()> =
     embassy_sync::signal::Signal::new();
-/// The next `feed` starts the decoder afresh (nothing was fed while inactive).
+/// The next decoded chunk starts the decoder afresh (nothing was fed while inactive).
 static RESET: AtomicBool = AtomicBool::new(false);
+/// Bytes from the RX task to [`task`]: producer [`feed`] (the RX task), consumer [`task`].
+static QUEUE: CdcRing = CdcRing::new();
+/// Bytes [`feed`] dropped because [`QUEUE`] was full (the decoder behind): a loss for the resync.
+static DROPPED: AtomicU32 = AtomicU32::new(0);
 
 /// Decoder counters since boot, for `DIAG` ([`diag`]): bytes fed, packets decoded, damaged packets
 /// (`Rx::errors`), packets that did not fit (`Screen::bad`), gaps in the frame numbers
-/// (`Screen::lost`), frames shown (`Screen::frames`), the longest `feed` call in µs.
+/// (`Screen::lost`), frames shown (`Screen::frames`), the longest decode of one chunk in µs.
 static FED: AtomicU32 = AtomicU32::new(0);
 static PACKETS: AtomicU32 = AtomicU32::new(0);
 static RX_ERRORS: AtomicU32 = AtomicU32::new(0);
@@ -61,7 +71,7 @@ static FEED_MAX_US: AtomicU32 = AtomicU32::new(0);
 static RX_ERRORS_OLD: AtomicU32 = AtomicU32::new(0);
 
 /// The counters for `DIAG`, in order: bytes fed, packets decoded, damaged packets, packets that
-/// did not fit, lost frames, frames shown, the longest `feed` (µs).
+/// did not fit, lost frames, frames shown, the longest decode of one chunk (µs).
 pub fn diag() -> [u32; 7] {
     [
         FED.load(Ordering::Relaxed),
@@ -76,7 +86,7 @@ pub fn diag() -> [u32; 7] {
 
 /// The decompressor's state (~11 KB) for `inflate`.
 struct Inflater(UnsafeCell<Option<DecompressorOxide>>);
-// SAFETY: only `inflate` touches it, and `inflate` runs only inside `feed`, under `STATE`'s lock.
+// SAFETY: only `inflate` touches it, and `inflate` runs only inside `decode`, under `STATE`'s lock.
 unsafe impl Sync for Inflater {}
 static INFLATER: Inflater = Inflater(UnsafeCell::new(None));
 
@@ -105,7 +115,11 @@ pub fn init() {
     else {
         return;
     };
-    // SAFETY: before any `feed` (boot), so nobody else touches it.
+    let Some(queue) = crate::psram::take(QUEUE_LEN, 0u8) else {
+        return;
+    };
+    QUEUE.init(queue);
+    // SAFETY: before any `decode` (boot), so nobody else touches it.
     unsafe { *INFLATER.0.get() = Some(DecompressorOxide::new()) };
     let mut screen = Screen::new(build, shown);
     screen.inflate = Some(inflate);
@@ -137,8 +151,25 @@ pub fn active() -> bool {
     ACTIVE.load(Ordering::Relaxed)
 }
 
-/// Received bytes (from the bridge's RX task).
-pub async fn feed(data: &[u8]) {
+/// Received bytes (from the bridge's RX task): only queued, never waits.
+pub fn feed(data: &[u8]) {
+    let k = QUEUE.try_write(data);
+    if k < data.len() {
+        DROPPED.fetch_add((data.len() - k) as u32, Ordering::Relaxed);
+    }
+}
+
+/// Decodes what [`feed`] queued (core 0's thread executor, below the RX task's priority).
+#[embassy_executor::task]
+pub async fn task() -> ! {
+    let mut buf = [0u8; 2048];
+    loop {
+        let n = QUEUE.read(&mut buf).await;
+        decode(&buf[..n]).await;
+    }
+}
+
+async fn decode(data: &[u8]) {
     let mut g = STATE.lock().await;
     let Some(s) = g.as_mut() else { return };
     let started = Instant::now();
@@ -166,7 +197,7 @@ pub async fn feed(data: &[u8]) {
     LOST.store(s.screen.lost, Ordering::Relaxed);
     FRAMES.store(s.screen.frames, Ordering::Relaxed);
     FEED_MAX_US.fetch_max(started.elapsed().as_micros() as u32, Ordering::Relaxed);
-    let loss = s.rx.errors + s.screen.bad + s.screen.lost;
+    let loss = DROPPED.load(Ordering::Relaxed) + s.rx.errors + s.screen.bad + s.screen.lost;
     let now = now_ms();
     if loss != s.loss_seen && now.wrapping_sub(s.last_hello_ms) >= 1000 {
         s.loss_seen = loss;

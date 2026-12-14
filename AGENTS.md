@@ -101,7 +101,10 @@ The firmware identifies itself as `XIAO Debug Mate` (`/dev/serial/by-id/usb-*_XI
 bridge to the target); the ROM bootloader as `usb-Espressif_USB_JTAG_serial_debug_unit_<MAC with colons>-if00`.
 There is no console/log output (the USB PHY belongs to TinyUSB). Fallback when the firmware does not respond: hold
 BOOT and connect USB. **Beware:** `esptool --after hard-reset` leaves the S3 in download mode if it got there via BOOT
-— always use `--after watchdog-reset`.
+— use a watchdog reset, and on the bench `tools/romreset.py PORT` (after `--after no-reset`) rather than esptool's
+`--after watchdog-reset`: that one fires with the port still open, which wedges a USB 2.0 hub's port now and then.
+The bootloader (`bootloader_components/usj_detach`) gives the PHY to the OTG core at once, so the ROM's
+USB-Serial-JTAG never shows up while the application starts.
 
 **UI grammar** (`components/dm_core/include/dm_ui.h`, host-tested): the wheel browses at the current level and
 never leaves it, a click acts or goes deeper, a long press goes one level up — keep it for every new page.

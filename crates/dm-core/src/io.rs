@@ -97,6 +97,16 @@ pub fn ultrasonic_cm(p: &[Pulse]) -> Option<f64> {
         .map(|w| f64::from(w[1].us) / 58.0)
 }
 
+/// Rising edges counted between two reads of a hardware counter that returns to 0 at `limit`
+/// (PCNT's high limit): one wrap at most, so the counter has to be read more often than it can
+/// count up to `limit` (found on HW: one read per 100 ms lost the wraps of 100 kHz, 30000 counts
+/// every 300 ms of it — it showed 13.9 kHz).
+#[must_use]
+pub fn count_delta(prev: i16, now: i16, limit: i32) -> u32 {
+    let (a, b) = (i32::from(now), i32::from(prev));
+    (if a >= b { a - b } else { a + limit - b }) as u32
+}
+
 /// Port of `dm_io_freq()`: rising edges counted over `window_us` → Hz (0 for an empty window).
 #[must_use]
 pub fn io_freq(rising: u32, window_us: u32) -> f64 {

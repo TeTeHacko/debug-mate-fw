@@ -12,8 +12,11 @@
 //! a descriptor at every pause) the DMA ran off its NULL end and stopped silently, the UART FIFO
 //! overflowing; and a few large descriptors were eaten by small transfers, each EOF using up a
 //! whole one. A task drains *everything* the DMA closed on every turn (1 ms) into the monitor, the
-//! scrollback (PSRAM) or the display view, and into [`CDC_OUT`]; the RX side never waits for the
-//! host: what the pipe cannot take is dropped and counted. If the ring truly fills, the DMA stops
+//! scrollback (PSRAM) or the display view's queue, and into [`CDC_OUT`]. It runs on core 0's
+//! interrupt executor beside the CDC task, above the UI and the other thread-executor tasks: among
+//! them it was polled only between their awaits, turns of up to 45 ms, and the ring overran at
+//! 5 Mbaud. The RX side never waits for the host: what the pipe cannot take is dropped and
+//! counted. If the ring truly fills, the DMA stops
 //! at the owner check, the task counts an overrun and restarts it; if UHCI stops taking the UART's
 //! bytes without any stop flag, a full RX FIFO with nothing arriving restarts it too (the stall
 //! detector, a safety net: 0 restarts in the bursty and continuous 5 Mbaud tests).
@@ -456,6 +459,7 @@ static RX_PIN: StaticCell<Input<'static>> = StaticCell::new();
 /// Starts the bridge at `baud` towards `grove` (from the settings).
 pub fn start(
     spawner: embassy_executor::Spawner,
+    fast: embassy_executor::SendSpawner,
     hw: Hw,
     cdc: (Receiver<'static, UsbDriver>, ControlChanged<'static>),
     baud: u32,
@@ -498,7 +502,10 @@ pub fn start(
     let ring = CircRxBuf::new(esp_hal::dma_rx_stream_buffer!(RX_RING, RX_CHUNK));
 
     let (receiver, control) = cdc;
-    spawner.spawn(rx_task(rx, ring).expect("spawned once"));
+    // On the CDC task's interrupt executor (core 0, `main.rs`): above the UI, the display decoder
+    // and everything else of core 0's thread executor, so the ring is drained every ~1 ms whatever
+    // they do (between their awaits it waited up to 45 ms and overran at 5 Mbaud).
+    fast.spawn(rx_task(RxHw(rx, ring)).expect("spawned once"));
     spawner.spawn(tx_task(tx.uart_tx).expect("spawned once"));
     spawner.spawn(host_task(receiver, control).expect("spawned once"));
 
@@ -607,10 +614,18 @@ fn uart_config(baud: u32) -> Config {
         .with_clock_source(ClockSource::Apb)
 }
 
-/// Target → host: drains the DMA ring into the monitor, the scrollback (or the display view) and
-/// [`CDC_OUT`].
+/// The RX side's UHCI channel and DMA ring, moved to [`rx_task`] on its interrupt executor.
+struct RxHw(UhciRx<'static, Async>, CircRxBuf);
+
+// SAFETY: made on core 0 by `start` and used only by `rx_task`, which runs on core 0's interrupt
+// executor: the peripheral and its ring never cross cores, they only change owner once.
+unsafe impl Send for RxHw {}
+
+/// Target → host: drains the DMA ring into the monitor, the scrollback (or the display view's
+/// queue) and [`CDC_OUT`]. Never waits for anything but its 1 ms timer.
 #[embassy_executor::task]
-async fn rx_task(rx: UhciRx<'static, Async>, ring: CircRxBuf) -> ! {
+async fn rx_task(hw: RxHw) -> ! {
+    let RxHw(rx, ring) = hw;
     let mut transfer = start_rx(rx, ring);
     let mut buf = [0u8; 2048];
     // The DMA stops only when every descriptor is full (an EOF just closes one and it moves on):
@@ -673,7 +688,7 @@ async fn rx_task(rx: UhciRx<'static, Async>, ring: CircRxBuf) -> ! {
             }
             if crate::dispview::active() {
                 // Frames, not text: the scrollback would fill with noise.
-                crate::dispview::feed(data).await;
+                crate::dispview::feed(data);
             } else {
                 LOG.lock(|l| {
                     let mut l = l.borrow_mut();

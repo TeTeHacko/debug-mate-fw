@@ -50,6 +50,10 @@ panic (it resets) or a hang (5 s watchdog) before that makes the bootloader go b
 firmware. Back to C on purpose: `tools/dmctl.py update <C release .zip>` through the Rust OTA, or
 `tools/flash.sh` (1200 bps touch → ROM; BOOT button + USB if nothing answers).
 
+The bootloader is not part of a Rust pre-release (an app image, like every update over USB): a changed
+bootloader reaches a Mate only with the C release's zip flashed over the ROM (`tools/flash.sh`, or
+`esptool` with the zip's `flash_args`) — do that first, then the Rust image is a plain `dmctl update`.
+
 Settings: the Rust firmware keeps its own in the `storage` partition and starts with defaults
 once; the C firmware's NVS is left alone.
 
@@ -79,8 +83,12 @@ Each step names the command that shows it works; what failed becomes an issue.
 
 ## Status
 
-`tools/bench_test.py --image target/dm-fw.bin --soak 5` passes all 18 parts against the Rust build
-(2026-12-08). Measured against C v0.3.3 on the same Mate (UC96 for power):
+`tools/bench_test.py --image target/dm-fw.bin --soak 30 --rollback <v0.2.0 release>.zip` passes all 23 parts
+against the Rust build, as it does against the C firmware on the same Mate and test XIAO (2026-12-14: C and
+Rust 23/23; soak 30 min: sampler >= 4995 / 4866 S/s, internal heap minimum 41576 / 45628 B, OTA
+9 / 8 s, app image 1054 KB / 795 KB).
+
+Measured against C v0.3.3 on the same Mate (UC96 for power):
 
 | | C | Rust |
 |---|---|---|

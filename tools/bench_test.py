@@ -16,9 +16,15 @@ port mode it found), the target is reset over SWD between parts. No hands needed
 
 Parts (each PASS / FAIL with what it saw; the exit code is the number of failures):
   identify       Mate version, INA228 + calibration, the target over SWD (FICR, probe)
-  uart           console banner after a reset, 40 numbered lines without a loss
-  autobaud       the target switches to 230400 Bd: `baud auto` measures it, 20 lines at it
-  fastbaud       20 lines at 921600 and 1000000 Bd, 5 after the Mate restarted at 921600
+  uart           console banner after a reset (its crystal on: `clock xtal`), 40 numbered lines
+                 without a loss
+  uartrx         the other direction: 200 CRC-checked lines through the Mate at 115200 and at
+                 921600 Bd (the console's crystal), counted by the console (`rxtest`): all ok, no
+                 UART errors
+  autobaud       the target switches to 230400 Bd (crystal on): `baud auto` measures it, 20 lines
+                 at it; a failure prints the console's receive diagnostics (`rxstat`, read over SWD)
+  fastbaud       20 lines at 921600 and 1000000 Bd (the console's default clock), 5 after the Mate
+                 restarted at 921600
   pins           the nRF52840 pin state over SWD
   sniff          the target as an I2C bus exerciser: a minute of sniffing, no overruns
   simulator      every emulated device (and other addresses) read by the exerciser; the
@@ -27,6 +33,11 @@ Parts (each PASS / FAIL with what it saw; the exit code is the number of failure
   la             a logic-analyzer capture triggered on an I2C START, decoded
   crossed        the exerciser with SDA / SCL swapped: the sniffer and the device follow
   xiao-master    the Mate's I2C master on the XIAO port against the console as a slave (i2cs)
+  i2cfast        the exerciser at 400 kHz with reads of 1, 2, 7, 16, 32 bytes: the emulated device
+                 decodes them, the sniffer keeps up for 15 s; the Mate's master reads 1-32 bytes of
+                 a known pattern from a slave that stretches SCL
+  freq           the console's `pwm` on D6 / D7: the Mate's IO levels measure 1 kHz and 100 kHz
+                 (0.1 %), the logic analyzer the period and the quarter-period phase of `both`
   io             IO levels and the XIAO port's pull-ups
   stream         5 s of the sample stream: no frame lost
   screen         screenshot, a remote wheel turn and back
@@ -44,7 +55,7 @@ Parts (each PASS / FAIL with what it saw; the exit code is the number of failure
                  merged one refused, the Mate still runs
   coredump       a crash on purpose: the dump's reason and backtrace (symbolized), then erased
   rollback       (--rollback OLD.zip, a release before the USB update) installed over USB, the
-                 Mate reset through the ROM: it goes back (esptool via uv)
+                 Mate reset through the ROM: it goes back (tools/romreset.py)
   soak           (--soak MIN) the device emulated and read for MIN minutes: no reset, heap,
                  sampler rate, no overruns, still decoding
 """
@@ -62,6 +73,7 @@ import subprocess
 import sys
 import threading
 import time
+import traceback
 import urllib.request
 from collections.abc import Callable
 from pathlib import Path
@@ -78,7 +90,11 @@ DMCTL = [str(ROOT / "tools/dmctl.py")]
 
 
 class Fail(Exception):
-    pass
+    """A failed check; `extra` = context lines the report prints under it."""
+
+    def __init__(self, msg: str, extra: list[str] | None = None) -> None:
+        super().__init__(msg)
+        self.extra = extra or []
 
 
 def check(cond: bool, what: str) -> None:
@@ -107,6 +123,67 @@ def target_id() -> str:
 
 def target_reset() -> None:
     openocd("reset run")
+
+
+RXSTAT_ADDR = 0x2003E000  # tools/xiao-console/link.ld, section .rxstat
+RXSTAT_MAGIC = 0x52585354
+
+
+def parse_rxstat(text: str) -> dict[str, Any] | None:
+    """The console's receive diagnostics from OpenOCD's `mdw 0x2003E000 200` (layout: the header of
+    tools/xiao-console/console.c): counters and the last bytes oldest first as
+    (index, byte, ERRORSRC, read time us, arrival time us); None = no valid struct."""
+    words: list[int] = []
+    for line in text.splitlines():
+        m = re.match(r"\s*0x[0-9a-f]+:((?:\s+[0-9a-f]{8})+)\s*$", line)
+        if m:
+            words += [int(w, 16) for w in m[1].split()]
+    if len(words) < 8 + 3 * 64 or words[0] != RXSTAT_MAGIC:
+        return None
+    total = words[2]
+    n = min(total, 64)
+    ring = []
+    for idx in range(total - n, total):
+        t_read, t_arrive, tail = words[8 + 3 * (idx % 64) : 11 + 3 * (idx % 64)]
+        ring.append((idx, tail & 0xFF, tail >> 8 & 0xFF, t_read, t_arrive))
+    return {
+        "total": total,
+        "ovr": words[3],
+        "par": words[4],
+        "frm": words[5],
+        "brk": words[6],
+        "ring": ring,
+    }
+
+
+def format_rxstat(st: dict[str, Any], last: int = 24) -> list[str]:
+    """Report lines: the counters, then the last bytes (index, byte, errors, read - arrival in us)."""
+    head = (
+        f"console rxstat: {st['total']} bytes received, ovr={st['ovr']} par={st['par']} "
+        f"frm={st['frm']} brk={st['brk']}; last {min(last, len(st['ring']))} bytes "
+        "(index byte ERRORSRC read-arrival us):"
+    )
+    out = [head]
+    for idx, byte, err, t_read, t_arrive in st["ring"][-last:]:
+        ch = chr(byte) if 32 <= byte < 127 else "."
+        out.append(
+            f"  {idx:5d} {byte:02x} {ch} err={err:x} {(t_read - t_arrive) & 0xFFFFFFFF} us"
+        )
+    return out
+
+
+def console_rxstat() -> dict[str, Any] | None:
+    """The console's receive diagnostics, read over SWD without touching its UART."""
+    return parse_rxstat(openocd(f"mdw {RXSTAT_ADDR:#x} {8 + 3 * 64}"))
+
+
+def rxstat_context() -> list[str]:
+    """For a failed part's report: the console's rxstat lines, or why there are none."""
+    try:
+        st = console_rxstat()
+    except Exception as e:  # noqa: BLE001 — diagnostics must not hide the failure
+        return [f"console rxstat: not readable ({type(e).__name__}: {e})"]
+    return format_rxstat(st) if st else ["console rxstat: no valid struct over SWD"]
 
 
 # ── the Mate ───────────────────────────────────────────────────────────────
@@ -193,6 +270,16 @@ class Bench:
             "no console banner after a reset",
         )
 
+    def xtal(self) -> None:
+        """The console's crystal for its UART (`clock xtal`): the baud rates are exact."""
+        s = self.seq()
+        self.send("clock xtal")
+        lines = self.wait_log(s, lambda ls: any("clock: xtal" in x for x in ls), 5)
+        check(
+            any("clock: xtal" in x for x in lines),
+            "the console did not take `clock xtal`",
+        )
+
     def exerciser(self, crossed: bool = False) -> None:
         self.console()
         self.send("i2cx" if crossed else "i2c")
@@ -206,6 +293,17 @@ class Bench:
 
     def live(self) -> str:
         return str(dm.port_live(self.dev))
+
+    def log_tail(self, n: int = 20) -> list[str]:
+        """The Mate's last n log lines (oldest first), for a failed part's report."""
+        out = []
+        with contextlib.suppress(*dm.LINK_ERRORS):
+            for back in range(n):
+                line = dm.log_line(self.dev, back)
+                if not line:
+                    break
+                out.append(line[3])
+        return out[::-1]
 
 
 # ── the parts ──────────────────────────────────────────────────────────────
@@ -237,6 +335,7 @@ def t_identify(b: Bench, a: argparse.Namespace) -> str:
 
 def t_uart(b: Bench, a: argparse.Namespace) -> str:
     b.console()
+    b.xtal()
     s = b.seq()
     b.send("burst 40")
     lines = b.wait_log(
@@ -259,6 +358,14 @@ def t_uart(b: Bench, a: argparse.Namespace) -> str:
 
 def t_autobaud(b: Bench, a: argparse.Namespace) -> str:
     b.console()
+    b.xtal()  # the reference must be exact
+    try:
+        return autobaud_steps(b)
+    except Fail as e:  # where did the bytes go: the console's own view of its receiver
+        raise Fail(str(e), e.extra + rxstat_context()) from e
+
+
+def autobaud_steps(b: Bench) -> str:
     b.send("baud 230400")
     time.sleep(0.3)
     b.dev.ctrl_transfer(dm.REQ_IN, dm.AUTOBAUD, 1, 0, 17)
@@ -300,9 +407,80 @@ def burst_ok(b: Bench, n: int) -> int:
     return len({x for x in lines if re.search(pat, x)})
 
 
+def rxtest_line(i: int, n: int) -> str:
+    """One line of the console's `rxtest`: text, then the CRC-8 (polynomial 0x07) of it in hex."""
+    text = f"rx {i}/{n} 0123456789abcdefghijklmnopqrstuvwxyz"
+    crc = 0
+    for byte in text.encode():
+        crc ^= byte
+        for _ in range(8):
+            crc = (crc << 1 ^ 0x07 if crc & 0x80 else crc << 1) & 0xFF
+    return f"{text} {crc:02x}"
+
+
+def parse_rxtest(lines: list[str]) -> dict[str, int] | None:
+    """The console's "rxtest: ok/n lines, bad, lost, errors ovr= frm=" verdict in the log."""
+    for x in lines:
+        m = re.search(
+            r"rxtest: (\d+)/(\d+) lines, (\d+) bad, (\d+) lost, errors ovr=(\d+) frm=(\d+)"
+            r"(?: par/brk=(\d+))?",
+            x,
+        )
+        if m:
+            keys = ("ok", "n", "bad", "lost", "ovr", "frm", "other")
+            return {k: int(v or 0) for k, v in zip(keys, m.groups(), strict=True)}
+    return None
+
+
+def rxtest_run(b: Bench, n: int, rate: int) -> str:
+    """n lines through the Mate to the console, which counts them; Fail with its verdict."""
+    s = b.seq()
+    b.send(f"rxtest {n}")
+    lines = b.wait_log(s, lambda ls: any("rxtest: ready" in x for x in ls), 5)
+    check(
+        any("rxtest: ready" in x for x in lines), "the console did not start `rxtest`"
+    )
+    s = b.seq()
+    dm.uart_send(
+        b.dev, "".join(rxtest_line(i, n) + "\n" for i in range(1, n + 1)).encode()
+    )
+    lines = b.wait_log(s, lambda ls: parse_rxtest(ls) is not None, 15)
+    r = parse_rxtest(lines)
+    check(r is not None, "no `rxtest:` verdict from the console")
+    assert r
+    bad = f"{r['ok']}/{n} ok, {r['bad']} bad, {r['lost']} lost, ovr={r['ovr']} frm={r['frm']} other={r['other']}"
+    if r["ok"] != n or r["bad"] or r["lost"] or r["ovr"] or r["frm"] or r["other"]:
+        raise Fail(f"at {rate} Bd: {bad}", rxstat_context())
+    return f"{rate} Bd: {n}/{n} ok"
+
+
+def t_uartrx(b: Bench, a: argparse.Namespace) -> str:
+    """The Mate -> target direction: the console counts what arrives (and its UART errors)."""
+    b.console()
+    b.xtal()
+    done = []
+    try:
+        for rate in (115200, 921600):
+            if rate != 115200:
+                b.send(f"baud {rate}")
+                time.sleep(0.3)
+                b.dev.ctrl_transfer(dm.REQ_OUT, dm.SET_BAUD, rate & 0xFFFF, rate >> 16)
+                b.send("")  # ends the target's beacon
+                time.sleep(0.3)
+            done.append(rxtest_run(b, 200, rate))
+    finally:
+        with contextlib.suppress(*dm.LINK_ERRORS):
+            b.send("baud 115200")
+            time.sleep(0.3)
+            b.uart(115200)
+            b.send("")
+    return ", ".join(done) + ", no UART errors"
+
+
 def t_fastbaud(b: Bench, a: argparse.Namespace) -> str:
-    """The console's fast rates both ways (its crystal from 460800 Bd), and a Mate that restarts
-    while the console runs at 921600 (its ROM log at 115200 on the line): the console answers."""
+    """The console's fast rates both ways (on its default clock, the internal oscillator: the rates
+    have to work without the crystal too), and a Mate that restarts while the console runs at 921600
+    (its ROM log at 115200 on the line): the console answers."""
     b.console()
     try:
         for rate in (921600, 1000000):
@@ -486,6 +664,18 @@ def t_la(b: Bench, a: argparse.Namespace) -> str:
     return f"{len(samples)} samples, {len(dec)} I2C transactions decoded"
 
 
+def dmctl_i2c(*argv: str) -> str:
+    """`dmctl i2c … --xiao` (the Mate's master on the XIAO port): its output."""
+    r = subprocess.run(
+        DMCTL + ["i2c", *argv, "--xiao"],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    return r.stdout.strip()
+
+
 def t_xiao_master(b: Bench, a: argparse.Namespace) -> str:
     """The Mate's I2C master on the XIAO port against the console's slave (`i2cs`, 0x42)."""
     b.console()
@@ -497,16 +687,7 @@ def t_xiao_master(b: Bench, a: argparse.Namespace) -> str:
         "arriving in I2C on XIAO did not start as the sniffer",
     )
 
-    def run(*argv: str) -> str:
-        r = subprocess.run(
-            DMCTL + ["i2c", *argv, "--xiao"],
-            capture_output=True,
-            text=True,
-            timeout=30,
-            check=False,
-        )
-        return r.stdout.strip()
-
+    run = dmctl_i2c
     scan = run("scan")
     check("0x42" in scan, f"scan: {scan!r}")
     check(run("read", "0x42", "0x00", "1") == "ok: a5", "id register")
@@ -515,6 +696,177 @@ def t_xiao_master(b: Bench, a: argparse.Namespace) -> str:
     check(back == "ok: 00 5a c3", f"read back across 0x0F/0x10: {back!r}")
     check(dm.port_info(b.dev)["role"] == "master", "not the master")
     return "slave 0x42 found, id read, 2 bytes written and read back"
+
+
+def sniff_read_lengths(lines: list[str], addr: int, reg: int = 0) -> set[int]:
+    """The byte counts of the reads "0xAA W RR | R b0 b1 …" of one register in the log. A long read's
+    line is cut at the sniffer's line cap, so the decoder's "(N bytes)" annotation is the count when
+    there is one, else the bytes printed."""
+    out = set()
+    for i, x in enumerate(lines):
+        m = re.search(rf"0x{addr:02X} W {reg:02X} \| R ((?:[0-9A-F]{{2}} ?)+)", x)
+        if m:
+            # a line longer than a log slot continues in the next one(s): the annotation is there
+            tail = x
+            for y in lines[i + 1 : i + 3]:
+                if re.match(r"0x[0-9A-F]{2} ", y):
+                    break
+                tail += y
+            ann = re.search(r"\((\d+) bytes\)", tail)
+            out.add(int(ann[1]) if ann else len(m[1].split()))
+    return out
+
+
+def lengths_seen(want: set[int], seen: set[int]) -> set[int]:
+    """The wanted read lengths found in `seen`; the decoder counts a 32-byte read as 31, so for the
+    longest ones one byte less is accepted."""
+    return {w for w in want if w in seen or (w >= 24 and w - 1 in seen)}
+
+
+def slave_pattern(n: int) -> str:
+    """What `dmctl i2c read 0x42 0x80 N` prints for the console slave's pattern (00 01 02 …)."""
+    return "ok: " + " ".join(f"{i:02x}" for i in range(n))
+
+
+def t_i2cfast(b: Bench, a: argparse.Namespace) -> str:
+    """400 kHz: reads of 1-32 bytes decoded by the emulated device, a 15 s sniff without overruns,
+    then the Mate's master against a slave that stretches SCL and answers a known pattern."""
+    b.console()
+    b.send("i2c 400 long")
+    time.sleep(0.3)
+    b.emulate("bmp280", 0, temp=18.2, press=995.4)
+    want = {1, 2, 7, 16, 32}
+    seen: set[int] = set()
+    end, lines = time.monotonic() + 25, []
+    while time.monotonic() < end and lengths_seen(want, seen) != want:
+        lines = b.log_after(b.seq() - 400)
+        seen = sniff_read_lengths(lines, 0x77)
+        time.sleep(1)
+    check(
+        lengths_seen(want, seen) == want,
+        f"reads of {sorted(want - lengths_seen(want, seen))} bytes not decoded (seen {sorted(seen)})",
+    )
+    expect_decode(b, r"data -> 18\.2 C  995\.4 hPa", 12)
+    dm.port_info(b.dev, "i2c", role="sniff")
+    time.sleep(3)
+    n0, _ = sniff_counts(b.live())
+    time.sleep(15)
+    n1, o1 = sniff_counts(b.live())
+    check(n1 - n0 > 15 * 30, f"{n1 - n0} transactions in 15 s at 400 kHz")
+    check(o1 == 0, f"{o1} sampler overruns at 400 kHz")
+    # the Mate's master (100 kHz) against the console's slave: a pattern, with SCL stretched
+    for stretch in (500, 2000):
+        b.console()
+        b.send(f"i2cs stretch {stretch}")
+        time.sleep(0.3)
+        dm.port_info(b.dev, "i2c", role="master")
+        for n in (1, 7, 32):
+            got = dmctl_i2c("read", "0x42", "0x80", str(n))
+            check(
+                got == slave_pattern(n),
+                f"{n} bytes with SCL stretched {stretch} us: {got!r}",
+            )
+    return f"{len(seen)} read lengths decoded at 400 kHz, {n1 - n0} transactions sniffed, stretched reads of 1-32 B ok"
+
+
+def io_freq(live: str, pin: str) -> float | None:
+    """The frequency the Mate's IO levels view shows for a pin ("D6  H  1.000 kHz  1234 edges")."""
+    m = re.search(rf"{pin}\s+[HL]\s+([\d.]+) ([kMm]?)Hz", live)
+    return float(m[1]) * {"k": 1e3, "M": 1e6, "m": 1e-3, "": 1.0}[m[2]] if m else None
+
+
+def edge_phase(
+    samples: list[int], ref: int = 0, other: int = 1
+) -> tuple[float, float] | None:
+    """Rising edges of two lanes of a logic-analyzer capture (bit numbers in the 2-bit samples): the
+    mean period of `ref` and the mean delay from its rising edge to the next rising edge of `other`,
+    both in samples; None = fewer than 3 edges."""
+
+    def rises(bit: int) -> list[int]:
+        return [
+            i
+            for i in range(1, len(samples))
+            if samples[i] >> bit & 1 and not samples[i - 1] >> bit & 1
+        ]
+
+    ra, rb = rises(ref), rises(other)
+    if len(ra) < 3 or not rb:
+        return None
+    delays = []
+    for t in ra[:-1]:
+        nxt = next((x for x in rb if x > t), None)
+        if nxt is not None:
+            delays.append(nxt - t)
+    if not delays:
+        return None
+    return (ra[-1] - ra[0]) / (len(ra) - 1), sum(delays) / len(delays)
+
+
+def pwm_start(b: Bench, cmd: str, seconds: int) -> float:
+    """`pwm …` on the console (UART mode); returns when it ends. The Mate's port is left to the caller."""
+    b.uart()
+    s = b.seq()
+    b.send(cmd)
+    lines = b.wait_log(s, lambda ls: any(x.startswith("pwm:") for x in ls), 5)
+    check(any(x.startswith("pwm:") for x in lines), f"the console did not take `{cmd}`")
+    return time.monotonic() + seconds
+
+
+def pwm_wait(b: Bench, end: float) -> None:
+    """Until the console's pwm is over and its UART is back (the Mate on UART again): `info` answers."""
+    time.sleep(max(0.0, end - time.monotonic()) + 1.0)
+    b.uart()
+    time.sleep(0.3)
+    s = b.seq()
+    b.send("info")
+    lines = b.wait_log(s, lambda ls: any("UART on D6/D7" in x for x in ls), 5)
+    check(
+        any("UART on D6/D7" in x for x in lines),
+        "the console's UART did not come back after pwm",
+    )
+
+
+def t_freq(b: Bench, a: argparse.Namespace) -> str:
+    """`pwm` on D6 / D7 from the console's crystal against the Mate's measurements."""
+    b.console()
+    got = []
+    end = pwm_start(b, "pwm 1000 50 d6 7", 7)
+    dm.port_info(b.dev, "io", "levels")
+    time.sleep(3)
+    f = io_freq(b.live(), "D6")
+    pwm_wait(b, end)
+    check(f is not None and abs(f - 1000) <= 1.0, f"D6 at 1 kHz measured {f} Hz")
+    got.append(f"1 kHz: {f:.0f} Hz")
+    end = pwm_start(b, "pwm 100000 50 both 9", 9)
+    dm.port_info(b.dev, "io", "levels")
+    time.sleep(3)
+    live = b.live()
+    f6, f7 = io_freq(live, "D6"), io_freq(live, "D7")
+    st = dm.la_status(b.dev, "edge", 30)
+    for _ in range(40):
+        if st["state"] == "done":
+            break
+        time.sleep(0.25)
+        st = dm.la_status(b.dev)
+    check(st["state"] == "done", f"logic analyzer capture {st['state']}")
+    samples = dm.la_samples(dm.la_read(b.dev, st["len"]))
+    pwm_wait(b, end)
+    check(f6 is not None and abs(f6 - 100000) <= 100, f"D6 at 100 kHz measured {f6} Hz")
+    check(f7 is not None and abs(f7 - 100000) <= 100, f"D7 at 100 kHz measured {f7} Hz")
+    ph = edge_phase(samples)
+    check(ph is not None, "no edges in the logic-analyzer capture")
+    assert ph
+    period, delay = ph
+    want = st["rate"] / 100000
+    check(abs(period - want) <= 0.5, f"period {period:.2f} samples, expected {want:g}")
+    check(
+        abs(delay - want / 4) <= 1.0,
+        f"D7 {delay:.2f} samples after D6, expected {want / 4:g}",
+    )
+    got.append(
+        f"100 kHz: D6 {f6:.0f}, D7 {f7:.0f} Hz, period {period:.2f}, D7 {delay:.2f} samples late"
+    )
+    return "; ".join(got)
 
 
 def t_crossed(b: Bench, a: argparse.Namespace) -> str:
@@ -963,26 +1315,10 @@ def rom_reset(b: Bench) -> None:
             break
         time.sleep(0.25)
     check(port.exists(), f"{port.name} did not appear")
+    # tools/romreset.py, not esptool's --after watchdog-reset: the reset comes after the port is
+    # closed, so nothing is in flight through a USB 2.0 hub's transaction translator
     subprocess.run(
-        [
-            "uv",
-            "run",
-            "-q",
-            "--with",
-            "esptool",
-            "python",
-            "-m",
-            "esptool",
-            "--chip",
-            "esp32s3",
-            "-p",
-            str(port),
-            "--before",
-            "no-reset",
-            "--after",
-            "watchdog-reset",
-            "read-mac",
-        ],
+        [str(ROOT / "tools/romreset.py"), str(port)],
         capture_output=True,
         timeout=60,
         check=False,
@@ -1043,6 +1379,7 @@ def t_soak(b: Bench, a: argparse.Namespace) -> str:
 PARTS: list[tuple[str, Callable[[Bench, argparse.Namespace], str]]] = [
     ("identify", t_identify),
     ("uart", t_uart),
+    ("uartrx", t_uartrx),
     ("autobaud", t_autobaud),
     ("fastbaud", t_fastbaud),
     ("pins", t_pins),
@@ -1052,6 +1389,8 @@ PARTS: list[tuple[str, Callable[[Bench, argparse.Namespace], str]]] = [
     ("la", t_la),
     ("crossed", t_crossed),
     ("xiao-master", t_xiao_master),
+    ("i2cfast", t_i2cfast),
+    ("freq", t_freq),
     ("io", t_io),
     ("stream", t_stream),
     ("screen", t_screen),
@@ -1180,19 +1519,27 @@ def run_parts(a: argparse.Namespace) -> int:
         if (only and name not in only) or (not only and skip.get(name)):
             continue
         t0 = time.monotonic()
+        # a failed part's context: where it crashed, the Mate's log
+        extra: list[str] = []
         try:
             detail, ok = fn(b, a), True
         except Fail as e:
             detail, ok = str(e), False
+            extra = list(e.extra)
         except Exception as e:  # noqa: BLE001 — a crashed part is a failed part
             detail, ok = f"{type(e).__name__}: {e}", False
+            extra = traceback.format_exc().rstrip().splitlines()[-9:-1]
             with contextlib.suppress(Fail):
                 b.refind(20)
+        if not ok:
+            extra += ["the Mate's log:"] + [f"  {x}" for x in b.log_tail()]
         results.append(ok)
         print(
             f"{'PASS' if ok else 'FAIL'}  {name:<10} {time.monotonic() - t0:6.1f} s  {detail}",
             flush=True,
         )
+        for x in extra:
+            print(f"      | {x}", flush=True)
     with contextlib.suppress(*dm.LINK_ERRORS):
         dm.port_info(b.dev, port0["mode"], port0["io"], port0["role"])
         b.dev.ctrl_transfer(dm.REQ_OUT, dm.SET_TARGET, int(port0["port"] == "grove"), 0)

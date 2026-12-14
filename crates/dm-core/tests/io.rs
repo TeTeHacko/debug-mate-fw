@@ -1,5 +1,5 @@
 //! Port of `tests/native/test_io.cpp`: DHT11 / DHT22 frames, ultrasonic echo, frequency.
-use dm_core::io::{Pulse, dht_decode, io_freq, ultrasonic_cm};
+use dm_core::io::{Pulse, count_delta, dht_decode, io_freq, ultrasonic_cm};
 
 fn p(level: u8, us: u32) -> Pulse {
     Pulse { level, us }
@@ -82,4 +82,15 @@ fn frequency() {
         near(io_freq(250, 250_000), 1000.0) && io_freq(5, 0) == 0.0,
         "frequency"
     );
+}
+
+#[test]
+fn counter_wrap() {
+    assert_eq!(count_delta(100, 600, 30_000), 500, "no wrap");
+    assert_eq!(
+        count_delta(29_900, 400, 30_000),
+        500,
+        "one wrap, back to 0 at the limit"
+    );
+    assert_eq!(count_delta(7, 7, 30_000), 0, "nothing counted");
 }

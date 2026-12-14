@@ -7,6 +7,7 @@ Run with the script's own pinned dependencies:
 from __future__ import annotations
 
 import argparse
+import errno
 import importlib.util
 import io
 import os
@@ -856,6 +857,28 @@ class Console(unittest.TestCase):
         mate = FakeMate()
         dmctl.uart_send(mate, b"")
         self.assertEqual(mate.uart_out, [], "nothing to send → no request")
+
+    def test_uart_send_retries_a_refused_chunk(self) -> None:
+        """The Rust firmware STALLs a chunk its TX pipe cannot take yet: sent again, not lost."""
+        mate = FakeMate()
+        real = mate.ctrl_transfer
+        refused = [2]
+
+        def flaky(*args: object, **kw: object) -> object:
+            if refused[0]:
+                refused[0] -= 1
+                raise usb.core.USBError("Pipe error", errno=errno.EPIPE)
+            return real(*args, **kw)
+
+        mate.ctrl_transfer = flaky  # type: ignore[method-assign]
+        with unittest.mock.patch.object(dmctl.time, "sleep"):
+            dmctl.uart_send(mate, b"abc")
+        self.assertEqual(mate.uart_out, [b"abc"])
+        mate.ctrl_transfer = lambda *a, **k: (_ for _ in ()).throw(  # type: ignore[method-assign]
+            usb.core.USBError("other", errno=errno.EIO)
+        )
+        with self.assertRaises(usb.core.USBError):
+            dmctl.uart_send(mate, b"abc")
 
     def test_eol(self) -> None:
         self.assertEqual(

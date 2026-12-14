@@ -4,9 +4,10 @@
 //! out to the USB FIFO, at most ~500 KB/s), so PSRAM speed is no concern; the DMA ring stays in
 //! internal RAM. The index logic is `dm_core::bytering`.
 //!
-//! Producer: the RX task (thread executor, core 0). Consumer: the CDC task (its own interrupt
-//! executor). `head` is stored only by the producer and `tail` only by the consumer (`clear` is the
-//! consumer's); data is published with Release and observed with Acquire. The consumer's waker sits
+//! Producer: the RX task. Consumer: the CDC task (both on core 0's interrupt executor; the display
+//! view's decoder queue: the RX task, the decoder task on the thread executor). `head` is stored
+//! only by the producer and `tail` only by the consumer (`clear` is the consumer's); data is
+//! published with Release and observed with Acquire. The consumer's waker sits
 //! in an [`AtomicWaker`] (a critical section inside), registered *before* the emptiness check in
 //! `read`, so a write between the check and the sleep still wakes it.
 

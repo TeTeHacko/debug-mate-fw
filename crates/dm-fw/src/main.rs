@@ -156,13 +156,15 @@ async fn main(spawner: Spawner) -> ! {
     // the RX task's turns (the display view decoding the same stream) it went out at ~100 KB/s.
     // It only moves bytes from a pipe to the endpoint and always awaits. (On core 1's interrupt
     // executor it never ran — found on HW, cause not found.)
-    {
+    // The bridge's RX task too (`bridge::start`): it drains the UART's DMA ring.
+    let fast = {
         static CDC_EXEC: StaticCell<esp_rtos::embassy::InterruptExecutor<3>> = StaticCell::new();
-        CDC_EXEC
+        let fast = CDC_EXEC
             .init(esp_rtos::embassy::InterruptExecutor::new(p.FROM_CPU_INTR3))
-            .start(esp_hal::interrupt::Priority::Priority1)
-            .spawn(bridge::cdc_task(cdc_tx).expect("spawned once"));
-    }
+            .start(esp_hal::interrupt::Priority::Priority1);
+        fast.spawn(bridge::cdc_task(cdc_tx).expect("spawned once"));
+        fast
+    };
     spawner.spawn(ota::task(esp_hal::sha::Sha::new(p.SHA)).expect("spawned once"));
     spawner.spawn(ota::health_task().expect("spawned once"));
     spawner.spawn(usbwatch::task().expect("spawned once"));
@@ -176,8 +178,16 @@ async fn main(spawner: Spawner) -> ! {
         rmt: p.RMT,
     };
     dispview::init();
+    spawner.spawn(dispview::task().expect("spawned once"));
     // and RMT channel 6 on its RX pin for the port's DHT / ultrasonic captures
-    let io_rmt = bridge::start(spawner, uart, (cdc_rx, cdc_ctl), stored.baud, stored.grove);
+    let io_rmt = bridge::start(
+        spawner,
+        fast,
+        uart,
+        (cdc_rx, cdc_ctl),
+        stored.baud,
+        stored.grove,
+    );
     spawner.spawn(settings::task(stored).expect("spawned once"));
     let lcd = display::Hw {
         spi: p.SPI2,

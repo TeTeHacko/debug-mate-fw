@@ -53,6 +53,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import errno
 import fcntl
 import hashlib
 import http.server
@@ -696,7 +697,19 @@ def board(dev: usb.core.Device, args: argparse.Namespace) -> int:
 def uart_send(dev: usb.core.Device, data: bytes) -> None:
     """Bytes to the target UART (like typing into the CDC port), in DM_UART_TX_MAX chunks."""
     for off in range(0, len(data), UART_TX_MAX):
-        dev.ctrl_transfer(REQ_OUT, UART_TX, 0, 0, data[off : off + UART_TX_MAX])
+        chunk = data[off : off + UART_TX_MAX]
+        # The Rust firmware refuses a chunk that does not fit its TX pipe right now (a request
+        # cannot wait there; C blocks in the UART driver): the chunk is all-or-nothing, so wait
+        # for the UART to drain and send it again.
+        deadline = time.monotonic() + 5
+        while True:
+            try:
+                dev.ctrl_transfer(REQ_OUT, UART_TX, 0, 0, chunk)
+                break
+            except usb.core.USBError as e:
+                if e.errno != errno.EPIPE or time.monotonic() > deadline:
+                    raise
+                time.sleep(0.01)
 
 
 def read_screen(dev: usb.core.Device) -> tuple[int, int, bytes]:

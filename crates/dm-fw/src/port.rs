@@ -839,6 +839,35 @@ impl Counters {
     }
 }
 
+/// The edge counters' running totals: PCNT counts only up to [`COUNT_LIMIT`] and then returns to 0,
+/// so [`Acc::poll`] has to run at least every ~10 ms (3 MHz) to keep the frequency right.
+#[derive(Default)]
+struct Acc {
+    last: [i16; 2],
+    total: [u32; 2],
+}
+
+impl Acc {
+    fn poll(&mut self, c: &Counters) {
+        let now = [c.u1.value(), c.u2.value()];
+        for ((t, &last), &now) in self.total.iter_mut().zip(&self.last).zip(&now) {
+            *t = t.wrapping_add(dm_core::io::count_delta(last, now, COUNT_LIMIT));
+        }
+        self.last = now;
+    }
+}
+
+/// Sleeps `ms`, reading the counters every 10 ms meanwhile.
+async fn nap(c: &Counters, acc: &mut Acc, ms: u64) {
+    let mut left = ms;
+    while left > 0 {
+        let step = left.min(10);
+        Timer::after(Duration::from_millis(step)).await;
+        acc.poll(c);
+        left -= step;
+    }
+}
+
 /// A pulse capture on pin 1 around `start` (the stimulus), as C's `capture`: the receiver is armed
 /// first, then `start` runs, then up to `wait_ms` for the capture (it ends after 30 ms of a
 /// constant level).
@@ -961,7 +990,8 @@ pub async fn task(c: Counters, rmt: Option<Channel<'static, Async, Rx>>) -> ! {
     }
     let mut rmt = rmt;
     let mut io_gen = u32::MAX;
-    let mut last = [0i16; 2];
+    let mut acc = Acc::default();
+    let mut mark = [0u32; 2];
     let mut last_us = Instant::now().as_micros();
     loop {
         let (mode, io, role) = with(|s| (s.mode, s.io, s.role));
@@ -984,7 +1014,7 @@ pub async fn task(c: Counters, rmt: Option<Channel<'static, Async, Rx>>) -> ! {
                 let fresh = round != io_gen;
                 io_gen = round;
                 let now = Instant::now().as_micros();
-                let cnt = [c.u1.value(), c.u2.value()];
+                acc.poll(&c);
                 let window = now - last_us;
                 with(|s| {
                     s.level = [level(BIT1), level(BIT2)];
@@ -992,37 +1022,36 @@ pub async fn task(c: Counters, rmt: Option<Channel<'static, Async, Rx>>) -> ! {
                         s.rise_total = [0; 2];
                         s.freq = [0.0; 2];
                     } else if window >= 1_000_000 {
+                        #[allow(clippy::needless_range_loop)] // i indexes four arrays
                         for i in 0..2 {
-                            // the counter returns to 0 at its limit (30000)
-                            let (a, b) = (i32::from(cnt[i]), i32::from(last[i]));
-                            let d = if a >= b { a - b } else { a + COUNT_LIMIT - b } as u32;
+                            let d = acc.total[i].wrapping_sub(mark[i]);
                             s.rise_total[i] += d;
                             s.freq[i] = dm_core::io::io_freq(d, window as u32);
                         }
                     }
                 });
                 if fresh || window >= 1_000_000 {
-                    last = cnt;
+                    mark = acc.total;
                     last_us = now;
                 }
                 match (io, rmt.as_mut()) {
                     (IoType::Output, _) => {
                         drive(BIT1, io_out_level());
-                        Timer::after(Duration::from_millis(50)).await;
+                        nap(&c, &mut acc, 50).await;
                     }
                     (IoType::Dht, Some(ch)) => {
                         io_dht(ch).await;
                         // a DHT wants >= 2 s between reads
                         let until = Instant::now() + Duration::from_secs(2);
                         while Instant::now() < until && GEN.load(Ordering::Relaxed) == round {
-                            Timer::after(Duration::from_millis(10)).await;
+                            nap(&c, &mut acc, 10).await;
                         }
                     }
                     (IoType::Ultrasonic, Some(ch)) => {
                         io_ultrasonic(ch).await;
-                        Timer::after(Duration::from_millis(150)).await;
+                        nap(&c, &mut acc, 150).await;
                     }
-                    _ => Timer::after(Duration::from_millis(100)).await,
+                    _ => nap(&c, &mut acc, 100).await,
                 }
             }
             _ => {
