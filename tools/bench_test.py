@@ -55,7 +55,7 @@ Parts (each PASS / FAIL with what it saw; the exit code is the number of failure
                  merged one refused, the Mate still runs
   coredump       a crash on purpose: the dump's reason and backtrace (symbolized), then erased
   rollback       (--rollback OLD.zip, a release before the USB update) installed over USB, the
-                 Mate reset through the ROM: it goes back (esptool via uv)
+                 Mate reset through the ROM: it goes back (tools/romreset.py)
   soak           (--soak MIN) the device emulated and read for MIN minutes: no reset, heap,
                  sampler rate, no overruns, still decoding
 """
@@ -1312,26 +1312,10 @@ def rom_reset(b: Bench) -> None:
             break
         time.sleep(0.25)
     check(port.exists(), f"{port.name} did not appear")
+    # tools/romreset.py, not esptool's --after watchdog-reset: the reset comes after the port is
+    # closed, so nothing is in flight through a USB 2.0 hub's transaction translator
     subprocess.run(
-        [
-            "uv",
-            "run",
-            "-q",
-            "--with",
-            "esptool",
-            "python",
-            "-m",
-            "esptool",
-            "--chip",
-            "esp32s3",
-            "-p",
-            str(port),
-            "--before",
-            "no-reset",
-            "--after",
-            "watchdog-reset",
-            "read-mac",
-        ],
+        [str(ROOT / "tools/romreset.py"), str(port)],
         capture_output=True,
         timeout=60,
         check=False,

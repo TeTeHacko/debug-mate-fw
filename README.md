@@ -159,7 +159,9 @@ uvx esptool --chip esp32s3 -p "$port" --after watchdog-reset write-flash 0x0 deb
 ```
 
 `--after watchdog-reset` matters: a hard reset leaves the S3 in download mode when it got there by
-BOOT. The Mate then comes up as `/dev/serial/by-id/usb-*_XIAO_Debug_Mate_*-if00`.
+BOOT. The Mate then comes up as `/dev/serial/by-id/usb-*_XIAO_Debug_Mate_*-if00`. Behind a USB 2.0
+hub, esptool's watchdog fires while the port is still open, which can wedge the hub's port: from a
+checkout, `--after no-reset` followed by `tools/romreset.py "$port"` resets only after the port is closed.
 
 ## Rust firmware (experimental)
 

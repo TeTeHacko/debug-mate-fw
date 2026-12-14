@@ -91,6 +91,8 @@ jobs:
         run: uv run --no-project --with-requirements tools/bench_test.py python -m unittest discover -v -s tests/tools -p test_bench_display5m.py
       - name: bench console tests (rxstat reader, rxtest lines, frequency / phase evaluation)
         run: uv run --no-project --with-requirements tools/bench_test.py python -m unittest discover -v -s tests/tools -p test_bench_console.py
+      - name: romreset tests (the delayed watchdog reset out of the ROM)
+        run: uv run --no-project --with-requirements tools/romreset.py python -m unittest discover -v -s tests/tools -p test_romreset.py
       - name: fwcompare tests (alternating order, statistics, meter parsing, the table)
         run: uv run --no-project --with-requirements tools/fwcompare.py python -m unittest discover -v -s tests/tools -p test_fwcompare.py
 

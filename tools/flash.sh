@@ -9,8 +9,8 @@
 #  1. our FW is running (TinyUSB CDC "tth XIAO Debug Mate <MAC>") → 1200 bps touch
 #     (open 1200 Bd + close) → FW reboots into ROM download mode;
 #  2. ROM / older FW on USB-Serial-JTAG (…debug_unit_<MAC with colons>) → flash directly;
-#  3. after writing, `--after watchdog-reset`: a hard reset via RTS on the S3 leaves the chip in download
-#     mode if it entered ROM via strapping.
+#  3. after writing, a watchdog reset (tools/romreset.py, armed with a delay, after the port is closed): a
+#     hard reset via RTS on the S3 leaves the chip in download mode if it entered ROM via strapping.
 # Ports only via /dev/serial/by-id/ with the MAC in the name — other ESP32-S3 and XIAO boards are often on the bench.
 set -euo pipefail
 
@@ -67,8 +67,11 @@ done
 }
 
 cd "$FW_DIR/build"
-python -m esptool --chip esp32s3 -p "$rom_port" --before default-reset --after watchdog-reset \
+python -m esptool --chip esp32s3 -p "$rom_port" --before default-reset --after no-reset \
   write-flash @flash_args
+# The reset: armed in the stub, then the port closed (romreset.py), so the device leaves the bus
+# with nothing in flight — esptool's --after watchdog-reset can wedge a USB 2.0 hub's port.
+"$FW_DIR/tools/romreset.py" "$rom_port"
 echo "→ done, waiting for our FW ($app_glob)"
 # up to 30 s: enumeration is sometimes slow
 for _ in $(seq 1 150); do
