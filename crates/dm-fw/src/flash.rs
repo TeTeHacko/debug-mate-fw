@@ -86,29 +86,6 @@ pub async fn with<T>(f: impl FnOnce(&mut FlashStorage<'static>) -> T) -> T {
     r
 }
 
-/// For the panic handler on core 0, without an executor: the port and power samplers stopped and
-/// core 1 parked as [`with`] does (each step waits at most 50 ms). True when core 1 is parked: the
-/// caller may then write the flash ignoring it; false (a panic on core 1, or no answer) leaves it
-/// to esp-storage's forced park.
-pub fn quiesce_for_panic() -> bool {
-    crate::sniff::hold_blocking();
-    crate::power::hold_blocking();
-    if !CORE1_UP.load(Ordering::Acquire)
-        || esp_hal::system::Cpu::current() != esp_hal::system::Cpu::ProCpu
-    {
-        return false;
-    }
-    PAUSE_REQ.store(true, Ordering::Release);
-    PAUSE.signal(());
-    let until = embassy_time::Instant::now() + embassy_time::Duration::from_millis(50);
-    while !PAUSED.load(Ordering::Acquire) {
-        if embassy_time::Instant::now() >= until {
-            return false;
-        }
-    }
-    true
-}
-
 /// Core 1's side: steps aside whenever core 0 needs the flash.
 #[embassy_executor::task]
 pub async fn core1_task() -> ! {

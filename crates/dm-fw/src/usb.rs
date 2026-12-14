@@ -56,9 +56,9 @@ const MPS: u16 = 64;
 /// The longest EP0 data stage: `SCREEN_READ` / `COREDUMP_READ` chunks of 4 KB (`CHART` 2.9 KB).
 const CONTROL_BUF: usize = 4096;
 /// The IN endpoints' DMA bounce buffers (the OTG core runs in buffer DMA mode; the vendored
-/// driver sends from internal RAM): EP0, CDC notification, CDC data (one bridge transfer), DAP and
-/// stream one packet each, a word of alignment each.
-const DMA_BUF_LEN: usize = 64 + 16 + crate::bridge::CDC_XFER + 64 + 64 + 5 * 4;
+/// driver sends from internal RAM): EP0, CDC notification, CDC data (one bridge transfer), DAP one
+/// packet, the stream one frame, a word of alignment each.
+const DMA_BUF_LEN: usize = 64 + 16 + crate::bridge::CDC_XFER + 64 + stream::FRAME_SIZE + 5 * 4;
 /// Where the RX loss counters start in the `DIAG` reply: after the USB stall record.
 const RXD: usize = 44 + 4 * crate::usbwatch::RECORD_WORDS;
 
@@ -90,6 +90,7 @@ pub fn start(
     static BOS_DESC: StaticCell<[u8; 64]> = StaticCell::new();
     static CONTROL: StaticCell<[u8; CONTROL_BUF]> = StaticCell::new();
     static CDC_STATE: StaticCell<cdc_acm::State<'static>> = StaticCell::new();
+    static STREAM_DTR: StaticCell<StreamDtr> = StaticCell::new();
     static REMOTE: StaticCell<Remote> = StaticCell::new();
     static SERIAL: StaticCell<heapless_str::Str12> = StaticCell::new();
 
@@ -102,6 +103,15 @@ pub fn start(
     // … and sends a bridge transfer of up to 2 KB from one DMA bounce buffer.
     embassy_usb_synopsys_otg::IN_XFER_BYTES[2].store(
         crate::bridge::CDC_XFER as u16,
+        core::sync::atomic::Ordering::Relaxed,
+    );
+    // The stream endpoint 0x84 sends a whole 512 B frame as one transfer of 8 packets, as C does:
+    // one packet per transfer needed an executor turn on core 0 for every 64 bytes, so a backlog
+    // after the host had paused drained only ~3x faster than the sampler fills it (~240 KB/s
+    // against 72 KB/s; one transfer: ~800 KB/s), and a slower host (the Android app in an
+    // emulator) lost frames on the device.
+    embassy_usb_synopsys_otg::IN_XFER_BYTES[usize::from(EP_STREAM_IN & 0x0f)].store(
+        stream::FRAME_SIZE as u16,
         core::sync::atomic::Ordering::Relaxed,
     );
     // A clean disconnect / connect at every boot, even after a reset that skipped `restart` (a
@@ -138,6 +148,7 @@ pub fn start(
         &mut [], // no MS OS descriptors: Linux only
         CONTROL.init([0; CONTROL_BUF]),
     );
+    builder.handler(STREAM_DTR.init(StreamDtr { high: false }));
     let cdc = CdcAcmClass::new(&mut builder, CDC_STATE.init(cdc_acm::State::new()), MPS);
     let (dap, dap_name) = vendor_interface(&mut builder, EP_DAP_OUT, EP_DAP_IN);
     let (stream, stream_name) = vendor_interface(&mut builder, EP_STREAM_OUT, EP_STREAM_IN);
@@ -150,6 +161,32 @@ pub fn start(
     spawner.spawn(usb_task(device).expect("spawned once"));
     spawner.spawn(reboot_task().expect("spawned once"));
     (cdc, dap, stream)
+}
+
+/// Observe DTR before the CDC handler accepts the request, in EP0 request order.
+struct StreamDtr {
+    high: bool,
+}
+
+impl Handler for StreamDtr {
+    fn reset(&mut self) {
+        self.high = false;
+        stream::enable(false);
+    }
+
+    fn control_out(&mut self, r: Request, _data: &[u8]) -> Option<OutResponse> {
+        // CDC SET_CONTROL_LINE_STATE on the communication interface (allocated first above).
+        if (r.request_type, r.recipient, r.index, r.request, r.length)
+            == (RequestType::Class, Recipient::Interface, 0, 0x22, 0)
+        {
+            let high = r.value & 1 != 0;
+            if self.high && !high {
+                stream::enable(false);
+            }
+            self.high = high;
+        }
+        None // the CDC handler still owns the request and UART behavior
+    }
 }
 
 /// One vendor-class interface with a bulk OUT / IN pair at fixed addresses; returns the endpoints

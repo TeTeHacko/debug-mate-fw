@@ -1,6 +1,7 @@
 //! Crash record: the Rust firmware has no ELF core dump; a panic writes a
-//! compact record into the `coredump` partition before it resets, and `dmctl coredump` reads its
-//! summary through the same EP0 requests as from the C firmware (`COREDUMP`, `COREDUMP_READ`).
+//! compact record into RTC memory before it resets. At boot, before core 1 starts, the record
+//! moves to the `coredump` partition. `dmctl coredump` reads it through the same EP0 requests
+//! as from the C firmware (`COREDUMP`, `COREDUMP_READ`).
 //!
 //! Record (little endian): magic `"DMRC"`, `u16` reason length, `u32` uptime ms, version `[u8; 32]`,
 //! reason `[u8; 96]` = `"panicked at file:line: message [core N sp X]"` (truncated), `u32` count +
@@ -10,6 +11,7 @@
 
 use core::cell::RefCell;
 use core::fmt::Write as _;
+use core::sync::atomic::{AtomicBool, Ordering};
 
 use dm_core::coredump::{Coredump, State};
 use embassy_sync::blocking_mutex::Mutex;
@@ -27,6 +29,11 @@ const BT_AT: usize = 4 + 2 + 4 + VERSION_LEN + REASON_LEN;
 const BT_MAX: usize = dm_core::coredump::BT_MAX;
 /// Bytes of a record.
 pub const RECORD_LEN: usize = BT_AT + 4 + 4 * BT_MAX;
+const RTC_WORDS: usize = RECORD_LEN.div_ceil(4);
+static PANICKING: AtomicBool = AtomicBool::new(false);
+
+#[esp_hal::ram(unstable(rtc_fast, persistent))]
+static mut PENDING: [u32; RTC_WORDS] = [0; RTC_WORDS];
 
 unsafe extern "C" {
     /// The core 0 main stack's lowest address.
@@ -115,8 +122,16 @@ fn with_region<T>(
     f(&mut part.as_flash_region(flash)).ok()
 }
 
-/// Called by the panic handler: writes the record, then the caller resets.
+/// Saves the first panic before resetting. Writing SPI flash from the handler can leave a
+/// second core fetching code with the cache disabled, and its own panic can obscure the first.
 pub fn record_panic(info: &core::panic::PanicInfo<'_>, version: &str) {
+    if PANICKING.swap(true, Ordering::AcqRel) {
+        // A second panic must not overwrite the first record or reset halfway through it.
+        loop {
+            core::hint::spin_loop();
+        }
+    }
+    crate::usb::detach();
     let mut rec = [0u8; RECORD_LEN];
     rec[..4].copy_from_slice(&MAGIC);
     let up = embassy_time::Instant::now().as_millis() as u32;
@@ -165,42 +180,45 @@ pub fn record_panic(info: &core::panic::PanicInfo<'_>, version: &str) {
     for (k, a) in bt.iter().enumerate() {
         rec[BT_AT + 4 + 4 * k..BT_AT + 8 + 4 * k].copy_from_slice(&a.to_le_bytes());
     }
-    // Core 1 parked as for any flash operation (its samplers stopped first: with a transfer in
-    // flight a write froze, and the record was lost — found on HW); if that fails, esp-storage
-    // parks the other core wherever it is: a deadlock on a lock it held is possible, and then the
-    // watchdog resets — the record is lost, the reset still happens.
-    let parked = crate::flash::quiesce_for_panic();
-    // The flash handle set up at boot: `FlashStorage::new` asks the chip its size (RDID over SPI1),
-    // and in the panic that answer came back wrong — every access out of bounds, the record lost
-    // (found on HW after a refused OTA, until the next reboot into an update).
-    let Some(mut flash) = PANIC_FLASH.lock(|f| f.borrow_mut().take()) else {
-        return;
-    };
-    if !parked {
-        flash = flash.multicore_auto_park();
+    let rtc = (&raw mut PENDING).cast::<u32>();
+    // SAFETY: this core won PANICKING and boot initialization has finished. Commit the magic
+    // last so that a reset before then cannot turn a partial record into a valid one.
+    unsafe {
+        rtc.write_volatile(0);
+        for (i, chunk) in rec.chunks(4).enumerate().skip(1) {
+            let mut word = [0; 4];
+            word[..chunk.len()].copy_from_slice(chunk);
+            rtc.add(i).write_volatile(u32::from_le_bytes(word));
+        }
+        rtc.write_volatile(u32::from_le_bytes(MAGIC));
     }
-    // The firmware is going down: whoever held the flash (OTA, settings) never resumes, and
-    // esp-storage runs each operation in a critical section. With `parked`, core 1 spins in RAM.
-    let _ = with_region(&mut flash, |r| {
-        r.erase(0, 4096)?;
-        r.write(0, &rec)
-    });
 }
 
-/// The panic handler's own flash handle, set up at boot (see [`record_panic`]).
-static PANIC_FLASH: Mutex<CriticalSectionRawMutex, RefCell<Option<FlashStorage<'static>>>> =
-    Mutex::new(RefCell::new(None));
-
-/// Reads the stored record at boot (before the flash is shared) and sets the panic handler's
-/// flash handle up.
+/// Saves any record retained across the reset and loads the stored record. Core 1 and the flash
+/// users start after this.
 pub fn load(flash: &mut FlashStorage<'static>) {
-    // SAFETY: a second handle on the flash, used only by the panic handler, when nothing else
-    // touches the flash any more; core 1 is parked first (or esp-storage parks it).
-    let pf = unsafe { FlashStorage::new(esp_hal::peripherals::FLASH::steal()).multicore_ignore() };
-    PANIC_FLASH.lock(|f| *f.borrow_mut() = Some(pf));
     let mut rec = [0u8; RECORD_LEN];
+    let rtc = (&raw mut PENDING).cast::<u32>();
+    // SAFETY: boot initialization runs on one core, before the runtime tasks start.
+    let pending = unsafe { rtc.read_volatile() } == u32::from_le_bytes(MAGIC);
+    if pending {
+        for (i, chunk) in rec.chunks_mut(4).enumerate() {
+            let word = unsafe { rtc.add(i).read_volatile() }.to_le_bytes();
+            chunk.copy_from_slice(&word[..chunk.len()]);
+        }
+    }
     let mut c = STORED.lock(|s| s.borrow().0);
-    c.state = match with_region(flash, |r| r.read(0, &mut rec)) {
+    let storage = with_region(flash, |r| {
+        if pending {
+            let _ = r.erase(0, 4096).and_then(|()| r.write(0, &rec));
+            Ok(())
+        } else {
+            r.read(0, &mut rec)
+        }
+    });
+    // SAFETY: same boot-only access as above. Consume the pending record so an erase stays erased.
+    unsafe { rtc.write_volatile(0) };
+    c.state = match storage {
         None => State::NoPartition,
         Some(()) if rec[..4] != MAGIC => State::None,
         Some(()) => {

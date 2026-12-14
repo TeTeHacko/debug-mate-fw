@@ -243,8 +243,6 @@ async fn watchdog_task(mut wdt: Wdt<TIMG1<'static>>) -> ! {
 /// in the `coredump` partition (`dmctl coredump`) and resets the chip.
 #[panic_handler]
 fn panic(info: &core::panic::PanicInfo) -> ! {
-    // off the bus first: the flash write of the record then runs with the host already unattached
-    usb::detach();
     crash::record_panic(info, env!("DM_FW_VERSION"));
     usb::restart()
 }

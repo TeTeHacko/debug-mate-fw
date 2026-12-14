@@ -296,15 +296,6 @@ pub async fn hold() {
     }
 }
 
-/// [`hold`] without an executor (the panic handler).
-pub fn hold_blocking() {
-    HOLD.store(true, Ordering::SeqCst);
-    let until = Instant::now() + Duration::from_millis(50);
-    while !HELD.load(Ordering::SeqCst) && Instant::now() < until {
-        core::hint::spin_loop();
-    }
-}
-
 /// The flash operation is done.
 pub fn release() {
     HOLD.store(false, Ordering::SeqCst);
@@ -510,7 +501,7 @@ async fn sampler_task(
                 flags,
             };
             if packer.add(&smp, &mut frame) {
-                stream::submit(&frame);
+                stream::submit(session, &frame);
             }
         }
         win.add_current(i);

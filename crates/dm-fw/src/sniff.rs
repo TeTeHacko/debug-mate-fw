@@ -91,15 +91,6 @@ pub async fn hold() -> bool {
     true
 }
 
-/// [`hold`] without an executor (the panic handler): waits up to 50 ms for the sampler to stop.
-pub fn hold_blocking() {
-    HOLD.store(true, Ordering::SeqCst);
-    let until = Instant::now() + Duration::from_millis(50);
-    while ON.load(Ordering::SeqCst) && Instant::now() < until {
-        core::hint::spin_loop();
-    }
-}
-
 /// The flash operation is done: the sampler starts again (after [`hold`] returned true).
 pub fn release() {
     HOLD.store(false, Ordering::SeqCst);

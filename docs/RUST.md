@@ -26,7 +26,8 @@ OTG, flash, the core split), so a port to another board replaces that layer, not
 | USB (embassy-usb), UI + display, UART bridge, port (I²C master, IO), OTA writer, settings, the emulated device's start / stop | the power sampler (INA228, async I²C), CMSIS-DAP, the port sampler (LCD_CAM: sniffer, logic analyzer), OTA receiver |
 
 Flash operations stop the port and power samplers between two steps and park core 1 in RAM
-(`flash::with`); the panic handler does the same before writing its crash record.
+(`flash::with`). The panic handler saves its record in RTC memory. The next boot moves it to
+flash before core 1 starts.
 
 ## Build
 
@@ -80,7 +81,7 @@ Each step names the command that shows it works; what failed becomes an issue.
 5. **1200 bps touch / `dmctl bootloader`** — the ROM comes up as `USB JTAG/serial debug unit`.
 6. **Settings** — `dmctl target` / `baud` survive a replug (saved 2 s after the change).
    **Crash record** — `dmctl coredump --crash-test`, then `dmctl coredump` shows `reason=panicked at …`
-   (no backtrace: the Rust record keeps the panic location instead), `--erase` clears it.
+   (with return addresses from the stack, which `--elf` can symbolize). `--erase` clears it.
 7. **SWD** (phase 3) — `dmctl swd "mdw 0x10000060 2"` (FICR), `dump_image` throughput (≥ 120 KiB/s at
    4 MHz is the C firmware's level; the Rust firmware does ~150 KiB/s with the DAP on core 1), `tools/swd-selftest/run.sh`;
    `dmctl board --json` / `pins` (the target identification, `crates/dm-fw/src/target.rs`: read-only SWD between host sessions; check it with the test XIAO in the socket, then with OpenOCD attached — the probe must wait for the host).

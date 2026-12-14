@@ -39,7 +39,7 @@ Parts (each PASS / FAIL with what it saw; the exit code is the number of failure
   freq           the console's `pwm` on D6 / D7: the Mate's IO levels measure 1 kHz and 100 kHz
                  (0.1 %), the logic analyzer the period and the quarter-period phase of `both`
   io             IO levels and the XIAO port's pull-ups
-  stream         5 s of the sample stream: no frame lost
+  stream         5 s of the sample stream: no frame lost; on Rust, CDC DTR falling stops it
   screen         screenshot, a remote wheel turn and back
   display        the console's `disp 10` (the Mate display protocol, tools/xiao-console/dispenc.h) with
                  the Mate in its display view: the screenshot shows the 8 colour bars in order, then
@@ -901,6 +901,40 @@ def t_io(b: Bench, a: argparse.Namespace) -> str:
     return live.replace("\n", " · ").strip(" ·")
 
 
+def check_stream_dtr(b: Bench) -> None:
+    """Leave a bulk frame pending, drop CDC DTR, and verify that the sampler stops producing."""
+    dd = dm.dmdisplay_module()
+    dev = dm.find(b.serial)
+
+    def counters() -> tuple[int, int]:
+        data = bytes(dev.ctrl_transfer(dm.REQ_IN, dm.GET_SAMPLER, 0, 0, 64))
+        st = dm.parse_sampler(data)
+        return int(st["stream_frames"]), int(st["stream_dropped"])
+
+    try:
+        status = bytes(dev.ctrl_transfer(dm.REQ_IN, dm.GET_STATUS, 0, 0, 64))
+        baud = int(dm.parse_status(status)["baud"])
+        with dd.open_port(dd.mate_port(dev.serial_number), baud) as cdc:
+            cdc.dtr = True
+            dev.ctrl_transfer(dm.REQ_IN, dm.STREAM, 1, 0, 1)
+            dev.read(dm.EP_STREAM_IN, dm.FRAME, timeout=1000)
+            time.sleep(
+                0.1
+            )  # a frame armed on bulk IN and further frames queued behind it
+            cdc.dtr = False
+            before = counters()
+            time.sleep(0.4)  # longer than the queue's capacity at the sample rate
+            after = counters()
+            check(
+                before == after,
+                f"stream counters advanced after DTR fell: {before} → {after}",
+            )
+    finally:
+        with contextlib.suppress(*dm.LINK_ERRORS):
+            dev.ctrl_transfer(dm.REQ_IN, dm.STREAM, 0, 0, 1)
+        dm.usb.util.dispose_resources(dev)
+
+
 def t_stream(b: Bench, a: argparse.Namespace) -> str:
     r = subprocess.run(
         DMCTL + ["stream", "--duration", "5"],
@@ -915,7 +949,11 @@ def t_stream(b: Bench, a: argparse.Namespace) -> str:
     if not m:
         raise Fail(out.splitlines()[-1] if out else "no output")
     check(int(m[3]) == 0 and int(m[2]) > 15000, m[0])
-    return f"{m[1]} frames, {m[2]} samples, 0 lost"
+    detail = f"{m[1]} frames, {m[2]} samples, 0 lost"
+    if dm.mate_is_rust(b.version()):
+        check_stream_dtr(b)
+        detail += ", CDC DTR stopped the stream"
+    return detail
 
 
 def t_screen(b: Bench, a: argparse.Namespace) -> str:
