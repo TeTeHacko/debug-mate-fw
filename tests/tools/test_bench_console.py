@@ -11,6 +11,7 @@ from __future__ import annotations
 import importlib.util
 import sys
 import unittest
+import unittest.mock
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -168,6 +169,23 @@ class SniffLines(unittest.TestCase):
 
     def test_slave_pattern(self) -> None:
         self.assertEqual(bt.slave_pattern(3), "ok: 00 01 02")
+
+
+class BurstWait(unittest.TestCase):
+    """burst_ok waits for n distinct intact lines: a log scan racing with arriving lines (each LOG
+    request is a round trip) reads some twice, and counting those repeats ended the wait early."""
+
+    def test_repeated_lines_do_not_end_the_wait(self) -> None:
+        line = "burst {}/20 0123456789abcdefghijklmnopqrstuvwxyz"
+        racing = [line.format(i) for i in range(1, 16)] + [line.format(15)] * 5
+        complete = [line.format(i) for i in range(1, 21)]
+        scans = iter([racing, complete])
+        b = object.__new__(bt.Bench)
+        b.seq = lambda: 0  # type: ignore[method-assign]
+        b.send = lambda text: None  # type: ignore[method-assign]
+        b.log_after = lambda seq: next(scans)  # type: ignore[method-assign]
+        with unittest.mock.patch.object(bt.time, "sleep"):
+            self.assertEqual(bt.burst_ok(b, 20), 20)
 
 
 if __name__ == "__main__":
