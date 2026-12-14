@@ -23,7 +23,7 @@ extern "C" {
 #define DM_REMOTE_VERSION 1
 
 enum {
-    DM_REQ_GET_STATUS = 0x01,  /* IN: dm_status (44 B) */
+    DM_REQ_GET_STATUS = 0x01,  /* IN: dm_status (45 B; older firmware: 44 B without the backlight) */
     DM_REQ_SET_TARGET = 0x02,  /* wValue: 0 = XIAO, 1 = Grove */
     DM_REQ_SET_BAUD = 0x03,    /* baud = wValue | (wIndex << 16) */
     DM_REQ_RESET_STATS = 0x04, /* reset the measurement statistics */
@@ -79,7 +79,13 @@ enum {
     DM_STATUS_FLAG_RAW = 1u << 3,      /* current without stock compensation */
 };
 
-#define DM_STATUS_SIZE 44
+/* GET_STATUS reply, little endian "<BBBBIfffffIIIIB" (45 B):
+ * u8 version (1), target, range, flags; u32 baud; f32 voltage, current, power, charge, energy; u32 elapsed_s,
+ * uart_rx, uart_tx, uptime_ms; u8 backlight (offset 44, display backlight % 5..100, 5 % steps).
+ * Firmware before the backlight byte sends only the first 44 B: a reader takes 44 as well as 45 B and reads a
+ * missing backlight as 0 (unknown). */
+#define DM_STATUS_SIZE 45
+#define DM_STATUS_SIZE_V0 44
 #define DM_UART_TX_MAX 256
 
 typedef struct {
@@ -87,6 +93,7 @@ typedef struct {
     uint32_t baud;
     float voltage_V, current_A, power_W, charge_Ah, energy_Wh;
     uint32_t elapsed_s, uart_rx, uart_tx, uptime_ms;
+    uint8_t backlight; /* display backlight % (the saved level; 0 = unknown) */
 } dm_status_t;
 
 /* Serialization into exactly DM_STATUS_SIZE bytes (little endian, independent of struct padding). */

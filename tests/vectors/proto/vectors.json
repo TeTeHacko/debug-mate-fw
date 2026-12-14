@@ -36,18 +36,22 @@
   ]
  },
  "status": {
-  "size": 44,
+  "size": 45,
+  "size_v0": 44,
   "cases": [
    {"name": "typical", "file": "status_typical.bin", "expect": {"ok": true, "version": 1, "target": 1, "range": 2, "flags": 7, "baud": 921600,
      "voltage_bits": 1084227584, "current_bits": 1005790073, "power_bits": 1024980523, "charge_bits": 897988541, "energy_bits": 916964780,
-     "elapsed_s": 3600, "uart_rx": 123456, "uart_tx": 42, "uptime_ms": 3735928559}},
+     "elapsed_s": 3600, "uart_rx": 123456, "uart_tx": 42, "uptime_ms": 3735928559, "backlight": 65}},
    {"name": "zero", "file": "status_zero.bin", "expect": {"ok": true, "version": 1, "target": 0, "range": 0, "flags": 0, "baud": 0,
      "voltage_bits": 0, "current_bits": 0, "power_bits": 0, "charge_bits": 0, "energy_bits": 0,
-     "elapsed_s": 0, "uart_rx": 0, "uart_tx": 0, "uptime_ms": 0}},
+     "elapsed_s": 0, "uart_rx": 0, "uart_tx": 0, "uptime_ms": 0, "backlight": 0}},
    {"name": "extremes", "file": "status_extremes.bin", "expect": {"ok": true, "version": 1, "target": 0, "range": 3, "flags": 255, "baud": 5000000,
      "voltage_bits": 3204448256, "current_bits": 3022065584, "power_bits": 1900671690, "charge_bits": 3223322624, "energy_bits": 2139081118,
-     "elapsed_s": 4294967295, "uart_rx": 4294967295, "uart_tx": 1, "uptime_ms": 1}},
+     "elapsed_s": 4294967295, "uart_rx": 4294967295, "uart_tx": 1, "uptime_ms": 1, "backlight": 255}},
    {"name": "version2", "file": "status_version2.bin", "expect": {"ok": false, "err": "version"}},
+   {"name": "old44", "file": "status_old44.bin", "expect": {"ok": true, "version": 1, "target": 1, "range": 2, "flags": 7, "baud": 921600,
+     "voltage_bits": 1084227584, "current_bits": 1005790073, "power_bits": 1024980523, "charge_bits": 897988541, "energy_bits": 916964780,
+     "elapsed_s": 3600, "uart_rx": 123456, "uart_tx": 42, "uptime_ms": 3735928559, "backlight": 0}},
    {"name": "short", "file": "status_short.bin", "expect": {"ok": false, "err": "length"}},
    {"name": "empty", "file": "status_empty.bin", "expect": {"ok": false, "err": "length"}}
   ],

@@ -55,12 +55,13 @@ static dm_status_t status_of(const J &e)
     s.voltage_V = f(e["voltage_bits"].u()), s.current_A = f(e["current_bits"].u()), s.power_W = f(e["power_bits"].u());
     s.charge_Ah = f(e["charge_bits"].u()), s.energy_Wh = f(e["energy_bits"].u());
     s.elapsed_s = e["elapsed_s"].u(), s.uart_rx = e["uart_rx"].u(), s.uart_tx = e["uart_tx"].u(), s.uptime_ms = e["uptime_ms"].u();
+    s.backlight = (uint8_t)e["backlight"].u();
     return s;
 }
 
 static void test_status(const J &v)
 {
-    CHECK(v["size"].u() == DM_STATUS_SIZE && v["sampler_size"].u() == DM_SAMPLER_STATUS_SIZE, "sizes");
+    CHECK(v["size"].u() == DM_STATUS_SIZE && v["size_v0"].u() == DM_STATUS_SIZE_V0 && v["sampler_size"].u() == DM_SAMPLER_STATUS_SIZE, "sizes");
     for (const J &c : v["cases"].a) {
         Bytes d = file(c["file"].s);
         const J &e = c["expect"];
@@ -68,11 +69,16 @@ static void test_status(const J &v)
             dm_status_t s = status_of(e);
             Bytes b(DM_STATUS_SIZE);
             dm_status_pack(&s, b.data());
-            CHECK(b == d && e["version"].u() == DM_REMOTE_VERSION, "status %s packs to the file", c["name"].s.c_str());
+            if (d.size() == DM_STATUS_SIZE_V0) { // firmware before the backlight byte: the 44 B, backlight reads as 0
+                CHECK(s.backlight == 0 && std::equal(d.begin(), d.end(), b.begin()) && e["version"].u() == DM_REMOTE_VERSION,
+                      "status %s packs to the file's 44 B", c["name"].s.c_str());
+            } else {
+                CHECK(b == d && e["version"].u() == DM_REMOTE_VERSION, "status %s packs to the file", c["name"].s.c_str());
+            }
         } else if (e["err"].s == "length") {
-            CHECK(d.size() != DM_STATUS_SIZE, "status %s is not 44 B", c["name"].s.c_str());
+            CHECK(d.size() < DM_STATUS_SIZE_V0, "status %s is shorter than 44 B", c["name"].s.c_str());
         } else {
-            CHECK(d.size() == DM_STATUS_SIZE && d[0] != DM_REMOTE_VERSION, "status %s has another version", c["name"].s.c_str());
+            CHECK(d.size() >= DM_STATUS_SIZE_V0 && d[0] != DM_REMOTE_VERSION, "status %s has another version", c["name"].s.c_str());
         }
     }
     for (const J &c : v["sampler"].a) {

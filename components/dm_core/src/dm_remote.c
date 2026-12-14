@@ -34,7 +34,8 @@ void dm_status_pack(const dm_status_t *s, uint8_t out[DM_STATUS_SIZE])
     p = put_u32(p, s->elapsed_s);
     p = put_u32(p, s->uart_rx);
     p = put_u32(p, s->uart_tx);
-    put_u32(p, s->uptime_ms);
+    p = put_u32(p, s->uptime_ms);
+    *p = s->backlight;
 }
 
 void dm_sampler_status_pack(const dm_sampler_status_t *s, uint8_t out[DM_SAMPLER_STATUS_SIZE])

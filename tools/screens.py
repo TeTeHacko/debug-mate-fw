@@ -92,7 +92,7 @@ class Mate:
 
     def status(self) -> tuple:
         raw = bytes(self.dev.ctrl_transfer(dm.REQ_IN, dm.GET_STATUS, 0, 0, 64))
-        return struct.unpack(dm.STATUS_FMT, raw)
+        return dm.status_fields(raw)
 
     def screenshot(self, path: Path) -> None:
         w, h, raw = dm.read_screen(self.dev)

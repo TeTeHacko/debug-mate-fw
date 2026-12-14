@@ -35,16 +35,21 @@ dmctl version            # the Mate answers? (prints e.g. v0.3.0)
 - **Take the lock before you change anything — other sessions share this Mate.**
 
   ```bash
-  dmctl lock                     # free?  else: who holds it — wait, or ask the person
+  dmctl lock status              # free?  else: who holds it, since when (exit 75 = someone else)
   F=<this session's scratch dir>/mate.lock
-  dmctl lock take --who "<agent> <project>: <what>" > "$F"   # e.g. "claude MeshCore: repeater current"
+  dmctl --wait --wait-timeout 1800 lock take --who "<agent> <project>: <what>" > "$F"   # e.g. "claude MeshCore: repeater current"
   export DMCTL_LOCK=$(cat "$F")  # in EVERY shell command that uses the Mate
   dmctl …; dmctl swd …           # each command renews the lease (30 min)
   dmctl lock release             # when done
   ```
 
   Each shell call is a new shell: read the token from the file each time (or `--lock "$T"`). Exit
-  code 75 = someone else holds it: do not work around it (no `--force`) unless the person says so.
+  code 75 = someone else holds it (or `--wait` ran out): do not work around it (no `--force`) unless
+  the person says so. **Busy? Let dmctl wait — do not write your own `sleep` loop:** `--wait` blocks
+  until the holder is done (it prints who holds it on stderr; a holder whose process died is dropped
+  at once), `--wait-timeout SEC` gives up with exit 75, and `export DMCTL_LOCK_WAIT=1800` does that for
+  every dmctl / `lock run` / `flash.sh` / `bench_test.py` of the session. The same
+  goes for a command without a lease of its own: `dmctl --wait --wait-timeout 600 port uart`.
   `dmctl swd` (OpenOCD) and `dmctl lock run -- <command>` (anything else that drives the Mate or
   the target) keep the lease alive however long they run. Reading
   (`status`, `log`, `version`, `diag`, `screenshot`) needs no lock. When the person says the Mate is

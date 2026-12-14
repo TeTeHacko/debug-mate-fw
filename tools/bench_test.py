@@ -1720,16 +1720,15 @@ def t_soak(b: Bench, a: argparse.Namespace) -> str:
     b.exerciser()
     b.emulate("bme280", 0x76, temp=20.5, press=990.0, rh=55)
     expect_decode(b, r"data -> 20\.5 C  990\.0 hPa")
-    up0 = struct.unpack(
-        dm.STATUS_FMT, bytes(b.dev.ctrl_transfer(dm.REQ_IN, dm.GET_STATUS, 0, 0, 64))
-    )[-1]
+    up0 = dm.status_fields(
+        bytes(b.dev.ctrl_transfer(dm.REQ_IN, dm.GET_STATUS, 0, 0, 64))
+    )[13]
     heap_min, rate_min, n = 1 << 30, 1 << 30, 0
     end = time.monotonic() + a.soak * 60
     while time.monotonic() < end:
-        up = struct.unpack(
-            dm.STATUS_FMT,
+        up = dm.status_fields(
             bytes(b.dev.ctrl_transfer(dm.REQ_IN, dm.GET_STATUS, 0, 0, 64)),
-        )[-1]
+        )[13]
         check(up >= up0, f"the Mate restarted (uptime {up0} → {up} ms)")
         heap = struct.unpack(
             "<IIII", bytes(b.dev.ctrl_transfer(dm.REQ_IN, dm.GET_HEAP, 0, 0, 16))
@@ -1825,7 +1824,12 @@ def main() -> int:
     token = os.environ.get("DMCTL_LOCK")
     mine = token is not None and (dm.lock_state(lock) or {}).get("token") == token
     try:
-        token = dm.lock_take(lock, "bench_test.py", None, token, os.getpid())
+        # DMCTL_LOCK_WAIT=SECONDS: wait for another session's lease instead of refusing
+        token = dm.lock_waiting(
+            lock,
+            lambda: dm.lock_take(lock, "bench_test.py", None, token, os.getpid()),
+            dm.lock_wait_seconds(argparse.Namespace()),
+        )
     except dm.LockHeld as e:
         print(dm.lock_held_message(e.args[0]), file=sys.stderr)
         return dm.LOCK_EXIT

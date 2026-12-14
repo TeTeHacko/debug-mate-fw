@@ -305,7 +305,7 @@ class Run:
     def watch(self) -> None:
         """Counts a restart when the uptime went backwards since the last look."""
         raw = bytes(self.b.dev.ctrl_transfer(dm.REQ_IN, dm.GET_STATUS, 0, 0, 64))
-        up = int(struct.unpack(dm.STATUS_FMT, raw)[-1])
+        up = int(dm.status_fields(raw)[13])
         if up < self.uptime:
             self.restarts += 1
         self.uptime = up

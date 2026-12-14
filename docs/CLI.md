@@ -63,7 +63,7 @@ The guide to what each feature is for: [`USAGE.md`](USAGE.md).
 
 | Command | What |
 |---|---|
-| [`lock`](#lock) | share the Mate between sessions: take / release a lease, check, run a command under it |
+| [`lock`](#lock) | share the Mate between sessions: take / release a lease, status (who holds it), run a command under it |
 
 **Firmware, crashes, recovery**
 
@@ -521,13 +521,17 @@ options:
 ## lock
 
 ```
-usage: dmctl lock [-h] [--who WHO] [--ttl TTL] [--force] [{show,take,release,check,run}]
+usage: dmctl lock [-h] [--wait] [--timeout SEC] [--json] [--who WHO] [--ttl TTL] [--force]
+                  [{show,status,who,take,release,check,run}]
 
 positional arguments:
-  {show,take,release,check,run}
+  {show,status,who,take,release,check,run}
 
 options:
   -h, --help            show this help message and exit
+  --wait                take / run / check: wait while another session holds it (stderr says who)
+  --timeout SEC         with --wait: give up after SEC seconds (exit 75); default: wait for ever
+  --json                status: the lease as JSON ({held, lease})
   --who WHO             who holds it, what for
   --ttl TTL             minutes without use until it expires (default 30; a renewal keeps it)
   --force               release: also someone else's lease

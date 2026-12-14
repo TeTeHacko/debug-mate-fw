@@ -637,6 +637,16 @@ def leaf_keys(d: dict, prefix: str = "") -> set[str]:
 
 
 class WebApi(unittest.TestCase):
+    def test_status_shows_the_backlight_of_a_45_byte_reply(self) -> None:
+        mate = FakeMate()
+        raw44 = bytes(mate.ctrl_transfer(dmctl.REQ_IN, dmctl.GET_STATUS, 0, 0, 64))
+        self.assertEqual(len(raw44), 44)
+        self.assertEqual(dmctl.parse_status(raw44)["backlight"], 0)
+        self.assertNotIn("backlight", dmctl.status(mate))
+        self.assertEqual(dmctl.parse_status(raw44 + bytes([65]))["backlight"], 65)
+        mate.ctrl_transfer = lambda *a, **k: raw44 + bytes([65])  # type: ignore[method-assign]
+        self.assertIn("backlight 65 %", dmctl.status(mate))
+
     def test_sampler_line_shows_lcd_counters(self) -> None:
         out = dmctl.sampler(FakeMate())
         self.assertIn("lcd 77 flushes 12345 px", out)

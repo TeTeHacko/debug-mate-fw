@@ -30,6 +30,7 @@ static void test_status_layout()
     s.uart_rx = 123456;
     s.uart_tx = 42;
     s.uptime_ms = 0xDEADBEEF;
+    s.backlight = 65;
     uint8_t b[DM_STATUS_SIZE + 4];
     std::memset(b, 0xAA, sizeof b);
     dm_status_pack(&s, b);
@@ -38,6 +39,7 @@ static void test_status_layout()
     CHECK(f32(b + 8) == 5.0f && f32(b + 12) == 0.00742f && f32(b + 16) == 0.0371f, "U I P");
     CHECK(f32(b + 20) == 1e-6f && f32(b + 24) == 5e-6f, "Ah Wh");
     CHECK(u32(b + 28) == 3600 && u32(b + 32) == 123456 && u32(b + 36) == 42 && u32(b + 40) == 0xDEADBEEF, "u32 fields");
+    CHECK(b[44] == 65 && DM_STATUS_SIZE == 45, "backlight byte after the 44 B of the older reply");
     CHECK(b[DM_STATUS_SIZE] == 0xAA, "does not write past the end (%d B)", DM_STATUS_SIZE);
 }
 

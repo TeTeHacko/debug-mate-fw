@@ -53,7 +53,9 @@ tools/dmctl.py display [--demo | --port P]     # a board's frames in the termina
 
 **The Mate is shared between sessions:** `dmctl lock take --who …` before changing anything on it, the token with
 every command (`--lock T` / `DMCTL_LOCK`), `dmctl lock release` after; exit 75 = someone else holds it (do not
-force it). Commands that change the Mate check it; scripts that drive it (flash.sh, xiao-console/run.sh,
+force it). **Busy → `--wait`, never your own sleep loop:** `dmctl --wait --wait-timeout 1800 lock take --who …`
+(or `DMCTL_LOCK_WAIT=1800` for every command) blocks until it is free, one stderr line says who holds it;
+`dmctl lock status` asks without waiting (exit 75 = held by someone else). Commands that change the Mate check it; scripts that drive it (flash.sh, xiao-console/run.sh,
 bench_test.py) too.
 
 Documentation: `docs/USAGE.md` is the guide by task, `docs/CLI.md` every `dmctl` command — **generated**

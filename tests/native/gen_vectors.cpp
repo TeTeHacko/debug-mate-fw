@@ -334,11 +334,11 @@ static void emit_status()
     dm_status_t a = {};
     a.target = 1, a.range = 2, a.flags = DM_STATUS_FLAG_INA_OK | DM_STATUS_FLAG_USB_OPEN | DM_STATUS_FLAG_CALIB_OK;
     a.baud = 921600, a.voltage_V = 5.0f, a.current_A = 0.00742f, a.power_W = 0.0371f, a.charge_Ah = 1e-6f, a.energy_Wh = 5e-6f;
-    a.elapsed_s = 3600, a.uart_rx = 123456, a.uart_tx = 42, a.uptime_ms = 0xDEADBEEF;
+    a.elapsed_s = 3600, a.uart_rx = 123456, a.uart_tx = 42, a.uptime_ms = 0xDEADBEEF, a.backlight = 65;
     dm_status_t z = {};
     dm_status_t x = {};
     x.target = 0, x.range = 3, x.flags = 0xFF, x.baud = 5000000, x.voltage_V = -0.5f, x.current_A = -1.5e-7f, x.power_W = 1e30f,
-    x.charge_Ah = -2.5f, x.energy_Wh = 3.4e38f, x.elapsed_s = 0xFFFFFFFFu, x.uart_rx = 0xFFFFFFFFu, x.uart_tx = 1, x.uptime_ms = 1;
+    x.charge_Ah = -2.5f, x.energy_Wh = 3.4e38f, x.elapsed_s = 0xFFFFFFFFu, x.uart_rx = 0xFFFFFFFFu, x.uart_tx = 1, x.uptime_ms = 1, x.backlight = 255;
     for (auto &p : {std::make_pair("typical", a), std::make_pair("zero", z), std::make_pair("extremes", x)}) {
         Bytes b(DM_STATUS_SIZE);
         dm_status_pack(&p.second, b.data());
@@ -348,10 +348,14 @@ static void emit_status()
     Bytes v2 = good;
     v2[0] = 2;
     cs.push_back({"version2", v2, false, "version", {}});
-    cs.push_back({"short", Bytes(good.begin(), good.end() - 1), false, "length", {}});
+    // Firmware before the backlight byte answers with 44 B: it reads as backlight 0.
+    dm_status_t o = a;
+    o.backlight = 0;
+    cs.push_back({"old44", Bytes(good.begin(), good.end() - 1), true, "", o});
+    cs.push_back({"short", Bytes(good.begin(), good.end() - 2), false, "length", {}});
     cs.push_back({"empty", Bytes(), false, "length", {}});
 
-    fprintf(g_json, " \"status\": {\n  \"size\": %d,\n  \"cases\": [\n", DM_STATUS_SIZE);
+    fprintf(g_json, " \"status\": {\n  \"size\": %d,\n  \"size_v0\": %d,\n  \"cases\": [\n", DM_STATUS_SIZE, DM_STATUS_SIZE_V0);
     for (size_t i = 0; i < cs.size(); i++) {
         const StatusCase &c = cs[i];
         write_file("status_" + c.name + ".bin", c.data);
@@ -361,9 +365,9 @@ static void emit_status()
             fprintf(g_json,
                     "{\"ok\": true, \"version\": %d, \"target\": %u, \"range\": %u, \"flags\": %u, \"baud\": %u,\n"
                     "     \"voltage_bits\": %u, \"current_bits\": %u, \"power_bits\": %u, \"charge_bits\": %u, \"energy_bits\": %u,\n"
-                    "     \"elapsed_s\": %u, \"uart_rx\": %u, \"uart_tx\": %u, \"uptime_ms\": %u}}",
+                    "     \"elapsed_s\": %u, \"uart_rx\": %u, \"uart_tx\": %u, \"uptime_ms\": %u, \"backlight\": %u}}",
                     DM_REMOTE_VERSION, s.target, s.range, s.flags, s.baud, fbits(s.voltage_V), fbits(s.current_A),
-                    fbits(s.power_W), fbits(s.charge_Ah), fbits(s.energy_Wh), s.elapsed_s, s.uart_rx, s.uart_tx, s.uptime_ms);
+                    fbits(s.power_W), fbits(s.charge_Ah), fbits(s.energy_Wh), s.elapsed_s, s.uart_rx, s.uart_tx, s.uptime_ms, s.backlight);
         } else {
             fprintf(g_json, "{\"ok\": false, \"err\": \"%s\"}}", c.err);
         }
