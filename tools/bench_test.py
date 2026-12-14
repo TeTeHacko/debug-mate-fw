@@ -348,7 +348,9 @@ def t_uart(b: Bench, a: argparse.Namespace) -> str:
     s = b.seq()
     b.send("burst 40")
     lines = b.wait_log(
-        s, lambda ls: sum("burst " in x and "/40 " in x for x in ls) >= 40, 10
+        s,
+        lambda ls: len({x for x in ls if "burst " in x and "/40 " in x}) >= 40,
+        10,
     )
     got = sorted(
         {
@@ -395,7 +397,7 @@ def autobaud_steps(b: Bench) -> str:
     time.sleep(0.3)
     s = b.seq()
     b.send("burst 20")
-    lines = b.wait_log(s, lambda ls: sum("/20 " in x for x in ls) >= 20, 8)
+    lines = b.wait_log(s, lambda ls: len({x for x in ls if "/20 " in x}) >= 20, 8)
     n = len(
         {
             x
@@ -411,8 +413,10 @@ def burst_ok(b: Bench, n: int) -> int:
     """Asks the console for n numbered lines; how many came back intact."""
     s = b.seq()
     b.send(f"burst {n}")
-    lines = b.wait_log(s, lambda ls: sum(f"/{n} " in x for x in ls) >= n, 8)
     pat = rf"burst \d+/{n} 0123456789abcdefghijklmnopqrstuvwxyz$"
+    # distinct intact lines: a scan that races with the arriving ones (each LOG request is a round
+    # trip) reads some twice and misses others, so counting repeats ended the wait too early
+    lines = b.wait_log(s, lambda ls: len({x for x in ls if re.search(pat, x)}) >= n, 8)
     return len({x for x in lines if re.search(pat, x)})
 
 
