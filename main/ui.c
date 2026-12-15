@@ -8,6 +8,7 @@
 #include "dispview.h"
 
 #include <math.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -84,6 +85,46 @@ static const char *TAG = "ui";
 #define COL_MEAN 0xFFFFFF
 
 static dm_ui_t s_ui;
+
+/* The GET_VIEW snapshot, published by the UI task and read by the TinyUSB task: a seqlock over
+ * atomic bytes so a reply never tears while the UI state changes. */
+static atomic_uchar s_view_bytes[DM_VIEW_SIZE];
+static atomic_uint s_view_seq;
+
+static void publish_view(void)
+{
+    dm_view_state_t v;
+    uint8_t b[DM_VIEW_SIZE];
+    dm_ui_view_state(&s_ui, &v);
+    dm_view_pack(&v, b);
+    unsigned seq = atomic_load_explicit(&s_view_seq, memory_order_relaxed);
+    atomic_store_explicit(&s_view_seq, seq + 1, memory_order_relaxed);
+    atomic_thread_fence(memory_order_release);
+    for (size_t i = 0; i < DM_VIEW_SIZE; i++) {
+        atomic_store_explicit(&s_view_bytes[i], b[i], memory_order_relaxed);
+    }
+    atomic_thread_fence(memory_order_release);
+    atomic_store_explicit(&s_view_seq, seq + 2, memory_order_release);
+}
+
+void ui_get_view(uint8_t out[DM_VIEW_SIZE])
+{
+    unsigned s0, s1;
+    for (;;) {
+        s0 = atomic_load_explicit(&s_view_seq, memory_order_acquire);
+        if (s0 & 1u) {
+            continue;
+        }
+        for (size_t i = 0; i < DM_VIEW_SIZE; i++) {
+            out[i] = atomic_load_explicit(&s_view_bytes[i], memory_order_relaxed);
+        }
+        atomic_thread_fence(memory_order_acquire);
+        s1 = atomic_load_explicit(&s_view_seq, memory_order_relaxed);
+        if (s0 == s1) {
+            return;
+        }
+    }
+}
 
 /* The built-in Montserrat fonts are ASCII only: copies with a fallback font for µ ± · °
  * (main/fonts/dm_font_extra.c, tools/gen_font_extra.py). */
@@ -802,7 +843,7 @@ static const char *const k_row_label[] = {
     [DM_ROW_I2C_EMU] = "Device",    [DM_ROW_VIEW] = "View",           [DM_ROW_DISP_FIT] = "Fit",
     [DM_ROW_PULLUPS] = "Pull-ups",  [DM_ROW_SAVER] = "Screen saver",  [DM_ROW_BACK_LEDS] = "Back LEDs",
     [DM_ROW_ROTATION] = "Rotation", [DM_ROW_BACKLIGHT] = "Backlight", [DM_ROW_CORNER] = "Corner radius",
-    [DM_ROW_BOOT] = "Boot screen",
+    [DM_ROW_BOOT] = "Boot screen", [DM_ROW_WHEEL] = "Wheel",
 };
 _Static_assert(sizeof k_row_label / sizeof k_row_label[0] == DM_ROW_COUNT, "a Settings row without its label");
 static const char *const k_boot_text[] = {"Menu", "Power", "Port", "Last"};
@@ -867,6 +908,8 @@ static const char *row_value_text(const dm_ui_t *ui, dm_port_row_t row, int v, c
         return buf;
     case DM_ROW_BOOT:
         return k_boot_text[v];
+    case DM_ROW_WHEEL:
+        return v ? "Inverted" : "Normal";
     }
     return "";
 }
@@ -1844,7 +1887,12 @@ static void apply_action(dm_ui_act_t act)
         saver_set_back_leds(s_ui.back_leds);
         saver_set_rotation(s_ui.rotation);
         saver_set_boot(s_ui.boot_screen);
+        saver_set_wheel_invert(s_ui.wheel_invert);
         display_set_brightness(s_ui.backlight); /* the corner radius follows in render() */
+        break;
+    case DM_ACT_VIEW_OPTS_CHANGED:
+        saver_set_uart_ts(s_ui.uart_ts);
+        saver_set_disp_inside(s_ui.disp_inside);
         break;
     case DM_ACT_NONE:
         break;
@@ -1915,13 +1963,16 @@ static void ui_task(void *arg)
         uint32_t tick = fast ? 10 : UI_TICK_MS;
         dispview_set_active(display_view()); /* decode only while it is shown */
         dispview_tick();                     /* the wheel's held key goes up when it stops (or the view closes) */
-        if (xQueueReceive(q, &ev, pdMS_TO_TICKS(tick)) == pdTRUE && !handle_calibration(ev)) {
-            dm_ui_act_t act = dm_ui_handle(&s_ui, ev);
-            apply_action(act);
-            lvgl_port_lock(0);
-            render();
-            update_power(true); /* right after navigation so the page is not empty */
-            lvgl_port_unlock();
+        if (xQueueReceive(q, &ev, pdMS_TO_TICKS(tick)) == pdTRUE) {
+            if (!handle_calibration(ev)) {
+                dm_ui_act_t act = dm_ui_handle(&s_ui, ev);
+                apply_action(act);
+                lvgl_port_lock(0);
+                render();
+                update_power(true); /* right after navigation so the page is not empty */
+                lvgl_port_unlock();
+            }
+            publish_view();
         }
         /* The host may have changed the baud (line coding): reflect the preset in the UI and LEDs. */
         /* Remote requests from dmctl (corner calibration). */
@@ -2007,6 +2058,7 @@ static void ui_task(void *arg)
             render();
             update_power(true);
             lvgl_port_unlock();
+            publish_view();
         }
         /* The board started sending display frames, or text again (dm_rxsense): the port's
          * view follows by itself, once per change; a view picked by hand afterwards stays. */
@@ -2023,6 +2075,7 @@ static void ui_task(void *arg)
             lvgl_port_lock(0);
             render();
             lvgl_port_unlock();
+            publish_view();
         }
         s_ui.stats_stopped = power_stats_stopped(); /* the window may have been restarted from the host (dmctl reset-stats) */
         /* The target may have been changed by a remote command (dmctl). */
@@ -2057,12 +2110,17 @@ static void ui_task(void *arg)
         }
         if (saver_minutes() != s_ui.saver_min || saver_back_leds() != s_ui.back_leds ||
             saver_rotation() != s_ui.rotation || saver_boot() != s_ui.boot_screen ||
+            saver_wheel_invert() != s_ui.wheel_invert || saver_uart_ts() != s_ui.uart_ts ||
+            saver_disp_inside() != s_ui.disp_inside ||
             display_get_brightness() != s_ui.backlight) { /* dmctl / the Web UI */
             s_ui.boot_screen = saver_boot();
             s_ui.backlight = (uint8_t)display_get_brightness();
             s_ui.saver_min = saver_minutes();
             s_ui.back_leds = saver_back_leds();
             s_ui.rotation = saver_rotation();
+            s_ui.wheel_invert = saver_wheel_invert();
+            s_ui.uart_ts = saver_uart_ts();
+            s_ui.disp_inside = saver_disp_inside();
             changed = true;
         }
         if (changed) {
@@ -2110,6 +2168,7 @@ static void ui_task(void *arg)
         }
         update_display_view();
         lvgl_port_unlock();
+        publish_view();
         update_leds();
     }
 }
@@ -2133,6 +2192,7 @@ static void current_settings(dm_settings_t *s)
     s->boot_screen = saver_boot();
     /* Only tracked while the boot screen is "last": otherwise every page change would be a flash write. */
     s->last_page = s->boot_screen == DM_BOOT_LAST ? dm_ui_last_page(&s_ui) : s_saver.saved.last_page;
+    s->wheel_invert = saver_wheel_invert();
     dm_settings_sanitize(s); /* only the passive form is stored (no device role, IO = levels) */
 }
 
@@ -2169,6 +2229,7 @@ void ui_start(QueueHandle_t events)
 {
     s_events = events;
     dm_ui_init(&s_ui);
+    publish_view();
     s_corner_r = settings_get_i32("corner_r", DISP_CORNER_R);
 
     dm_settings_t st;
@@ -2181,14 +2242,16 @@ void ui_start(QueueHandle_t events)
         s_ui.baud_idx = idx;
     }
     display_set_brightness(st.backlight);
-    saver_init(st.saver_min, st.back_leds, st.rotation, st.boot_screen);
+    saver_init(st.saver_min, st.back_leds, st.rotation, st.boot_screen, st.wheel_invert);
     s_ui.saver_min = st.saver_min;
     s_ui.back_leds = st.back_leds;
     s_ui.rotation = st.rotation;
     s_ui.boot_screen = st.boot_screen;
     s_ui.backlight = st.backlight;
+    s_ui.wheel_invert = st.wheel_invert;
     s_ui.corner_r = (uint8_t)s_corner_r;
     dm_ui_boot(&s_ui, st.boot_screen, st.last_page); /* applied once the splash is over */
+    publish_view();
     bridge_start(st.baud, st.grove);
     if (st.port_mode != DM_PORT_UART) { /* the last passive port mode (dm_settings_sanitize) */
         port_set_pullups(st.pullups); /* before the mode: its pins come up with them */

@@ -142,6 +142,15 @@ struct Wheel {
     }
 };
 
+static void test_encoder_map()
+{
+    CHECK(dm_encoder_map(1, true, false) == -1, "wiring inversion alone (the current direction)");
+    CHECK(dm_encoder_map(1, true, true) == 1, "the stored setting flips it");
+    CHECK(dm_encoder_map(-2, true, true) == -2, "both ways");
+    CHECK(dm_encoder_map(3, false, false) == 3 && dm_encoder_map(3, false, true) == -3, "no wiring inversion");
+    CHECK(dm_encoder_map(0, true, true) == 0, "no step, no sign");
+}
+
 static void test_encoder()
 {
     {
@@ -405,10 +414,8 @@ static void test_port_views()
     // the view comes before its own properties: the display view's fit replaces the log's timestamps
     CHECK(rows_of(ui) == "port,mode,baud,view,fit", "%s", rows_of(ui).c_str());
     CHECK(!ui.disp_inside, "fills by default");
-    set_row(&ui, DM_ROW_DISP_FIT, 1);
-    CHECK(ui.disp_inside, "fit: inside");
-    set_row(&ui, DM_ROW_DISP_FIT, 0);
-    CHECK(!ui.disp_inside, "fit: fill again");
+    CHECK(set_row(&ui, DM_ROW_DISP_FIT, 1) == DM_ACT_VIEW_OPTS_CHANGED && ui.disp_inside, "fit: inside");
+    CHECK(set_row(&ui, DM_ROW_DISP_FIT, 0) == DM_ACT_VIEW_OPTS_CHANGED && !ui.disp_inside, "fit: fill again");
     ui.port_sel = set_index(ui, DM_ROW_VIEW);
     // the display view: the wheel and the click belong to the board's game; the game is the innermost
     // level: long → the settings, their long → the menu, the menu's Port → the game again
@@ -510,12 +517,13 @@ static void test_ui_settings()
     int n = dm_ui_set_rows(&ui, rows);
     const dm_port_row_t expect[] = {DM_ROW_PORT,   DM_ROW_MODE,      DM_ROW_BAUD,     DM_ROW_VIEW,
                                     DM_ROW_TIME,   DM_ROW_BACKLIGHT, DM_ROW_SAVER,    DM_ROW_BACK_LEDS,
-                                    DM_ROW_ROTATION, DM_ROW_CORNER,  DM_ROW_BOOT};
-    bool same = n == 11;
+                                    DM_ROW_ROTATION, DM_ROW_CORNER,  DM_ROW_BOOT,     DM_ROW_WHEEL};
+    bool same = n == 12;
     for (int i = 0; same && i < n; i++) {
         same = rows[i] == expect[i];
     }
-    CHECK(same, "UART on Grove: the port's rows, then the six common ones (%d)", n);
+    CHECK(same, "UART on Grove: the port's rows, then the seven common ones (%d)", n);
+    CHECK(rows[10] == DM_ROW_BOOT && rows[11] == DM_ROW_WHEEL, "the wheel row is appended, existing GET_VIEW indexes stay");
 
     // the wheel moves over the rows and stops at both ends; it never leaves the page
     dm_ui_handle(&ui, DM_EV_CW);
@@ -608,6 +616,20 @@ static void test_ui_settings()
     CHECK(dm_ui_handle(&ui, DM_EV_CW) == DM_ACT_NONE && ui.boot_screen == DM_BOOT_LAST, "clamped");
     dm_ui_handle(&ui, DM_EV_CLICK);
 
+    // physical wheel direction: Normal / Inverted, applied at once and toggled back safely
+    CHECK(!ui.wheel_invert && dm_ui_row_cur(&ui, DM_ROW_WHEEL) == 0, "default: Normal");
+    dm_ui_handle(&ui, DM_EV_CW);
+    CHECK(rows[ui.port_sel] == DM_ROW_WHEEL, "the last row is the wheel direction");
+    dm_ui_handle(&ui, DM_EV_CLICK);
+    CHECK(ui.set_edit && ui.set_val == 0, "editing: Normal");
+    CHECK(dm_ui_handle(&ui, DM_EV_CW) == DM_ACT_PREFS_CHANGED && ui.wheel_invert, "cw = Inverted");
+    CHECK(dm_ui_row_cur(&ui, DM_ROW_WHEEL) == 1 && dm_ui_row_count(DM_ROW_WHEEL) == 2, "Inverted shows");
+    CHECK(dm_ui_handle(&ui, DM_EV_CW) == DM_ACT_NONE && ui.wheel_invert, "clamped at Inverted");
+    CHECK(dm_ui_handle(&ui, DM_EV_CCW) == DM_ACT_PREFS_CHANGED && !ui.wheel_invert, "ccw = Normal");
+    CHECK(dm_ui_handle(&ui, DM_EV_CCW) == DM_ACT_NONE && !ui.wheel_invert, "clamped at Normal");
+    CHECK(dm_ui_handle(&ui, DM_EV_CLICK) == DM_ACT_NONE && !ui.set_edit, "click confirms the direction");
+    CHECK(dm_ui_row_is_common(DM_ROW_WHEEL), "the wheel row applies at once");
+
     // long on the rows → the live view, again → the menu; re-entering starts on the first row
     CHECK(dm_ui_handle(&ui, DM_EV_LONG) == DM_ACT_NONE && ui.port_live && ui.page == DM_PAGE_PORT, "long → live view");
     dm_ui_handle(&ui, DM_EV_LONG);
@@ -656,8 +678,8 @@ static void test_ui_boot()
 static void test_ui_scroll()
 {
     // the visible window: the selection in the middle where it can be, never past the ends
-    CHECK(dm_ui_set_top(0, 11) == 0 && dm_ui_set_top(1, 11) == 0, "top rows: no scroll");
-    CHECK(dm_ui_set_top(2, 11) == 1 && dm_ui_set_top(6, 11) == 5 && dm_ui_set_top(9, 11) == 8 && dm_ui_set_top(10, 11) == 8,
+    CHECK(dm_ui_set_top(0, 12) == 0 && dm_ui_set_top(1, 12) == 0, "top rows: no scroll");
+    CHECK(dm_ui_set_top(2, 12) == 1 && dm_ui_set_top(6, 12) == 5 && dm_ui_set_top(9, 12) == 8 && dm_ui_set_top(11, 12) == 9,
           "the long list: the middle, then pinned to the end");
     CHECK(dm_ui_set_top(0, 8) == 0 && dm_ui_set_top(1, 8) == 0, "8 rows: no scroll at the top");
     CHECK(dm_ui_set_top(2, 8) == 1 && dm_ui_set_top(3, 8) == 2 && dm_ui_set_top(5, 8) == 4, "the selection in the middle");
@@ -887,7 +909,7 @@ static void test_ui_nav()
     dm_ui_handle(&ui, DM_EV_CW);
     CHECK(ui.uart_scroll == 0, "clamped at newest");
     // Click = deeper: Settings on its first row, the port (UART has port, mode, baud, the view and its timestamps,
-    // then the six common rows).
+    // then the seven common rows).
     CHECK(dm_ui_handle(&ui, DM_EV_CLICK) == DM_ACT_NONE && !ui.port_live && ui.port_sel == 0,
           "click opens the settings");
     dm_ui_handle(&ui, DM_EV_CCW);
@@ -898,7 +920,8 @@ static void test_ui_nav()
     CHECK(ui.port_sel == 4, "timestamps");
     dm_ui_handle(&ui, DM_EV_CLICK);
     CHECK(dm_ui_handle(&ui, DM_EV_CW) == DM_ACT_NONE && !ui.uart_ts, "the value is picked, not applied yet");
-    CHECK(dm_ui_handle(&ui, DM_EV_CLICK) == DM_ACT_NONE && ui.uart_ts && !ui.port_live, "click = timestamps on");
+    CHECK(dm_ui_handle(&ui, DM_EV_CLICK) == DM_ACT_VIEW_OPTS_CHANGED && ui.uart_ts && !ui.port_live,
+          "click = timestamps on");
     for (int i = 0; i < 4; i++) {
         dm_ui_handle(&ui, DM_EV_CCW);
     }
@@ -988,6 +1011,75 @@ static void test_pins_supply_text()
     CHECK(strcmp(num[0], "-") == 0 && unit[0][0] == 0 && strcmp(num[1], "-") == 0 && unit[1][0] == 0, "no INA228 reading: dashes");
 }
 
+static void test_view_state()
+{
+    dm_ui_t ui;
+    dm_ui_init(&ui);
+    dm_view_state_t v;
+    dm_ui_view_state(&ui, &v);
+    CHECK(v.page == DM_VIEW_PAGE_MENU && v.subview == DM_MENU_PORT && v.param == 0 && v.flags == 0, "boot: menu");
+    CHECK(!v.uart_ts && !v.disp_inside && v.power_view == 0, "extended options default off, stored power view 0");
+    ui.uart_ts = true;
+    ui.disp_inside = true;
+    ui.power_view = DM_POWER_VIEW_STATS;
+    dm_ui_view_state(&ui, &v);
+    CHECK(v.uart_ts && v.disp_inside && v.power_view == DM_POWER_VIEW_STATS,
+          "UART timestamps, display fit and stored power view are reported on any page");
+    ui.uart_ts = false;
+    ui.disp_inside = false;
+    ui.power_view = 0;
+    // physical navigation updates the applied state
+    dm_ui_handle(&ui, DM_EV_CW);
+    dm_ui_view_state(&ui, &v);
+    CHECK(v.page == DM_VIEW_PAGE_MENU && v.subview == DM_MENU_POWER, "menu wheel");
+    dm_ui_handle(&ui, DM_EV_CLICK);
+    dm_ui_view_state(&ui, &v);
+    CHECK(v.page == DM_VIEW_PAGE_POWER && v.subview == 0 && v.param == 0 && v.flags == 0, "power U/I/P");
+    for (int i = 0; i < DM_POWER_VIEW_GRAPH; i++) {
+        dm_ui_handle(&ui, DM_EV_CW);
+    }
+    dm_ui_view_state(&ui, &v);
+    CHECK(v.page == DM_VIEW_PAGE_POWER && v.subview == DM_POWER_VIEW_GRAPH && v.param == 0, "power graph");
+    dm_ui_handle(&ui, DM_EV_CLICK);
+    dm_ui_view_state(&ui, &v);
+    CHECK(v.param == 1, "graph time base after a click");
+    ui.power_view = DM_POWER_VIEW_STATS;
+    dm_ui_handle(&ui, DM_EV_CLICK);
+    dm_ui_view_state(&ui, &v);
+    CHECK(v.subview == DM_POWER_VIEW_STATS && (v.flags & DM_VIEW_FLAG_STATS_STOPPED), "statistics STOP flag");
+    dm_ui_handle(&ui, DM_EV_CLICK);
+    dm_ui_view_state(&ui, &v);
+    CHECK(!(v.flags & DM_VIEW_FLAG_STATS_STOPPED), "statistics running");
+    ui.power_view = 0;
+    dm_ui_handle(&ui, DM_EV_CLICK);
+    dm_ui_view_state(&ui, &v);
+    CHECK(v.flags & DM_VIEW_FLAG_POWER_HOLD, "HOLD flag");
+    // port live: view and logic time base
+    ui.page = DM_PAGE_PORT;
+    ui.port_live = true;
+    ui.port_view = DM_VIEW_LOGIC;
+    ui.la_zoom = 2;
+    dm_ui_view_state(&ui, &v);
+    CHECK(v.page == DM_VIEW_PAGE_PORT && (v.flags & DM_VIEW_FLAG_PORT_LIVE) && v.subview == DM_VIEW_LOGIC && v.param == 2,
+          "port live logic time base");
+    ui.port_view = DM_VIEW_MAIN;
+    dm_ui_view_state(&ui, &v);
+    CHECK(v.subview == DM_VIEW_MAIN && v.param == 0, "port live main: param 0");
+    // port settings: selected row and edit flag
+    ui.port_live = false;
+    ui.port_sel = 3;
+    ui.set_edit = true;
+    dm_ui_view_state(&ui, &v);
+    CHECK(v.page == DM_VIEW_PAGE_PORT && !(v.flags & DM_VIEW_FLAG_PORT_LIVE) && v.subview == 3 &&
+              (v.flags & DM_VIEW_FLAG_SETTINGS_EDITING),
+          "settings row and editing");
+    // board: summary / pins
+    ui.page = DM_PAGE_BOARD;
+    ui.board_view = DM_BOARD_VIEW_PINS;
+    dm_ui_view_state(&ui, &v);
+    CHECK(v.page == DM_VIEW_PAGE_BOARD && v.subview == DM_BOARD_VIEW_PINS && v.flags == 0, "board pins");
+}
+
 int main()
 {
     test_pins_supply();
@@ -995,7 +1087,9 @@ int main()
     test_pullups();
     test_leds();
     test_button();
+    test_encoder_map();
     test_encoder();
+    test_view_state();
     test_ui_nav();
     test_power_hold();
     test_power_window();

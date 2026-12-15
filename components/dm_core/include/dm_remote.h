@@ -40,7 +40,7 @@ enum {
     DM_REQ_HEAP = 0x13,        /* IN: "<IIII" internal free, internal largest block, internal minimum ever, PSRAM free */
     DM_REQ_AUTOBAUD = 0x14,    /* IN: wValue 1 = start detection; returns "<BIIII" state (0 idle, 1 running, 2 ok, 3 failed), measured Bd, shortest pulse [25 ns], bit time [1/16 × 25 ns], pulses */
     DM_REQ_LOG = 0x15,         /* IN: scrollback line wValue|wIndex<<16 back from the newest: "<IIBB" seq, t_ms, flags, len + text; STALL past the end */
-    DM_REQ_LOOPBACK = 0x16,    /* wValue 1/0: internal UART TX→RX loopback (self-test without a target) */
+    DM_REQ_LOOPBACK = 0x16,    /* wValue 1/0: internal UART TX→RX loopback (self-test without a target); its state is reported in GET_STATUS flags bit 4 (bit 7 says known) */
     DM_REQ_COMP = 0x17,        /* wValue 0 = stock compensation, 1 = raw INA228 current */
     DM_REQ_SCREENSHOT = 0x18,  /* IN: wValue 1 = capture; returns "<BHH" ready, width, height */
     DM_REQ_SCREEN_READ = 0x19, /* IN: RGB565 LE bytes from offset wValue|wIndex<<16, up to wLength (≤ 4096) */
@@ -59,7 +59,7 @@ enum {
     DM_REQ_OTA = 0x2B,         /* firmware update (dm_ota.h): OUT wValue 1 + "<I" size = begin; IN wValue 0 = status, 2 = finish (STALL until all written), 3 = abort; IN returns the dm_ota status (16 B); the image goes to bulk OUT 0x04 in 4 KB chunks, each after READY. Boot area (dm_bootarea.h): OUT wValue 4 + "<IBxxxI" size, target (1 bootloader, 2 partition table), cut_at (test hook, only with wIndex 0xC0DE) = begin; IN wValue 5 = "<IB3x32s32sI16s" bootloader generation, flags (bit 0 dirty), IDF version, SHA-256 and length of the bootloader at 0x0 (0 = none), MD5 of the table at 0x8000 (zero = invalid). Older firmware STALLs both; the status byte 3 is the target */
     DM_REQ_COREDUMP = 0x2D,    /* IN: the stored crash core dump's summary (dm_coredump_text); wValue 1 = erase it, 2 with wIndex 0xC0DE = crash test (abort after the answer) */
     DM_REQ_DARK = 0x2F,        /* IN: wValue 0xFFFF = query only, else bit 0 = LEDs off (all 16 shift-register outputs), bit 1 = display backlight off (both flags set from wValue, 0 = all on); returns u8 the flags now in effect. Not saved; local input clears both, DM_REQ_BACKLIGHT 5..100 clears bit 1 */
-    DM_REQ_PREFS = 0x30,       /* IN: wValue low byte = screen saver minutes (0, 1, 5, 10, 30; 0xFF = keep), high byte = back LEDs (0 off, 1 on, 0xFF = keep); wValue 0xFFFF = query only; wIndex bit 0 = wake (restart the idle timer, undim), bits 8..9 = display rotation (0 keep, 1 = 0 degrees, 2 = 180 degrees), bits 12..14 = boot screen (0 keep, 1 menu, 2 power, 3 port, 4 last; 5..7 ignored); returns "<BBBBB" saver minutes, back LEDs, dimmed (0/1), rotation (0/1), boot screen (0 menu, 1 power, 2 port, 3 last) now in effect (a shorter wLength gets the first bytes: the older replies). Settings are saved (deferred, like the rest); an invalid value is ignored (kept) */
+    DM_REQ_PREFS = 0x30,       /* IN: wValue low byte = screen saver minutes (0, 1, 5, 10, 30; 0xFF = keep), high byte = back LEDs (0 off, 1 on, 0xFF = keep); wValue 0xFFFF = query only; wIndex bit 0 = wake (restart the idle timer, undim), bits 1..2 = physical wheel direction, bits 4..5 = UART log timestamps, bits 6..7 = display fit inside the corners (each: 0 keep, 1 off/fill, 2 on/inside, 3 ignored), bits 8..9 = display rotation (0 keep, 1 = 0 degrees, 2 = 180 degrees), bits 12..14 = boot screen (0 keep, 1 menu, 2 power, 3 port, 4 last; 5..7 ignored); returns 8 bytes "<BBBBBBBB": saver minutes, back LEDs, dimmed (0/1), rotation (0/1), boot screen (0 menu, 1 power, 2 port, 3 last), physical wheel inverted (0/1), UART log timestamps (0/1), display fit inside corners (0/1) now in effect (a shorter wLength gets the first bytes; older firmware replies 3, 4, 5 or 6 bytes, so bytes 6 and 7 are the firmware's support signal: fewer than 8 bytes = those two options unknown). Persistent settings are saved (deferred, like the rest); uart_ts and disp_inside are runtime UI options (reset to off after a restart), not saved; an invalid value is ignored (kept) */
     DM_REQ_COREDUMP_READ = 0x2E, /* IN: the core dump's bytes from offset wValue | wIndex << 16, up to wLength (≤ 4096); STALL past the end */
     DM_REQ_DIAG = 0x26,        /* IN: "<II" esp_reset_reason() of the last boot (or DM_RESET_USB_STALL), port breadcrumb (RTC no-init) */
     DM_REQ_PORT = 0x21,        /* IN: wValue = dm_port_mode_t, wIndex = dm_io_type_t | dm_i2c_role_t << 8 (wValue 0xFFFF = query only); returns "<BBBBB" mode, IO type, grove, I2C role (normalized to what the port allows), pull-ups (DM_REQ_PULLUP) */
@@ -67,6 +67,7 @@ enum {
     DM_REQ_UART_TX = 0x1E,     /* OUT data (≤ DM_UART_TX_MAX B): bytes sent to the target UART, like typing into the CDC port */
     DM_REQ_STATS = 0x1D,       /* IN: session extremes "<ffff" I avg, I min, I max [A], P max [W] (0 before the first sample) */
     DM_REQ_STREAM = 0x0D,      /* IN: wValue 1 = start a new stream session, 0 = stop; returns u8 session (dm_stream.h) */
+    DM_REQ_GET_VIEW = 0x31,    /* IN: dm_view_state_t (8 B): the page/subview the UI task has applied; read-only. An older firmware STALLs 0x31 (the unambiguous unsupported signal) */
 };
 
 /* DIAG's reason when the USB stall watch restarted the Mate (dm_usbwatch.h); esp_reset_reason_t ends far below. */
@@ -77,6 +78,8 @@ enum {
     DM_STATUS_FLAG_CALIB_OK = 1u << 1,
     DM_STATUS_FLAG_USB_OPEN = 1u << 2, /* host has the CDC open (DTR) */
     DM_STATUS_FLAG_RAW = 1u << 3,      /* current without stock compensation */
+    DM_STATUS_FLAG_LOOPBACK = 1u << 4, /* UART TX→RX loopback is on (valid only with LOOPBACK_KNOWN) */
+    DM_STATUS_FLAG_LOOPBACK_KNOWN = 1u << 7, /* newer firmware: the loopback bit is reported (old firmware leaves it 0) */
 };
 
 /* GET_STATUS reply, little endian "<BBBBIfffffIIIIB" (45 B):
@@ -113,6 +116,75 @@ typedef struct {
 } dm_sampler_status_t;
 
 void dm_sampler_status_pack(const dm_sampler_status_t *s, uint8_t out[DM_SAMPLER_STATUS_SIZE]);
+
+/* The active view (DM_REQ_GET_VIEW), 8 B little endian: u8 version (1), page, subview, param, flags,
+ * options, power_view, reserved (0). The reply is the state the UI task has applied after physical
+ * input, SET_VIEW or boot.
+ * page: 0 menu, 1 port, 2 power, 3 board (dm_page_t / dm_last_page_t codes).
+ * subview: menu = the selected menu item (DM_MENU_*); port = the live view's dm_port_view_t while
+ *          flags & DM_VIEW_FLAG_PORT_LIVE, else the selected Settings row of dm_ui_set_rows();
+ *          power = dm_ui_t.power_view (0 U/I/P, 1 low power, 2 statistics, 3 graph);
+ *          board = the board view (0 summary, 1 pins).
+ * param:   menu = 0; port live = logic analyzer time base (0..3, meaningful in the logic view; 0 otherwise);
+ *          port Settings = 0; power = graph time base (0..3); board = 0.
+ * flags:   bit 0 the port page's live view (else its Settings), bit 1 a Settings row is being edited,
+ *          bit 2 Power HOLD is on, bit 3 Power statistics are stopped; bits 4..7 = 0. Bits are 0 outside
+ *          their page.
+ * options: bit 7 = extension present (new firmware); bits 0 = UART log timestamps on, 1 = display fit
+ *          inside the corners on. Old firmware sends 0 (extension absent = both unknown, not off).
+ * power_view: the stored Power page view 0..3, reported on every page (old firmware sends 0 and no
+ *          extension flag, so it is unknown). reserved byte 7 = 0. */
+#define DM_VIEW_VERSION 1
+#define DM_VIEW_SIZE 8
+enum {
+    DM_VIEW_PAGE_MENU = 0,
+    DM_VIEW_PAGE_PORT = 1,
+    DM_VIEW_PAGE_POWER = 2,
+    DM_VIEW_PAGE_BOARD = 3,
+};
+enum {
+    DM_VIEW_FLAG_PORT_LIVE = 1u << 0,
+    DM_VIEW_FLAG_SETTINGS_EDITING = 1u << 1,
+    DM_VIEW_FLAG_POWER_HOLD = 1u << 2,
+    DM_VIEW_FLAG_STATS_STOPPED = 1u << 3,
+};
+enum {
+    DM_VIEW_OPT_UART_TS = 1u << 0,
+    DM_VIEW_OPT_DISP_INSIDE = 1u << 1,
+    DM_VIEW_OPT_EXT = 1u << 7,
+};
+typedef struct {
+    uint8_t page, subview, param, flags;
+    uint8_t uart_ts;    /* DM_VIEW_OPT_UART_TS in the options byte */
+    uint8_t disp_inside; /* DM_VIEW_OPT_DISP_INSIDE in the options byte */
+    uint8_t power_view; /* stored Power page view 0..3 */
+} dm_view_state_t;
+void dm_view_pack(const dm_view_state_t *v, uint8_t out[DM_VIEW_SIZE]);
+
+/* PREFS reply sizes: 8 B with the wheel byte + runtime UI options; older firmware sends 3, 4, 5 or 6 B
+ * (DM_PREFS_SIZE_V1 = 6 with the wheel byte, DM_PREFS_SIZE_V0 = 5 before it). */
+#define DM_PREFS_SIZE 8
+#define DM_PREFS_SIZE_V1 6
+#define DM_PREFS_SIZE_V0 5
+typedef struct {
+    uint8_t saver_minutes, back_leds, dimmed, rotation, boot_screen, wheel_inverted, uart_ts, disp_inside;
+} dm_prefs_t;
+void dm_prefs_pack(const dm_prefs_t *p, uint8_t out[DM_PREFS_SIZE]);
+
+/* AUTOBAUD reply (DM_REQ_AUTOBAUD), 17 B little endian "<BIIII": u8 state (0 idle, 1 running, 2 ok,
+ * 3 failed), u32 measured Bd, u32 shortest pulse [25 ns], u32 bit time [1/16 x 25 ns], u32 pulses.
+ * A reader accepts the 5 B state/measured prefix (an older firmware or a short wLength); the three
+ * diagnostic u32s follow from offset 5. */
+#define DM_AUTOBAUD_SIZE 17
+#define DM_AUTOBAUD_MIN_SIZE 5
+typedef struct {
+    uint8_t state;
+    uint32_t measured_Bd;
+    uint32_t shortest_pulse_25ns;
+    uint32_t bit_time_16x25ns;
+    uint32_t pulses;
+} dm_autobaud_status_t;
+void dm_autobaud_status_pack(const dm_autobaud_status_t *a, uint8_t out[DM_AUTOBAUD_SIZE]);
 
 /* Baud from wValue/wIndex; false for 0 or > 5 Mbd. */
 bool dm_remote_baud(uint16_t wValue, uint16_t wIndex, uint32_t *baud);

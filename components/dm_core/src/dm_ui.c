@@ -26,6 +26,7 @@ void dm_ui_init(dm_ui_t *ui)
         .back_leds = true,
         .backlight = 100,
         .corner_r = 64, /* the enclosure's cut-out (DISP_CORNER_R) */
+        .wheel_invert = false, /* the existing physical direction */
     };
 }
 
@@ -249,6 +250,7 @@ int dm_ui_set_rows(const dm_ui_t *ui, dm_port_row_t rows[DM_SET_ROWS_MAX])
     rows[n++] = DM_ROW_ROTATION;
     rows[n++] = DM_ROW_CORNER;
     rows[n++] = DM_ROW_BOOT;
+    rows[n++] = DM_ROW_WHEEL; /* appended: the existing rows keep their GET_VIEW indexes */
     return n;
 }
 
@@ -262,7 +264,7 @@ int dm_ui_set_top(int sel, int n)
 bool dm_ui_row_is_common(dm_port_row_t row)
 {
     return row == DM_ROW_SAVER || row == DM_ROW_BACK_LEDS || row == DM_ROW_ROTATION || row == DM_ROW_BACKLIGHT ||
-           row == DM_ROW_CORNER || row == DM_ROW_BOOT;
+           row == DM_ROW_CORNER || row == DM_ROW_BOOT || row == DM_ROW_WHEEL;
 }
 
 /* The row's values are 0..count-1; some may not be allowed now (the wheel skips them). */
@@ -280,7 +282,8 @@ int dm_ui_row_count(dm_port_row_t row)
     case DM_ROW_BACK_LEDS:
     case DM_ROW_ROTATION:
     case DM_ROW_PULLUPS:
-        return 2;
+    case DM_ROW_WHEEL:
+        return 2; /* Normal / Inverted */
     case DM_ROW_IO_TYPE:
         return DM_IO_TYPES;
     case DM_ROW_I2C_ROLE:
@@ -358,6 +361,8 @@ int dm_ui_row_cur(const dm_ui_t *ui, dm_port_row_t row)
     }
     case DM_ROW_BOOT:
         return ui->boot_screen;
+    case DM_ROW_WHEEL:
+        return ui->wheel_invert;
     }
     return 0;
 }
@@ -408,6 +413,51 @@ void dm_ui_boot(dm_ui_t *ui, uint8_t boot_screen, uint8_t last_page)
     }
 }
 
+void dm_ui_view_state(const dm_ui_t *ui, dm_view_state_t *v)
+{
+    *v = (dm_view_state_t){0};
+    v->uart_ts = ui->uart_ts ? 1 : 0;
+    v->disp_inside = ui->disp_inside ? 1 : 0;
+    v->power_view = (uint8_t)ui->power_view;
+    switch (ui->page) {
+    case DM_PAGE_MENU:
+        v->page = DM_VIEW_PAGE_MENU;
+        v->subview = (uint8_t)ui->menu_sel;
+        break;
+    case DM_PAGE_PORT:
+        v->page = DM_VIEW_PAGE_PORT;
+        if (ui->port_live) {
+            v->flags |= DM_VIEW_FLAG_PORT_LIVE;
+            v->subview = (uint8_t)ui->port_view;
+            v->param = ui->port_view == DM_VIEW_LOGIC ? (uint8_t)ui->la_zoom : 0;
+        } else {
+            dm_port_row_t rows[DM_SET_ROWS_MAX];
+            int n = dm_ui_set_rows(ui, rows);
+            int sel = ui->port_sel >= 0 && ui->port_sel < n ? ui->port_sel : 0;
+            v->subview = (uint8_t)sel;
+            if (ui->set_edit) {
+                v->flags |= DM_VIEW_FLAG_SETTINGS_EDITING;
+            }
+        }
+        break;
+    case DM_PAGE_POWER:
+        v->page = DM_VIEW_PAGE_POWER;
+        v->subview = (uint8_t)ui->power_view;
+        v->param = (uint8_t)ui->chart_tb;
+        if (ui->power_hold) {
+            v->flags |= DM_VIEW_FLAG_POWER_HOLD;
+        }
+        if (ui->stats_stopped) {
+            v->flags |= DM_VIEW_FLAG_STATS_STOPPED;
+        }
+        break;
+    case DM_PAGE_BOARD:
+        v->page = DM_VIEW_PAGE_BOARD;
+        v->subview = (uint8_t)ui->board_view;
+        break;
+    }
+}
+
 bool dm_ui_editing_baud(const dm_ui_t *ui)
 {
     dm_port_row_t rows[DM_SET_ROWS_MAX];
@@ -434,6 +484,9 @@ static dm_ui_act_t apply_common(dm_ui_t *ui, dm_port_row_t row, int v)
         break;
     case DM_ROW_BOOT:
         ui->boot_screen = (uint8_t)v;
+        break;
+    case DM_ROW_WHEEL:
+        ui->wheel_invert = v != 0;
         break;
     default:
         ui->rotation = (uint8_t)v;
@@ -492,10 +545,10 @@ static dm_ui_act_t apply_port(dm_ui_t *ui, dm_port_row_t row, int v)
         return DM_ACT_BAUD_CHANGED;
     case DM_ROW_DISP_FIT:
         ui->disp_inside = v != 0;
-        return DM_ACT_NONE;
+        return DM_ACT_VIEW_OPTS_CHANGED;
     case DM_ROW_TIME:
         ui->uart_ts = v != 0;
-        return DM_ACT_NONE;
+        return DM_ACT_VIEW_OPTS_CHANGED;
     case DM_ROW_IO_TYPE:
         ui->io_type = (dm_io_type_t)v;
         ui->io_out = true; /* an output starts released (high, as the pull-up keeps it) */

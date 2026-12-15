@@ -46,12 +46,18 @@ The pages:
   pins live with the newest transactions) and what that view needs (the UART log's **Timestamps**, the display
   view's **Fit**). The port's rows apply on the click, so a passing value never drives the
   target's pins; a long press while editing one cancels it. While the baud rate is edited the back LEDs show the
-  cursor. Then the common rows, which apply while the wheel turns (saved after 2 s): **Backlight** (5 … 100 %, in steps of 5; a value set by `dmctl backlight` or the Web UI is rounded to the nearest step),
-  **Screen saver** (never / 1 / 5 / 10 / 30 min), **Back LEDs** (on / off), **Rotation** (0° / 180°), **Corner
-  radius** (2 … 120 px, see below) and **Boot screen** (Menu / Power / Port / Last). `dmctl view prefs` opens the
-  list on Backlight, `dmctl view settings N` on row N (the port's rows come first). A long press on the list goes
-  back to where it was opened from: the menu after a long press there (which opens it on the first row), the port's
-  live view after a click there or a view picked from the PC.
+  cursor. **Timestamps** and **Fit** are runtime UI options: `dmctl timestamps on|off` and `dmctl fit fill|inside` set or
+  print them too (not saved; off / fill again after a restart). Then the common rows, which apply while the wheel
+  turns (saved after 2 s): **Backlight** (5 … 100 %, in steps of 5; a value set by `dmctl backlight` or the Web UI is
+  rounded to the nearest step), **Screen saver** (never / 1 / 5 / 10 / 30 min), **Back LEDs** (on / off),
+  **Rotation** (0° / 180°), **Corner radius** (2 … 120 px, see below), **Boot screen** (Menu / Power / Port / Last)
+  and **Wheel** (Normal / Inverted: the physical wheel detents only; `dmctl press` / `INPUT` stay literal; the same
+  stored value as `dmctl wheel` and the Web UI's Wheel setting; saved after 2 s and restored after a restart). The
+  Wheel row is appended last, so the existing row numbers stay as they were. `dmctl view prefs` opens the list on
+  Backlight, `dmctl view settings N` on row N (the port's rows come first), `dmctl view` prints the active page /
+  subview and, on newer firmware, the runtime UI options and stored Power view. A long press on the list goes back to
+  where it was opened from: the menu after a long press there (which opens it on the first row), the port's live view
+  after a click there or a view picked from the PC.
 
 ### Screen saver and the LEDs on the back
 
@@ -128,11 +134,12 @@ From the PC everything works without touching the Mate:
 | | |
 |---|---|
 | `dmctl web` | the Web UI on http://localhost:8080/: power, graph, UART log + console, port modes, the simulated sensors, the logic analyzer, the board and its pins, a display snapshot, the board's own picture, settings, firmware update |
-| `dmctl tui` | a full-screen terminal UI: power, a current sparkline, the UART log and a console (Mate commands start with `/`, `/help`) |
+| `dmctl tui` | a full-screen terminal UI: power, a current sparkline, the UART log and a console (Mate commands start with `/`, `/help`; `/wheel normal\|inverted`, `/loopback on\|off` or `/loopback` to read) |
 | `dmctl status [--json]` | one line of everything; `--json` is what the Web UI gets |
-| `dmctl press cw\|ccw\|click\|long`, `view …`, `screenshot F.png` | the wheel, the pages and the screen remotely |
+| `dmctl press cw\|ccw\|click\|long`, `view [which] [timebase]`, `screenshot F.png` | the wheel (literal), the pages (no value prints the active page/subview, runtime UI options and stored Power view) and the screen remotely |
 | `dmctl leds on\|off`, `dmctl backlight 0\|5-100` | the LEDs (all 16 outputs: the ones under the board and the baud / bar-graph groups) and the display backlight, off or on |
-| `dmctl saver [off\|1\|5\|10\|30]`, `dmctl leds back [on\|off]`, `dmctl rotate [0\|180]`, `dmctl boot [menu\|power\|port\|last]`, `dmctl wake` | the screen saver's idle minutes, the back LEDs, the display rotation and the boot screen (all saved; no value = print), and a remote wake (restarts the idle timer, brightens the display) |
+| `dmctl saver [off\|1\|5\|10\|30]`, `dmctl leds back [on\|off]`, `dmctl rotate [0\|180]`, `dmctl boot [menu\|power\|port\|last]`, `dmctl wheel [normal\|inverted]`, `dmctl wake` | the screen saver's idle minutes, the back LEDs, the display rotation, the boot screen and the physical wheel direction (all saved; no value = print), and a remote wake (restarts the idle timer, brightens the display) |
+| `dmctl timestamps [on\|off]`, `dmctl fit [fill\|inside]`, `dmctl loopback [on\|off]` | the runtime UART timestamps and display-fit UI options (no value = print; not saved) and the UART loopback self-test (no value = print the actual state on newer firmware) |
 
 The Web UI server only answers requests whose `Host` is its own address and port, and only accepts changes (every
 POST) that carry its own `Origin` and an `X-Dmctl` header, so another web page open in your browser (also by DNS

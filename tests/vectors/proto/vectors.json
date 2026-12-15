@@ -41,17 +41,20 @@
   "cases": [
    {"name": "typical", "file": "status_typical.bin", "expect": {"ok": true, "version": 1, "target": 1, "range": 2, "flags": 7, "baud": 921600,
      "voltage_bits": 1084227584, "current_bits": 1005790073, "power_bits": 1024980523, "charge_bits": 897988541, "energy_bits": 916964780,
-     "elapsed_s": 3600, "uart_rx": 123456, "uart_tx": 42, "uptime_ms": 3735928559, "backlight": 65}},
+     "elapsed_s": 3600, "uart_rx": 123456, "uart_tx": 42, "uptime_ms": 3735928559, "backlight": 65, "loopback": null}},
    {"name": "zero", "file": "status_zero.bin", "expect": {"ok": true, "version": 1, "target": 0, "range": 0, "flags": 0, "baud": 0,
      "voltage_bits": 0, "current_bits": 0, "power_bits": 0, "charge_bits": 0, "energy_bits": 0,
-     "elapsed_s": 0, "uart_rx": 0, "uart_tx": 0, "uptime_ms": 0, "backlight": 0}},
+     "elapsed_s": 0, "uart_rx": 0, "uart_tx": 0, "uptime_ms": 0, "backlight": 0, "loopback": null}},
    {"name": "extremes", "file": "status_extremes.bin", "expect": {"ok": true, "version": 1, "target": 0, "range": 3, "flags": 255, "baud": 5000000,
      "voltage_bits": 3204448256, "current_bits": 3022065584, "power_bits": 1900671690, "charge_bits": 3223322624, "energy_bits": 2139081118,
-     "elapsed_s": 4294967295, "uart_rx": 4294967295, "uart_tx": 1, "uptime_ms": 1, "backlight": 255}},
+     "elapsed_s": 4294967295, "uart_rx": 4294967295, "uart_tx": 1, "uptime_ms": 1, "backlight": 255, "loopback": true}},
+   {"name": "loopback", "file": "status_loopback.bin", "expect": {"ok": true, "version": 1, "target": 1, "range": 2, "flags": 151, "baud": 921600,
+     "voltage_bits": 1084227584, "current_bits": 1005790073, "power_bits": 1024980523, "charge_bits": 897988541, "energy_bits": 916964780,
+     "elapsed_s": 3600, "uart_rx": 123456, "uart_tx": 42, "uptime_ms": 3735928559, "backlight": 65, "loopback": true}},
    {"name": "version2", "file": "status_version2.bin", "expect": {"ok": false, "err": "version"}},
    {"name": "old44", "file": "status_old44.bin", "expect": {"ok": true, "version": 1, "target": 1, "range": 2, "flags": 7, "baud": 921600,
      "voltage_bits": 1084227584, "current_bits": 1005790073, "power_bits": 1024980523, "charge_bits": 897988541, "energy_bits": 916964780,
-     "elapsed_s": 3600, "uart_rx": 123456, "uart_tx": 42, "uptime_ms": 3735928559, "backlight": 0}},
+     "elapsed_s": 3600, "uart_rx": 123456, "uart_tx": 42, "uptime_ms": 3735928559, "backlight": 0, "loopback": null}},
    {"name": "short", "file": "status_short.bin", "expect": {"ok": false, "err": "length"}},
    {"name": "empty", "file": "status_empty.bin", "expect": {"ok": false, "err": "length"}}
   ],
@@ -75,6 +78,41 @@
    {"name": "short", "file": "sampler_short.bin", "expect": {"ok": false, "err": "length"}}
   ]
  },
+ "view": {
+  "size": 8, "version": 1, "unsupported": "STALL",
+  "options": {"ext": 128, "uart_ts": 1, "disp_inside": 2},
+  "cases": [
+   {"name": "menu", "file": "view_menu.bin", "expect": {"ok": true, "version": 1, "page": 0, "subview": 1, "param": 0, "flags": 0, "extended": true, "uart_ts": 0, "disp_inside": 0, "power_view": 2}},
+   {"name": "port_live_logic", "file": "view_port_live_logic.bin", "expect": {"ok": true, "version": 1, "page": 1, "subview": 2, "param": 2, "flags": 1, "extended": true, "uart_ts": 1, "disp_inside": 0, "power_view": 1}},
+   {"name": "port_settings", "file": "view_port_settings.bin", "expect": {"ok": true, "version": 1, "page": 1, "subview": 4, "param": 0, "flags": 2, "extended": true, "uart_ts": 0, "disp_inside": 1, "power_view": 0}},
+   {"name": "power_graph", "file": "view_power_graph.bin", "expect": {"ok": true, "version": 1, "page": 2, "subview": 3, "param": 2, "flags": 12, "extended": true, "uart_ts": 1, "disp_inside": 1, "power_view": 3}},
+   {"name": "board_pins", "file": "view_board_pins.bin", "expect": {"ok": true, "version": 1, "page": 3, "subview": 1, "param": 0, "flags": 0, "extended": true, "uart_ts": 0, "disp_inside": 0, "power_view": 2}},
+   {"name": "legacy", "file": "view_legacy.bin", "expect": {"ok": true, "version": 1, "page": 0, "subview": 0, "param": 0, "flags": 0, "extended": false, "uart_ts": null, "disp_inside": null, "power_view": null}},
+   {"name": "short", "file": "view_short.bin", "expect": {"ok": false, "err": "length"}},
+   {"name": "version2", "file": "view_version2.bin", "expect": {"ok": false, "err": "version"}}
+  ]
+ },
+ "prefs": {
+  "size": 8, "old_sizes": [3, 4, 5, 6],
+  "cases": [
+   {"name": "full", "file": "prefs_full.bin", "expect": {"ok": true, "saver_minutes": 10, "back_leds": 1, "dimmed": 0, "rotation": 1, "boot_screen": 3, "wheel_inverted": 1, "uart_ts": 1, "disp_inside": 1}},
+   {"name": "old6", "file": "prefs_old6.bin", "expect": {"ok": true, "saver_minutes": 10, "back_leds": 1, "dimmed": 0, "rotation": 1, "boot_screen": 3, "wheel_inverted": 1, "uart_ts": null, "disp_inside": null}},
+   {"name": "old5", "file": "prefs_old5.bin", "expect": {"ok": true, "saver_minutes": 10, "back_leds": 1, "dimmed": 0, "rotation": 1, "boot_screen": 3, "wheel_inverted": null, "uart_ts": null, "disp_inside": null}},
+   {"name": "old4", "file": "prefs_old4.bin", "expect": {"ok": true, "saver_minutes": 10, "back_leds": 1, "dimmed": 0, "rotation": 1, "boot_screen": 0, "wheel_inverted": null, "uart_ts": null, "disp_inside": null}},
+   {"name": "old3", "file": "prefs_old3.bin", "expect": {"ok": true, "saver_minutes": 10, "back_leds": 1, "dimmed": 0, "rotation": 0, "boot_screen": 0, "wheel_inverted": null, "uart_ts": null, "disp_inside": null}},
+   {"name": "short", "file": "prefs_short.bin", "expect": {"ok": false, "err": "length"}}
+  ]
+ },
+ "autobaud": {
+  "size": 17, "min_size": 5,
+  "cases": [
+   {"name": "typical", "file": "autobaud_typical.bin", "expect": {"ok": true, "state": 2, "measured": 115200, "shortest_pulse": 347, "bit_time": 1390, "pulses": 48}},
+   {"name": "failed", "file": "autobaud_failed.bin", "expect": {"ok": true, "state": 3, "measured": 0, "shortest_pulse": 0, "bit_time": 0, "pulses": 0}},
+   {"name": "prefix5", "file": "autobaud_prefix5.bin", "expect": {"ok": true, "state": 2, "measured": 115200, "diagnostics": false}},
+   {"name": "short", "file": "autobaud_short.bin", "expect": {"ok": false, "err": "length"}}
+  ]
+ },
+ "baud_presets": [4800, 9600, 19200, 38400, 57600, 115200, 230400, 460800, 921600, 1000000, 1500000, 2000000, 3000000, 4000000, 5000000],
  "display": {
   "join_hex": "0068656c6c6f0d0a00",
   "cases": [

@@ -12,14 +12,14 @@ static void test_defaults_sanitize()
     CHECK(s.grove && s.baud == 9600 && s.power_view == 0 && s.backlight == 100, "defaults Grove/9600/0/100 %%");
     CHECK(!dm_settings_sanitize(&s), "defaults are valid");
 
-    dm_settings_t bad = {false, 0, 200, 50, 0, 0, false, 10, true, 0, 0, 0};
+    dm_settings_t bad = {false, 0, 200, 50, 0, 0, false, 10, true, 0, 0, 0, false};
     CHECK(dm_settings_sanitize(&bad), "fixed something");
     CHECK(bad.baud == 9600 && bad.power_view == 0 && !bad.grove, "bad fields reset, valid kept: %u %u", bad.baud,
           bad.power_view);
     CHECK(bad.backlight == 50, "valid backlight kept");
-    dm_settings_t custom = {true, 250000, DM_POWER_VIEWS - 1, 5, 0, 0, false, 10, true, 0, 0, 0};
+    dm_settings_t custom = {true, 250000, DM_POWER_VIEWS - 1, 5, 0, 0, false, 10, true, 0, 0, 0, false};
     CHECK(!dm_settings_sanitize(&custom) && custom.baud == 250000, "host-set non-preset baud is kept");
-    dm_settings_t huge = {true, 6000000, 0, 100, 0, 0, false, 10, true, 0, 0, 0};
+    dm_settings_t huge = {true, 6000000, 0, 100, 0, 0, false, 10, true, 0, 0, 0, false};
     CHECK(dm_settings_sanitize(&huge) && huge.baud == 9600, "> 5 MBd rejected");
 }
 
@@ -73,6 +73,12 @@ static void test_prefs_fields()
     b = a;
     b.last_page = 1;
     CHECK(!dm_settings_equal(&a, &b), "the last page is part of equality (saved)");
+    CHECK(!a.wheel_invert, "default physical wheel direction: not inverted (an old NVS without the key)");
+    b = a;
+    b.wheel_invert = true;
+    CHECK(!dm_settings_equal(&a, &b), "the wheel inversion is part of equality (saved)");
+    b.wheel_invert = true;
+    CHECK(!dm_settings_sanitize(&b) && b.wheel_invert, "wheel inversion is valid");
 }
 
 // The visible window of the 320 x 240 RAM (296 x 240 shown, x gap 12): turned 180 degrees it must stay on
@@ -134,7 +140,7 @@ static void test_backlight_rounding()
 
 static void test_backlight()
 {
-    dm_settings_t s = {true, 9600, 0, 4, 0, 0, false, 10, true, 0, 0, 0};
+    dm_settings_t s = {true, 9600, 0, 4, 0, 0, false, 10, true, 0, 0, 0, false};
     CHECK(dm_settings_sanitize(&s) && s.backlight == 100, "4 %% → default");
     s.backlight = 101;
     CHECK(dm_settings_sanitize(&s) && s.backlight == 100, "101 %% → default");

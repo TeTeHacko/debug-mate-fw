@@ -66,36 +66,66 @@ static void test_wrap()
 static void test_prefs_request()
 {
     uint8_t m = 10, r = 0, bs = 0;
-    bool b = true;
-    CHECK(dm_prefs_request(&m, &b, &r, &bs, 0xFFFF, 0) == 0 && m == 10 && b && r == 0, "0xFFFF = query only");
-    CHECK(dm_prefs_request(&m, &b, &r, &bs, 0xFF05, 0) == DM_PREFS_SAVER_CHANGED && m == 5 && b, "saver only (LEDs keep)");
-    CHECK(dm_prefs_request(&m, &b, &r, &bs, 0x00FF, 0) == DM_PREFS_LEDS_CHANGED && m == 5 && !b, "LEDs only (saver keeps)");
-    CHECK(dm_prefs_request(&m, &b, &r, &bs, 0x0100 | 30, 0) == (DM_PREFS_SAVER_CHANGED | DM_PREFS_LEDS_CHANGED) && m == 30 && b,
+    bool b = true, w = false, ts = false, fit = false;
+    CHECK(dm_prefs_request(&m, &b, &r, &bs, &w, &ts, &fit, 0xFFFF, 0) == 0 && m == 10 && b && r == 0, "0xFFFF = query only");
+    CHECK(dm_prefs_request(&m, &b, &r, &bs, &w, &ts, &fit, 0xFF05, 0) == DM_PREFS_SAVER_CHANGED && m == 5 && b, "saver only (LEDs keep)");
+    CHECK(dm_prefs_request(&m, &b, &r, &bs, &w, &ts, &fit, 0x00FF, 0) == DM_PREFS_LEDS_CHANGED && m == 5 && !b, "LEDs only (saver keeps)");
+    CHECK(dm_prefs_request(&m, &b, &r, &bs, &w, &ts, &fit, 0x0100 | 30, 0) == (DM_PREFS_SAVER_CHANGED | DM_PREFS_LEDS_CHANGED) && m == 30 && b,
           "both");
-    CHECK(dm_prefs_request(&m, &b, &r, &bs, 0x0100 | 30, 0) == 0, "no change reported when equal");
-    CHECK(dm_prefs_request(&m, &b, &r, &bs, 0x0200 | 7, 0) == 0 && m == 30 && b, "invalid values are kept");
-    CHECK(dm_prefs_request(&m, &b, &r, &bs, 0xFF00, 0) == DM_PREFS_SAVER_CHANGED && m == 0 && b, "0 = never is valid");
+    CHECK(dm_prefs_request(&m, &b, &r, &bs, &w, &ts, &fit, 0x0100 | 30, 0) == 0, "no change reported when equal");
+    CHECK(dm_prefs_request(&m, &b, &r, &bs, &w, &ts, &fit, 0x0200 | 7, 0) == 0 && m == 30 && b, "invalid values are kept");
+    CHECK(dm_prefs_request(&m, &b, &r, &bs, &w, &ts, &fit, 0xFF00, 0) == DM_PREFS_SAVER_CHANGED && m == 0 && b, "0 = never is valid");
     // rotation: wIndex bits 8..9 (0 keep, 1 = 0 degrees, 2 = 180 degrees); bit 0 (wake) is not its business
-    CHECK(dm_prefs_request(&m, &b, &r, &bs, 0xFFFF, 0x0200) == DM_PREFS_ROT_CHANGED && r == 1 && m == 0 && b, "180 degrees");
-    CHECK(dm_prefs_request(&m, &b, &r, &bs, 0xFFFF, 0x0200) == 0 && r == 1, "no change reported when equal");
-    CHECK(dm_prefs_request(&m, &b, &r, &bs, 0xFFFF, 0x0001) == 0 && r == 1, "wake only: rotation kept");
-    CHECK(dm_prefs_request(&m, &b, &r, &bs, 0xFFFF, 0x0300) == 0 && r == 1, "3 is invalid: kept");
-    CHECK(dm_prefs_request(&m, &b, &r, &bs, 0xFFFF, 0x0101) == DM_PREFS_ROT_CHANGED && r == 0, "0 degrees (with a wake)");
-    CHECK(dm_prefs_request(&m, &b, &r, &bs, 0xFF0A, 0x0200) == (DM_PREFS_SAVER_CHANGED | DM_PREFS_ROT_CHANGED) && m == 10 && r == 1,
+    CHECK(dm_prefs_request(&m, &b, &r, &bs, &w, &ts, &fit, 0xFFFF, 0x0200) == DM_PREFS_ROT_CHANGED && r == 1 && m == 0 && b, "180 degrees");
+    CHECK(dm_prefs_request(&m, &b, &r, &bs, &w, &ts, &fit, 0xFFFF, 0x0200) == 0 && r == 1, "no change reported when equal");
+    CHECK(dm_prefs_request(&m, &b, &r, &bs, &w, &ts, &fit, 0xFFFF, 0x0001) == 0 && r == 1, "wake only: rotation kept");
+    CHECK(dm_prefs_request(&m, &b, &r, &bs, &w, &ts, &fit, 0xFFFF, 0x0300) == 0 && r == 1, "3 is invalid: kept");
+    CHECK(dm_prefs_request(&m, &b, &r, &bs, &w, &ts, &fit, 0xFFFF, 0x0101) == DM_PREFS_ROT_CHANGED && r == 0, "0 degrees (with a wake)");
+    CHECK(dm_prefs_request(&m, &b, &r, &bs, &w, &ts, &fit, 0xFF0A, 0x0200) == (DM_PREFS_SAVER_CHANGED | DM_PREFS_ROT_CHANGED) && m == 10 && r == 1,
           "saver and rotation together");
     // boot screen: wIndex bits 12..14 (0 keep, 1 menu, 2 power, 3 port, 4 last; 5..7 ignored)
-    CHECK(dm_prefs_request(&m, &b, &r, &bs, 0xFFFF, 0x3000) == DM_PREFS_BOOT_CHANGED && bs == 2, "boot: port");
-    CHECK(dm_prefs_request(&m, &b, &r, &bs, 0xFFFF, 0x3000) == 0 && bs == 2, "no change reported when equal");
-    CHECK(dm_prefs_request(&m, &b, &r, &bs, 0xFFFF, 0x4000) == DM_PREFS_BOOT_CHANGED && bs == 3, "boot: last");
-    CHECK(dm_prefs_request(&m, &b, &r, &bs, 0xFFFF, 0x1000) == DM_PREFS_BOOT_CHANGED && bs == 0, "boot: menu");
-    CHECK(dm_prefs_request(&m, &b, &r, &bs, 0xFFFF, 0x2000) == DM_PREFS_BOOT_CHANGED && bs == 1, "boot: power");
-    CHECK(dm_prefs_request(&m, &b, &r, &bs, 0xFFFF, 0x0000) == 0 && bs == 1, "0 keeps");
+    CHECK(dm_prefs_request(&m, &b, &r, &bs, &w, &ts, &fit, 0xFFFF, 0x3000) == DM_PREFS_BOOT_CHANGED && bs == 2, "boot: port");
+    CHECK(dm_prefs_request(&m, &b, &r, &bs, &w, &ts, &fit, 0xFFFF, 0x3000) == 0 && bs == 2, "no change reported when equal");
+    CHECK(dm_prefs_request(&m, &b, &r, &bs, &w, &ts, &fit, 0xFFFF, 0x4000) == DM_PREFS_BOOT_CHANGED && bs == 3, "boot: last");
+    CHECK(dm_prefs_request(&m, &b, &r, &bs, &w, &ts, &fit, 0xFFFF, 0x1000) == DM_PREFS_BOOT_CHANGED && bs == 0, "boot: menu");
+    CHECK(dm_prefs_request(&m, &b, &r, &bs, &w, &ts, &fit, 0xFFFF, 0x2000) == DM_PREFS_BOOT_CHANGED && bs == 1, "boot: power");
+    CHECK(dm_prefs_request(&m, &b, &r, &bs, &w, &ts, &fit, 0xFFFF, 0x0000) == 0 && bs == 1, "0 keeps");
     for (unsigned v : {5u, 6u, 7u}) {
-        CHECK(dm_prefs_request(&m, &b, &r, &bs, 0xFFFF, (uint16_t)(v << 12)) == 0 && bs == 1, "%u is ignored", v);
+        CHECK(dm_prefs_request(&m, &b, &r, &bs, &w, &ts, &fit, 0xFFFF, (uint16_t)(v << 12)) == 0 && bs == 1, "%u is ignored", v);
     }
-    CHECK(dm_prefs_request(&m, &b, &r, &bs, 0xFFFF, 0x4101) == (DM_PREFS_BOOT_CHANGED | DM_PREFS_ROT_CHANGED) && bs == 3 &&
+    CHECK(dm_prefs_request(&m, &b, &r, &bs, &w, &ts, &fit, 0xFFFF, 0x4101) == (DM_PREFS_BOOT_CHANGED | DM_PREFS_ROT_CHANGED) && bs == 3 &&
               r == 0,
           "boot, rotation and wake bits are independent");
+    // physical wheel direction: wIndex bits 1..2 (0 keep, 1 normal, 2 inverted, 3 ignored)
+    CHECK(!w, "default wheel direction is not inverted");
+    CHECK(dm_prefs_request(&m, &b, &r, &bs, &w, &ts, &fit, 0xFFFF, 0x0004) == DM_PREFS_WHEEL_CHANGED && w, "wheel inverted");
+    CHECK(dm_prefs_request(&m, &b, &r, &bs, &w, &ts, &fit, 0xFFFF, 0x0004) == 0 && w, "no change reported when equal");
+    CHECK(dm_prefs_request(&m, &b, &r, &bs, &w, &ts, &fit, 0xFFFF, 0x0002) == DM_PREFS_WHEEL_CHANGED && !w, "wheel normal");
+    CHECK(dm_prefs_request(&m, &b, &r, &bs, &w, &ts, &fit, 0xFFFF, 0x0006) == 0 && !w, "3 is invalid: kept");
+    CHECK(dm_prefs_request(&m, &b, &r, &bs, &w, &ts, &fit, 0xFFFF, 0x0001) == 0 && !w, "wake bit does not change the wheel");
+    CHECK(dm_prefs_request(&m, &b, &r, &bs, &w, &ts, &fit, 0xFF1E, 0x0204) ==
+              (DM_PREFS_SAVER_CHANGED | DM_PREFS_ROT_CHANGED | DM_PREFS_WHEEL_CHANGED) && m == 30 && r == 1 && w,
+          "saver, rotation and wheel together");
+    // runtime UI options: wIndex bits 4..5 = UART timestamps, bits 6..7 = display fit (0 keep, 1 off/fill, 2 on/inside, 3 ignored)
+    CHECK(!ts && !fit, "runtime options default off");
+    CHECK(dm_prefs_request(&m, &b, &r, &bs, &w, &ts, &fit, 0xFFFF, 0x0020) == DM_PREFS_UART_TS_CHANGED && ts && !fit,
+          "UART timestamps on");
+    CHECK(dm_prefs_request(&m, &b, &r, &bs, &w, &ts, &fit, 0xFFFF, 0x0020) == 0 && ts, "equal: no change");
+    CHECK(dm_prefs_request(&m, &b, &r, &bs, &w, &ts, &fit, 0xFFFF, 0x0080) == DM_PREFS_DISP_INSIDE_CHANGED && fit,
+          "display fit inside");
+    CHECK(dm_prefs_request(&m, &b, &r, &bs, &w, &ts, &fit, 0xFFFF, 0x0050) ==
+              (DM_PREFS_UART_TS_CHANGED | DM_PREFS_DISP_INSIDE_CHANGED) && !ts && !fit,
+          "both off: 1 in each field");
+    CHECK(dm_prefs_request(&m, &b, &r, &bs, &w, &ts, &fit, 0xFFFF, 0x0010) == 0 && !ts, "1 = off when already off");
+    CHECK(dm_prefs_request(&m, &b, &r, &bs, &w, &ts, &fit, 0xFFFF, 0x0020) == DM_PREFS_UART_TS_CHANGED && ts, "2 = on");
+    CHECK(dm_prefs_request(&m, &b, &r, &bs, &w, &ts, &fit, 0xFFFF, 0x0010) == DM_PREFS_UART_TS_CHANGED && !ts,
+          "1 = off again");
+    CHECK(dm_prefs_request(&m, &b, &r, &bs, &w, &ts, &fit, 0xFFFF, 0x0030) == 0 && !ts, "3 is invalid: kept");
+    CHECK(dm_prefs_request(&m, &b, &r, &bs, &w, &ts, &fit, 0xFFFF, 0x00C0) == 0 && !fit, "3 is invalid: kept (fit)");
+    CHECK(dm_prefs_request(&m, &b, &r, &bs, &w, &ts, &fit, 0xFFFF, 0x0080) == DM_PREFS_DISP_INSIDE_CHANGED && fit,
+          "2 = inside");
+    CHECK(dm_prefs_request(&m, &b, &r, &bs, &w, &ts, &fit, 0xFFFF, 0x0040) == DM_PREFS_DISP_INSIDE_CHANGED && !fit,
+          "1 = fill");
 }
 
 static dm_leds_scene_t other(int set, int measured, uint32_t until)

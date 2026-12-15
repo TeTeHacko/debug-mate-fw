@@ -59,3 +59,8 @@ int dm_encoder_update(dm_encoder_t *e, int32_t delta_counts, unsigned ab, uint32
     }
     return steps;
 }
+
+int dm_encoder_map(int steps, bool wiring_invert, bool wheel_invert)
+{
+    return (wiring_invert != wheel_invert) ? -steps : steps;
+}

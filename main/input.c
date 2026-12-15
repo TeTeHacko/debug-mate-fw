@@ -84,9 +84,8 @@ static void input_task(void *arg)
         unsigned ab = (unsigned)gpio_get_level(PIN_ENC_A) | ((unsigned)gpio_get_level(PIN_ENC_B) << 1);
         int steps = dm_encoder_update(&enc, count - last_count, ab, now_ms);
         last_count = count;
-        if (ENC_INVERT) {
-            steps = -steps;
-        }
+        /* Only the physical detents are mapped here; remote INPUT events stay literal. */
+        steps = dm_encoder_map(steps, ENC_INVERT != 0, saver_wheel_invert());
         for (; steps > 0; steps--) {
             post(DM_EV_CW);
         }

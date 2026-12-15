@@ -77,6 +77,7 @@ static volatile uint32_t s_baud, s_rx, s_tx;
 static volatile uint32_t s_measured; /* bridge_measured_baud() */
 static volatile bool s_connected, s_grove;
 static volatile bool s_ready; /* UART driver installed (bridge_start): until then nothing touches it */
+static volatile bool s_loopback; /* UART TX→RX loopback in effect (GET_STATUS flag) */
 
 /*
  * Reboot into ROM download mode. Runs in its own task: CDC callbacks are called from the TinyUSB task
@@ -464,7 +465,13 @@ void bridge_set_loopback(bool on)
         return;
     }
     uart_ll_set_loop_back(UART_LL_GET_HW(BRIDGE_UART), on);
+    s_loopback = on;
     ESP_LOGW(TAG, "UART loopback %s", on ? "ON (self-test)" : "off");
+}
+
+bool bridge_loopback(void)
+{
+    return s_loopback;
 }
 
 void bridge_autobaud_start(void)

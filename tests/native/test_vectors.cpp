@@ -9,6 +9,7 @@
 #include "vectors_ref.h"
 
 extern "C" {
+#include "dm_leds.h"
 #include "dm_remote.h"
 }
 
@@ -99,6 +100,89 @@ static void test_status(const J &v)
     }
 }
 
+static void test_view_prefs_autobaud(const J &root)
+{
+    const J &vw = root["view"];
+    CHECK(vw["size"].u() == DM_VIEW_SIZE && vw["version"].u() == DM_VIEW_VERSION, "view layout");
+    CHECK(vw["unsupported"].s == "STALL", "view unsupported signal");
+    for (const J &c : vw["cases"].a) {
+        Bytes d = file(c["file"].s);
+        const J &e = c["expect"];
+        if (e["ok"].n != 0) {
+            bool extended = e["extended"].n != 0;
+            dm_view_state_t v = {(uint8_t)e["page"].u(), (uint8_t)e["subview"].u(), (uint8_t)e["param"].u(),
+                                 (uint8_t)e["flags"].u(), (uint8_t)(extended ? e["uart_ts"].u() : 0),
+                                 (uint8_t)(extended ? e["disp_inside"].u() : 0),
+                                 (uint8_t)(extended ? e["power_view"].u() : 0)};
+            Bytes b(DM_VIEW_SIZE);
+            dm_view_pack(&v, b.data());
+            CHECK(d.size() == DM_VIEW_SIZE && d[0] == DM_VIEW_VERSION, "view %s size/version", c["name"].s.c_str());
+            if (extended) {
+                CHECK(b == d, "view %s packs to the file", c["name"].s.c_str());
+                CHECK((d[5] & DM_VIEW_OPT_EXT) != 0 && (d[5] & DM_VIEW_OPT_UART_TS) == (v.uart_ts ? DM_VIEW_OPT_UART_TS : 0) &&
+                          (d[5] & DM_VIEW_OPT_DISP_INSIDE) == (v.disp_inside ? DM_VIEW_OPT_DISP_INSIDE : 0) && d[6] == v.power_view,
+                      "view %s options", c["name"].s.c_str());
+            } else {
+                CHECK(d[5] == 0 && d[6] == 0 && d[7] == 0 && e["uart_ts"].n == 0 && e["disp_inside"].n == 0 &&
+                          e["power_view"].n == 0,
+                      "view %s legacy reserved bytes stay unknown", c["name"].s.c_str());
+            }
+        } else if (e["err"].s == "length") {
+            CHECK(d.size() < DM_VIEW_SIZE, "view %s short", c["name"].s.c_str());
+        } else {
+            CHECK(d.size() == DM_VIEW_SIZE && d[0] != DM_VIEW_VERSION, "view %s version", c["name"].s.c_str());
+        }
+    }
+    const J &pf = root["prefs"];
+    CHECK(pf["size"].u() == DM_PREFS_SIZE, "prefs size");
+    for (const J &c : pf["cases"].a) {
+        Bytes d = file(c["file"].s);
+        const J &e = c["expect"];
+        if (e["ok"].n != 0) {
+            dm_prefs_t p = {(uint8_t)e["saver_minutes"].u(), (uint8_t)e["back_leds"].u(), (uint8_t)e["dimmed"].u(),
+                            (uint8_t)e["rotation"].u(), (uint8_t)e["boot_screen"].u(),
+                            e["wheel_inverted"].n ? ((uint8_t)e["wheel_inverted"].u() != 0) : false,
+                            e["uart_ts"].n ? ((uint8_t)e["uart_ts"].u() != 0) : false,
+                            e["disp_inside"].n ? ((uint8_t)e["disp_inside"].u() != 0) : false};
+            uint8_t b[DM_PREFS_SIZE];
+            dm_prefs_pack(&p, b);
+            CHECK(d.size() >= 3 && d.size() <= DM_PREFS_SIZE && std::equal(d.begin(), d.end(), b), "prefs %s packs to the file",
+                  c["name"].s.c_str());
+            CHECK(d.size() >= 6 || e["wheel_inverted"].n == 0, "prefs %s older reply has no wheel byte", c["name"].s.c_str());
+            CHECK(d.size() >= 8 || (e["uart_ts"].n == 0 && e["disp_inside"].n == 0),
+                  "prefs %s older reply has no runtime option bytes", c["name"].s.c_str());
+        } else {
+            CHECK(d.size() < 3, "prefs %s short", c["name"].s.c_str());
+        }
+    }
+    const J &ab = root["autobaud"];
+    CHECK(ab["size"].u() == DM_AUTOBAUD_SIZE && ab["min_size"].u() == DM_AUTOBAUD_MIN_SIZE, "autobaud layout");
+    for (const J &c : ab["cases"].a) {
+        Bytes d = file(c["file"].s);
+        const J &e = c["expect"];
+        if (e["ok"].n != 0) {
+            dm_autobaud_status_t a = {(uint8_t)e["state"].u(), e["measured"].u(), 0, 0, 0};
+            if (d.size() >= DM_AUTOBAUD_SIZE) {
+                a.shortest_pulse_25ns = e["shortest_pulse"].u();
+                a.bit_time_16x25ns = e["bit_time"].u();
+                a.pulses = e["pulses"].u();
+                uint8_t b[DM_AUTOBAUD_SIZE];
+                dm_autobaud_status_pack(&a, b);
+                CHECK(d.size() == DM_AUTOBAUD_SIZE && std::equal(d.begin(), d.end(), b), "autobaud %s packs to the file",
+                      c["name"].s.c_str());
+            } else {
+                CHECK(d.size() == DM_AUTOBAUD_MIN_SIZE && e["diagnostics"].n == 0, "autobaud %s prefix", c["name"].s.c_str());
+            }
+        } else {
+            CHECK(d.size() < DM_AUTOBAUD_MIN_SIZE, "autobaud %s short", c["name"].s.c_str());
+        }
+    }
+    CHECK(root["baud_presets"].a.size() == DM_BAUD_COUNT, "baud presets count");
+    for (int i = 0; i < DM_BAUD_COUNT; i++) {
+        CHECK(root["baud_presets"].a[i].u() == dm_baud_rates[i], "baud preset %d", i);
+    }
+}
+
 static void test_display(const J &v)
 {
     static const uint8_t join[] = "\0hello\r\n\0";
@@ -141,6 +225,7 @@ int main()
     J root = p.parse();
     test_stream(root["stream"]);
     test_status(root["status"]);
+    test_view_prefs_autobaud(root);
     test_display(root["display"]);
     return check_summary();
 }

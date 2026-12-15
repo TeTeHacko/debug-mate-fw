@@ -54,6 +54,41 @@ void dm_sampler_status_pack(const dm_sampler_status_t *s, uint8_t out[DM_SAMPLER
     put_u32(p, s->lcd_pixels);
 }
 
+void dm_view_pack(const dm_view_state_t *v, uint8_t out[DM_VIEW_SIZE])
+{
+    out[0] = DM_VIEW_VERSION;
+    out[1] = v->page;
+    out[2] = v->subview;
+    out[3] = v->param;
+    out[4] = v->flags;
+    out[5] = (uint8_t)(DM_VIEW_OPT_EXT | (v->uart_ts ? DM_VIEW_OPT_UART_TS : 0) |
+                       (v->disp_inside ? DM_VIEW_OPT_DISP_INSIDE : 0));
+    out[6] = v->power_view;
+    out[7] = 0;
+}
+
+void dm_prefs_pack(const dm_prefs_t *p, uint8_t out[DM_PREFS_SIZE])
+{
+    out[0] = p->saver_minutes;
+    out[1] = p->back_leds;
+    out[2] = p->dimmed;
+    out[3] = p->rotation;
+    out[4] = p->boot_screen;
+    out[5] = p->wheel_inverted;
+    out[6] = p->uart_ts;
+    out[7] = p->disp_inside;
+}
+
+void dm_autobaud_status_pack(const dm_autobaud_status_t *a, uint8_t out[DM_AUTOBAUD_SIZE])
+{
+    uint8_t *p = out;
+    *p++ = a->state;
+    p = put_u32(p, a->measured_Bd);
+    p = put_u32(p, a->shortest_pulse_25ns);
+    p = put_u32(p, a->bit_time_16x25ns);
+    put_u32(p, a->pulses);
+}
+
 bool dm_remote_baud(uint16_t wValue, uint16_t wIndex, uint32_t *baud)
 {
     uint32_t b = (uint32_t)wValue | ((uint32_t)wIndex << 16);

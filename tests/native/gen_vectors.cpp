@@ -17,6 +17,7 @@
 #include "vectors_ref.h"
 
 extern "C" {
+#include "dm_leds.h"
 #include "dm_remote.h"
 }
 
@@ -339,7 +340,10 @@ static void emit_status()
     dm_status_t x = {};
     x.target = 0, x.range = 3, x.flags = 0xFF, x.baud = 5000000, x.voltage_V = -0.5f, x.current_A = -1.5e-7f, x.power_W = 1e30f,
     x.charge_Ah = -2.5f, x.energy_Wh = 3.4e38f, x.elapsed_s = 0xFFFFFFFFu, x.uart_rx = 0xFFFFFFFFu, x.uart_tx = 1, x.uptime_ms = 1, x.backlight = 255;
-    for (auto &p : {std::make_pair("typical", a), std::make_pair("zero", z), std::make_pair("extremes", x)}) {
+    dm_status_t lb = a;
+    lb.flags |= DM_STATUS_FLAG_LOOPBACK_KNOWN | DM_STATUS_FLAG_LOOPBACK;
+    for (auto &p : {std::make_pair("typical", a), std::make_pair("zero", z), std::make_pair("extremes", x),
+                    std::make_pair("loopback", lb)}) {
         Bytes b(DM_STATUS_SIZE);
         dm_status_pack(&p.second, b.data());
         cs.push_back({p.first, b, true, "", p.second});
@@ -365,9 +369,11 @@ static void emit_status()
             fprintf(g_json,
                     "{\"ok\": true, \"version\": %d, \"target\": %u, \"range\": %u, \"flags\": %u, \"baud\": %u,\n"
                     "     \"voltage_bits\": %u, \"current_bits\": %u, \"power_bits\": %u, \"charge_bits\": %u, \"energy_bits\": %u,\n"
-                    "     \"elapsed_s\": %u, \"uart_rx\": %u, \"uart_tx\": %u, \"uptime_ms\": %u, \"backlight\": %u}}",
+                    "     \"elapsed_s\": %u, \"uart_rx\": %u, \"uart_tx\": %u, \"uptime_ms\": %u, \"backlight\": %u, "
+                    "\"loopback\": %s}}",
                     DM_REMOTE_VERSION, s.target, s.range, s.flags, s.baud, fbits(s.voltage_V), fbits(s.current_A),
-                    fbits(s.power_W), fbits(s.charge_Ah), fbits(s.energy_Wh), s.elapsed_s, s.uart_rx, s.uart_tx, s.uptime_ms, s.backlight);
+                    fbits(s.power_W), fbits(s.charge_Ah), fbits(s.energy_Wh), s.elapsed_s, s.uart_rx, s.uart_tx, s.uptime_ms, s.backlight,
+                    (s.flags & DM_STATUS_FLAG_LOOPBACK_KNOWN) ? ((s.flags & DM_STATUS_FLAG_LOOPBACK) ? "true" : "false") : "null");
         } else {
             fprintf(g_json, "{\"ok\": false, \"err\": \"%s\"}}", c.err);
         }
@@ -403,6 +409,147 @@ static void emit_status()
     write_file("sampler_short.bin", sb);
     fprintf(g_json, "   {\"name\": \"short\", \"file\": \"sampler_short.bin\", \"expect\": {\"ok\": false, \"err\": \"length\"}}\n");
     fprintf(g_json, "  ]\n },\n");
+}
+
+static void emit_view()
+{
+    struct VC {
+        const char *name;
+        dm_view_state_t v;
+    };
+    const VC cs[] = {
+        {"menu", {DM_VIEW_PAGE_MENU, 1, 0, 0, 0, 0, 2}},
+        {"port_live_logic", {DM_VIEW_PAGE_PORT, 2, 2, DM_VIEW_FLAG_PORT_LIVE, 1, 0, 1}},
+        {"port_settings", {DM_VIEW_PAGE_PORT, 4, 0, DM_VIEW_FLAG_SETTINGS_EDITING, 0, 1, 0}},
+        {"power_graph", {DM_VIEW_PAGE_POWER, 3, 2, DM_VIEW_FLAG_POWER_HOLD | DM_VIEW_FLAG_STATS_STOPPED, 1, 1, 3}},
+        {"board_pins", {DM_VIEW_PAGE_BOARD, 1, 0, 0, 0, 0, 2}},
+    };
+    fprintf(g_json, " \"view\": {\n  \"size\": %d, \"version\": %d, \"unsupported\": \"STALL\",\n"
+                    "  \"options\": {\"ext\": %u, \"uart_ts\": %u, \"disp_inside\": %u},\n  \"cases\": [\n",
+            DM_VIEW_SIZE, DM_VIEW_VERSION, DM_VIEW_OPT_EXT, DM_VIEW_OPT_UART_TS, DM_VIEW_OPT_DISP_INSIDE);
+    for (size_t i = 0; i < sizeof cs / sizeof *cs; i++) {
+        Bytes b(DM_VIEW_SIZE);
+        dm_view_pack(&cs[i].v, b.data());
+        std::string file = std::string("view_") + cs[i].name + ".bin";
+        write_file(file, b);
+        fprintf(g_json,
+                "   {\"name\": \"%s\", \"file\": \"%s\", \"expect\": {\"ok\": true, \"version\": %d, \"page\": %u, "
+                "\"subview\": %u, \"param\": %u, \"flags\": %u, \"extended\": true, \"uart_ts\": %u, "
+                "\"disp_inside\": %u, \"power_view\": %u}},\n",
+                cs[i].name, file.c_str(), DM_VIEW_VERSION, cs[i].v.page, cs[i].v.subview, cs[i].v.param, cs[i].v.flags,
+                cs[i].v.uart_ts, cs[i].v.disp_inside, cs[i].v.power_view);
+    }
+    // An older firmware writes zeros in the reserved bytes 5..7: the old fields stay valid, the
+    // extended options and stored power view are unknown (null), not false / 0.
+    Bytes legacy = {DM_VIEW_VERSION, DM_VIEW_PAGE_MENU, 0 /* DM_MENU_PORT */, 0, 0, 0, 0, 0};
+    write_file("view_legacy.bin", legacy);
+    fprintf(g_json,
+            "   {\"name\": \"legacy\", \"file\": \"view_legacy.bin\", \"expect\": {\"ok\": true, \"version\": %d, "
+            "\"page\": %u, \"subview\": %u, \"param\": 0, \"flags\": 0, \"extended\": false, \"uart_ts\": null, "
+            "\"disp_inside\": null, \"power_view\": null}},\n",
+            DM_VIEW_VERSION, DM_VIEW_PAGE_MENU, 0);
+    Bytes shortb(DM_VIEW_SIZE - 1);
+    write_file("view_short.bin", shortb);
+    fprintf(g_json, "   {\"name\": \"short\", \"file\": \"view_short.bin\", \"expect\": {\"ok\": false, \"err\": \"length\"}},\n");
+    Bytes v2 = Bytes(DM_VIEW_SIZE);
+    dm_view_pack(&cs[0].v, v2.data());
+    v2[0] = 2;
+    write_file("view_version2.bin", v2);
+    fprintf(g_json, "   {\"name\": \"version2\", \"file\": \"view_version2.bin\", \"expect\": {\"ok\": false, \"err\": \"version\"}}\n");
+    fprintf(g_json, "  ]\n },\n");
+}
+
+static void emit_prefs()
+{
+    dm_prefs_t p = {10, 1, 0, 1, 3, 1, 1, 1};
+    uint8_t full[DM_PREFS_SIZE];
+    dm_prefs_pack(&p, full);
+    struct PC {
+        const char *name;
+        size_t len;
+        bool present, wheel, wheel_known, uart_ts, disp_inside;
+        uint8_t rotation, boot;
+    };
+    const PC cs[] = {
+        {"full", DM_PREFS_SIZE, true, true, true, true, true, 1, 3},
+        {"old6", 6, true, true, true, false, false, 1, 3},
+        {"old5", 5, true, false, false, false, false, 1, 3},
+        {"old4", 4, true, false, false, false, false, 1, 0},
+        {"old3", 3, true, false, false, false, false, 0, 0},
+    };
+    fprintf(g_json, " \"prefs\": {\n  \"size\": %d, \"old_sizes\": [3, 4, 5, 6],\n  \"cases\": [\n", DM_PREFS_SIZE);
+    for (size_t i = 0; i < sizeof cs / sizeof *cs; i++) {
+        Bytes b(full, full + cs[i].len);
+        std::string file = std::string("prefs_") + cs[i].name + ".bin";
+        write_file(file, b);
+        fprintf(g_json,
+                "   {\"name\": \"%s\", \"file\": \"%s\", \"expect\": {\"ok\": true, \"saver_minutes\": 10, \"back_leds\": 1, "
+                "\"dimmed\": 0, \"rotation\": %u, \"boot_screen\": %u, \"wheel_inverted\": ",
+                cs[i].name, file.c_str(), cs[i].rotation, cs[i].boot);
+        if (cs[i].wheel_known) {
+            fprintf(g_json, "%s", cs[i].wheel ? "1" : "0");
+        } else {
+            fprintf(g_json, "null");
+        }
+        fprintf(g_json, ", \"uart_ts\": ");
+        if (cs[i].len >= 8) {
+            fprintf(g_json, "%s", cs[i].uart_ts ? "1" : "0");
+        } else {
+            fprintf(g_json, "null");
+        }
+        fprintf(g_json, ", \"disp_inside\": ");
+        if (cs[i].len >= 8) {
+            fprintf(g_json, "%s", cs[i].disp_inside ? "1" : "0");
+        } else {
+            fprintf(g_json, "null");
+        }
+        fprintf(g_json, "}},\n");
+    }
+    Bytes shortb(full, full + 2);
+    write_file("prefs_short.bin", shortb);
+    fprintf(g_json, "   {\"name\": \"short\", \"file\": \"prefs_short.bin\", \"expect\": {\"ok\": false, \"err\": \"length\"}}\n");
+    fprintf(g_json, "  ]\n },\n");
+}
+
+static void emit_autobaud()
+{
+    dm_autobaud_status_t typical = {2, 115200, 347, 1390, 48};
+    dm_autobaud_status_t failed = {3, 0, 0, 0, 0};
+    struct AC {
+        const char *name;
+        dm_autobaud_status_t a;
+    };
+    const AC cs[] = {{"typical", typical}, {"failed", failed}};
+    fprintf(g_json, " \"autobaud\": {\n  \"size\": %d, \"min_size\": %d,\n  \"cases\": [\n", DM_AUTOBAUD_SIZE, DM_AUTOBAUD_MIN_SIZE);
+    for (size_t i = 0; i < sizeof cs / sizeof *cs; i++) {
+        uint8_t b[DM_AUTOBAUD_SIZE];
+        dm_autobaud_status_pack(&cs[i].a, b);
+        std::string file = std::string("autobaud_") + cs[i].name + ".bin";
+        write_file(file, Bytes(b, b + sizeof b));
+        fprintf(g_json,
+                "   {\"name\": \"%s\", \"file\": \"%s\", \"expect\": {\"ok\": true, \"state\": %u, \"measured\": %u, "
+                "\"shortest_pulse\": %u, \"bit_time\": %u, \"pulses\": %u}},\n",
+                cs[i].name, file.c_str(), cs[i].a.state, cs[i].a.measured_Bd, cs[i].a.shortest_pulse_25ns,
+                cs[i].a.bit_time_16x25ns, cs[i].a.pulses);
+    }
+    uint8_t b[DM_AUTOBAUD_SIZE];
+    dm_autobaud_status_pack(&typical, b);
+    write_file("autobaud_prefix5.bin", Bytes(b, b + DM_AUTOBAUD_MIN_SIZE));
+    fprintf(g_json,
+            "   {\"name\": \"prefix5\", \"file\": \"autobaud_prefix5.bin\", \"expect\": {\"ok\": true, \"state\": 2, "
+            "\"measured\": 115200, \"diagnostics\": false}},\n");
+    write_file("autobaud_short.bin", Bytes(b, b + DM_AUTOBAUD_MIN_SIZE - 1));
+    fprintf(g_json, "   {\"name\": \"short\", \"file\": \"autobaud_short.bin\", \"expect\": {\"ok\": false, \"err\": \"length\"}}\n");
+    fprintf(g_json, "  ]\n },\n");
+}
+
+static void emit_baud_presets()
+{
+    fprintf(g_json, " \"baud_presets\": [");
+    for (int i = 0; i < DM_BAUD_COUNT; i++) {
+        fprintf(g_json, "%s%u", i ? ", " : "", (unsigned)dm_baud_rates[i]);
+    }
+    fprintf(g_json, "],\n");
 }
 
 static void emit_display(const std::vector<DisplayCase> &cs)
@@ -466,6 +613,10 @@ int main(int argc, char **argv)
     fprintf(g_json, "{\n \"doc\": \"Generated by tests/native/gen_vectors.cpp (the C reference); see tests/native/vectors_ref.h for the stream decoder's semantics. A status reply is exactly 44 B; a sampler reply is 28, 36 or 44 B (older firmware), fields it does not carry read as 0, anything shorter than 28 B is an error. Floats are given as IEEE-754 bit patterns.\",\n");
     emit_stream(stream_cases());
     emit_status();
+    emit_view();
+    emit_prefs();
+    emit_autobaud();
+    emit_baud_presets();
     emit_display(display_cases());
     fprintf(g_json, "}\n");
     fclose(g_json);

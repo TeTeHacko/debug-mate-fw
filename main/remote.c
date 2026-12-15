@@ -64,7 +64,8 @@ static void fill_status(dm_status_t *st)
         .range = (uint8_t)p.range,
         .flags = (uint8_t)((p.ina_ok ? DM_STATUS_FLAG_INA_OK : 0) | (p.calib_ok ? DM_STATUS_FLAG_CALIB_OK : 0) |
                            (b.usb_connected ? DM_STATUS_FLAG_USB_OPEN : 0) |
-                           (power_get_comp_mode() == DM_COMP_RAW ? DM_STATUS_FLAG_RAW : 0)),
+                           (power_get_comp_mode() == DM_COMP_RAW ? DM_STATUS_FLAG_RAW : 0) |
+                           DM_STATUS_FLAG_LOOPBACK_KNOWN | (bridge_loopback() ? DM_STATUS_FLAG_LOOPBACK : 0)),
         .baud = bridge_get_baud(),
         .voltage_V = (float)p.voltage_V,
         .current_A = (float)p.current_A,
@@ -427,8 +428,10 @@ bool tud_vendor_control_xfer_cb(uint8_t rhport, uint8_t stage, tusb_control_requ
         return reply(rhport, req, &flags, 1);
     }
     case DM_REQ_PREFS: {
-        uint8_t v[5];
-        saver_prefs_request(req->wValue, req->wIndex, v);
+        dm_prefs_t p;
+        uint8_t v[DM_PREFS_SIZE];
+        saver_prefs_request(req->wValue, req->wIndex, &p);
+        dm_prefs_pack(&p, v);
         return reply(rhport, req, v, sizeof v);
     }
     case DM_REQ_LOOPBACK:
@@ -437,6 +440,11 @@ bool tud_vendor_control_xfer_cb(uint8_t rhport, uint8_t stage, tusb_control_requ
     case DM_REQ_STREAM: {
         uint8_t session = stream_enable(req->wValue != 0);
         return reply(rhport, req, &session, 1);
+    }
+    case DM_REQ_GET_VIEW: {
+        uint8_t v[DM_VIEW_SIZE];
+        ui_get_view(v);
+        return reply(rhport, req, v, sizeof v);
     }
     case DM_REQ_GET_VERSION: {
         const char *v = esp_app_get_description()->version;

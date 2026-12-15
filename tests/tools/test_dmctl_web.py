@@ -147,6 +147,12 @@ class WebServer(WebBase):
             "backleds=2",
             "rotation=90",
             "boot=never",
+            "wheel=sideways",
+            "timestamps=maybe",
+            "fit=outside",
+            "corner=1",
+            "corner=7",
+            "corner=121",
             "wake=0",
         ):
             self.assertEqual(self.get("/api/set?" + query, data=b"")[0], 400, query)
@@ -201,10 +207,28 @@ class WebServer(WebBase):
         self.assertEqual(mate.prefs_req[-1], (0xFFFF, 0x0200))
         self.assertEqual(self.get("/api/set?boot=last", data=b"")[0], 200)
         self.assertEqual(mate.prefs_req[-1], (0xFFFF, 0x4000))
+        self.assertEqual(self.get("/api/set?wheel=inverted", data=b"")[0], 200)
+        self.assertEqual(mate.prefs_req[-1], (0xFFFF, 2 << 1))
+        self.assertEqual(
+            self.get("/api/set?timestamps=on&fit=inside", data=b"")[0], 200
+        )
+        self.assertEqual(mate.prefs_req[-1], (0xFFFF, (2 << 4) | (2 << 6)))
+        self.assertEqual(self.get("/api/set?corner=80", data=b"")[0], 200)
+        self.assertIn((dmctl.SET_CORNER, 80, 0), mate.out)
         st = json.loads(self.get("/api/status")[1])
         self.assertEqual(
-            (st["saver"], st["back_leds"], st["dimmed"], st["rotation"], st["boot"]),
-            (0, False, False, 180, "last"),
+            (
+                st["saver"],
+                st["back_leds"],
+                st["dimmed"],
+                st["rotation"],
+                st["boot"],
+                st["wheel_inverted"],
+                st["uart_ts"],
+                st["disp_inside"],
+                st["loopback"],
+            ),
+            (0, False, False, 180, "last", True, True, True, False),
         )
 
     def test_body_too_large(self) -> None:
