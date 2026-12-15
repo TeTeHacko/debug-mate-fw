@@ -9,5 +9,7 @@ SECTIONS {
   .data : ALIGN(4) { _sdata = .; *(.data*) . = ALIGN(4); _edata = .; } > RAM AT > FLASH
   _sidata = LOADADDR(.data);
   .bss (NOLOAD) : ALIGN(4) { _sbss = .; *(.bss*) *(COMMON) . = ALIGN(4); _ebss = .; } > RAM
+  /* Fixed SWD ABI shared with tools/xiao-console/link.ld and the bench reader. */
+  .rxstat 0x2003E000 (NOLOAD) : { KEEP(*(.rxstat)) } > RAM
   /DISCARD/ : { *(.ARM.exidx*) *(.ARM.extab*) }
 }

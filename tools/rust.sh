@@ -53,6 +53,7 @@ cargo build --locked --release -p dm-fw --target $TARGET -Zbuild-std=core,alloc
 espflash save-image --chip esp32s3 target/$TARGET/release/dm-fw target/dm-fw.bin
 cd tools/xiao-console-rs
 cargo fmt --check
+cargo test --locked --lib
 cargo clippy --locked --release --target thumbv7em-none-eabi -Zbuild-std=core,panic_abort -- -D warnings
 cargo build --locked --release --target thumbv7em-none-eabi -Zbuild-std=core,panic_abort"
 

@@ -16,6 +16,10 @@ use core::panic::PanicInfo;
 use core::ptr::{read_volatile, write_volatile};
 
 use dm_core::display::dispenc;
+use xiao_console_rs::{i2c_args, parse_u32, word};
+
+mod diagnostics;
+use diagnostics::*;
 
 // ── registers ───────────────────────────────────────────────────────────────────────────────
 
@@ -149,7 +153,7 @@ const RATES: [(u32, u32); 9] = [
 
 // ── time: RTC1 at 32768 Hz, 24-bit counter extended by counting overflows ──────────────────────
 
-/// RTC overflows counted (`s_wraps`); the only mutable state besides the `EasyDMA` buffers.
+/// RTC overflows counted (C's `s_wraps`).
 static mut WRAPS: u32 = 0;
 
 fn wraps() -> u32 {
@@ -265,9 +269,11 @@ fn uart_on() {
     wr(UART_ENABLE, 4);
     wr(UART_STARTTX, 1);
     wr(UART_STARTRX, 1);
+    uart_timestamps_on();
 }
 
 fn uart_off() {
+    uart_timestamps_off();
     wr(UART_STOPRX, 1);
     wr(UART_STOPTX, 1);
     wr(UART_ENABLE, 0); // TX pin falls back to the GPIO: output, high = idle line
@@ -276,32 +282,6 @@ fn uart_off() {
 }
 
 // ── helpers ────────────────────────────────────────────────────────────────────────────────
-
-/// `s` starts with the word `w` → the rest (spaces skipped), else `None` (C `word()`).
-fn word<'a>(s: &'a [u8], w: &str) -> Option<&'a [u8]> {
-    let rest = s.strip_prefix(w.as_bytes())?;
-    if rest.first().is_some_and(|&c| c != b' ') {
-        return None;
-    }
-    let n = rest.iter().take_while(|&&c| c == b' ').count();
-    Some(&rest[n..])
-}
-
-/// A decimal number at the start of `s` (spaces after it skipped), C `parse_u32`.
-fn parse_u32(s: &mut &[u8]) -> Option<u32> {
-    let digits = s.iter().take_while(|c| c.is_ascii_digit()).count();
-    if digits == 0 {
-        return None;
-    }
-    let mut v = 0u32;
-    for &c in &s[..digits] {
-        v = v.wrapping_mul(10).wrapping_add(u32::from(c - b'0'));
-    }
-    let rest = &s[digits..];
-    let n = rest.iter().take_while(|&&c| c == b' ').count();
-    *s = &rest[n..];
-    Some(v)
-}
 
 fn leds(mask: u32, on: bool) {
     wr(if on { P0_OUTCLR } else { P0_OUTSET }, mask);
@@ -371,25 +351,30 @@ fn pins_for_i2c() {
 
 static mut SLAVE_REGS: [u8; 32] = [0; 32];
 static mut SLAVE_RX: [u8; 33] = [0; 33];
-static mut SLAVE_TX: [u8; 32] = [0; 32];
+static mut SLAVE_TX: [u8; 64] = [0; 64];
 
-/// `i2cs`: an I2C slave at 0x42 on D6 SCL / D7 SDA for the Mate's I2C master on the XIAO port —
-/// registers like a small sensor: a pointer write, then reads / writes auto-increment (wrapping
-/// at 32); 0x00 = A5 (an id), 0x01 = reads so far, 0x10-0x1F read / write, the rest reads 00.
-fn slave() -> ! {
+/// I2C slave at 0x42, with an 8-bit register pointer and optional stretching after addressing.
+fn slave(stretch_us: u32) -> ! {
     puts(
-        "I2C slave at 0x42 on D6 SCL / D7 SDA (0x00 = A5, 0x01 = reads, 0x10-0x1F read / write); \
-         the UART stops now (reset to get it back)\n",
+        "I2C slave at 0x42 on D6 SCL / D7 SDA (0x00 = A5, 0x01 = reads, 0x10-0x1F read / write, \
+         0x80-0xBF = 00 01 02 ...",
     );
+    if stretch_us != 0 {
+        puts(", SCL stretched ");
+        putu(stretch_us);
+        puts(" us after the address");
+    }
+    puts("); the UART stops now (reset to get it back)\n");
     pins_for_i2c();
+    timer1_on();
     let regs = &raw mut SLAVE_REGS;
     let rx = &raw mut SLAVE_RX;
     let tx = &raw mut SLAVE_TX;
     // SAFETY (all accesses below): these buffers are this loop's alone; EasyDMA reads / writes them
     // only between PREPARE and the end of a transfer, and the CPU touches them outside of those.
-    let reg = |i: u8| unsafe { read_volatile(regs.cast::<u8>().add(usize::from(i & 31))) };
+    let reg = |i: u8| unsafe { read_volatile(regs.cast::<u8>().add(usize::from(i))) };
     let set_reg =
-        |i: u8, v: u8| unsafe { write_volatile(regs.cast::<u8>().add(usize::from(i & 31)), v) };
+        |i: u8, v: u8| unsafe { write_volatile(regs.cast::<u8>().add(usize::from(i)), v) };
     for i in 0..32 {
         set_reg(i, 0);
     }
@@ -405,7 +390,7 @@ fn slave() -> ! {
     wr(TWIS_RXD_PTR, rx as u32);
     wr(TWIS_RXD_MAXCNT, 33);
     wr(TWIS_TXD_PTR, tx as u32);
-    wr(TWIS_TXD_MAXCNT, 32);
+    wr(TWIS_TXD_MAXCNT, 64);
     wr(TWIS_ENABLE, 9);
     wr(TWIS_PREPARERX, 1);
     loop {
@@ -414,6 +399,7 @@ fn slave() -> ! {
             wr(TWIS_WRITE, 0);
             wr(TWIS_PREPARERX, 1);
             rx_pending = true;
+            delay_us(stretch_us);
             wr(TWIS_RESUME, 1);
         }
         let read = rd(TWIS_READ) != 0;
@@ -424,19 +410,19 @@ fn slave() -> ! {
                 let n = rd(TWIS_RXD_AMOUNT);
                 if n != 0 {
                     let rx_at = |k: u32| unsafe { read_volatile(rx.cast::<u8>().add(k as usize)) };
-                    ptr = rx_at(0) & 31;
+                    ptr = rx_at(0);
                     for k in 1..n {
-                        if ptr >= 0x10 {
+                        if (0x10..0x20).contains(&ptr) {
                             set_reg(ptr, rx_at(k));
                         }
-                        ptr = (ptr + 1) & 31;
+                        ptr = ptr.wrapping_add(1);
                     }
                 }
                 rx_pending = false;
             }
             if tx_pending && stopped {
                 // the read that ended: the pointer moves on
-                ptr = ((u32::from(ptr) + rd(TWIS_TXD_AMOUNT)) & 31) as u8;
+                ptr = ptr.wrapping_add(rd(TWIS_TXD_AMOUNT) as u8);
                 tx_pending = false;
             }
         }
@@ -444,16 +430,18 @@ fn slave() -> ! {
             // addressed for a read (suspended): the answer from the pointer
             wr(TWIS_READ, 0);
             set_reg(1, reg(1).wrapping_add(1));
-            for k in 0..32u8 {
-                unsafe {
-                    write_volatile(
-                        tx.cast::<u8>().add(usize::from(k)),
-                        reg(ptr.wrapping_add(k)),
-                    )
+            for k in 0..64u8 {
+                let address = ptr.wrapping_add(k);
+                let value = match address {
+                    0..=0x1F => reg(address),
+                    0x80..=0xBF => address - 0x80,
+                    _ => 0,
                 };
+                unsafe { write_volatile(tx.cast::<u8>().add(usize::from(k)), value) };
             }
             wr(TWIS_PREPARETX, 1);
             tx_pending = true;
+            delay_us(stretch_us);
             wr(TWIS_RESUME, 1);
         }
         if stopped {
@@ -468,16 +456,25 @@ fn slave() -> ! {
     }
 }
 
-fn exerciser(crossed: bool) -> ! {
+fn exerciser(crossed: bool, khz: u32, long_reads: bool) -> ! {
     puts(if crossed {
-        "I2C master on D6 SDA / D7 SCL (crossed), 100 kHz; the UART stops now (reset to get it back)\n"
+        "I2C master on D6 SDA / D7 SCL (crossed), "
     } else {
-        "I2C master on D6 SCL / D7 SDA, 100 kHz; the UART stops now (reset to get it back)\n"
+        "I2C master on D6 SCL / D7 SDA, "
+    });
+    putu(khz);
+    puts(if long_reads {
+        " kHz, long reads too; the UART stops now (reset to get it back)\n"
+    } else {
+        " kHz; the UART stops now (reset to get it back)\n"
     });
     pins_for_i2c();
     wr(TWIM_PSEL_SCL, 32 + if crossed { RX_PIN } else { TX_PIN });
     wr(TWIM_PSEL_SDA, 32 + if crossed { TX_PIN } else { RX_PIN });
-    wr(TWIM_FREQUENCY, 0x0198_0000); // 100 kHz
+    wr(
+        TWIM_FREQUENCY,
+        if khz == 400 { 0x0640_0000 } else { 0x0198_0000 },
+    );
     wr(TWIM_ENABLE, 6);
     let mut r = [0u8; 32];
     loop {
@@ -517,6 +514,11 @@ fn exerciser(crossed: bool) -> ! {
             } else {
                 twim_xfer(a, &[0x00], &mut r[..2]);
             }
+            if long_reads {
+                for length in [1, 2, 7, 16, 32] {
+                    twim_xfer(a, &[0], &mut r[..length]);
+                }
+            }
         }
         leds(1 << 30, false);
         sleep_ms(2000);
@@ -547,12 +549,16 @@ fn help() {
     puts(
         "power:  busy <ms> | sleep <ms> | pulse <on_ms> <off_ms> <count> [led] | off\n\
          \x20       led r|g|b|all on|off\n\
-         uart:   burst <n> | baud <rate> | echo <text>\n\
+         uart:   burst <n> | baud <rate> | echo <text> | clock xtal|rc\n\
+         \x20       rxtest <n> (expects n lines rx <i>/<n> <pattern> <crc8> from the Mate, counts them)\n\
+         \x20       rxstat [clear] (receive counters + the last 64 bytes with errors and times)\n\
+         pwm:    pwm <hz> [duty%] [d6|d7|both] [seconds] (square wave on D6 / D7, UART off meanwhile)\n\
          disp:   disp [n] (n frames of a test picture in the Mate display protocol, default 10)\n\
          info:   help | info | uptime | temp\n\
-         i2c:    i2c (D6 / D7 become an I2C master scanning + reading the bus every 2 s, until reset),\n\
-         \x20       i2cx (the same with SDA on D6, SCL on D7: a bus wired the other way round)\n\
-         \x20       i2cs (an I2C slave at 0x42 on D6 SCL / D7 SDA for the Mate's master, until reset)\n\
+         i2c:    i2c [100|400] [long] (D6 / D7 become an I2C master scanning + reading the bus every 2 s,\n\
+         \x20       until reset; long = also reads of 1, 2, 7, 16, 32 bytes),\n\
+         \x20       i2cx [100|400] [long] (the same with SDA on D6, SCL on D7: a bus wired the other way round)\n\
+         \x20       i2cs [stretch <us>] (an I2C slave at 0x42 on D6 SCL / D7 SDA for the Mate's master, until reset)\n\
          idle = CPU asleep with the UART receiver on\n",
     );
 }
@@ -575,7 +581,8 @@ fn cmd(line: &[u8]) {
         puts("XIAO test console, nRF52840, device id ");
         puthex(rd(FICR_DEVICEID1));
         puthex(rd(FICR_DEVICEID0));
-        puts(", UART on D6/D7\n");
+        puts(", UART on D6/D7, clock ");
+        puts(clock_name());
     } else if line == b"uptime" {
         let ms = now_ms();
         puts("uptime ");
@@ -701,7 +708,7 @@ fn cmd(line: &[u8]) {
                 }
                 if rd(UART_RXDRDY) != 0 {
                     wr(UART_RXDRDY, 0);
-                    let _ = rd(UART_RXD);
+                    let _ = uart_take();
                     wr(NVIC_ICPR0, 1 << UART0_IRQ); // else the next RX never wakes the idle WFE
                     break;
                 }
@@ -716,12 +723,37 @@ fn cmd(line: &[u8]) {
         .filter(|&x| x > 0 && x < 100_000)
     {
         disp_run(x);
-    } else if line == b"i2c" {
-        exerciser(false);
-    } else if line == b"i2cx" {
-        exerciser(true);
-    } else if line == b"i2cs" {
-        slave();
+    } else if let Some((khz, long)) = word(line, "i2c").and_then(i2c_args) {
+        exerciser(false, khz, long);
+    } else if let Some((khz, long)) = word(line, "i2cx").and_then(i2c_args) {
+        exerciser(true, khz, long);
+    } else if let Some(a) = word(line, "i2cs") {
+        let stretch = if a.is_empty() {
+            Some(0)
+        } else {
+            word(a, "stretch").and_then(|mut rest| {
+                parse_u32(&mut rest).filter(|&us| rest.is_empty() && us <= 1_000_000)
+            })
+        };
+        if let Some(us) = stretch {
+            slave(us);
+        }
+        puts("usage: i2cs [stretch <us>]\n");
+    } else if let Some(a) = word(line, "clock").filter(|&a| a == b"xtal" || a == b"rc") {
+        clock(a == b"xtal");
+    } else if let Some(n) = word(line, "rxtest")
+        .and_then(|mut a| parse_u32(&mut a).filter(|n| a.is_empty() && (1..=250).contains(n)))
+    {
+        rxtest(n);
+    } else if let Some(a) = word(line, "rxstat").filter(|&a| a.is_empty() || a == b"clear") {
+        if a.is_empty() {
+            rxstat_print();
+        } else {
+            rxstat_clear();
+            puts("rxstat cleared\n");
+        }
+    } else if let Some(a) = word(line, "pwm") {
+        pwm(a);
     } else if let Some(a) = word(line, "echo") {
         puts(text(a));
         puts("\n");
@@ -765,6 +797,7 @@ fn main() -> ! {
     wr(UART_PSEL_RXD, 32 + RX_PIN);
     wr(UART_BAUDRATE, 0x01D7_E000); // 115200
     wr(UART_INTENSET, 1 << 2); // RXDRDY pending → WFE wake-up
+    rxstat_clear();
     uart_on();
 
     puts(if reset_reason & RESETREAS_OFF != 0 {
@@ -788,7 +821,7 @@ fn main() -> ! {
         wr(UART_RXDRDY, 0);
         let _ = rd(UART_RXDRDY);
         wr(NVIC_ICPR0, 1 << UART0_IRQ);
-        let c = rd(UART_RXD) as u8;
+        let c = uart_take();
         if c == b'\r' || c == b'\n' {
             if c == b'\n' && n == 0 {
                 continue; // LF after CR

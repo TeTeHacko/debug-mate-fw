@@ -335,10 +335,12 @@ def t_identify(b: Bench, a: argparse.Namespace) -> str:
         info.get("swd") == "1" and "nRF52840" in info.get("chip", ""), f"probe: {info}"
     )
     fw = info.get("firmware", "")
-    if (
-        a.console_version
-    ):  # the console just installed must identify itself with its version
-        check(fw == f"xiao-console {a.console_version}", f"target firmware: {fw!r}")
+    # The console just installed must identify itself with its version.
+    if a.console_version:
+        impl = "xiao-console"
+        if a.flash_console == "build" and os.environ.get("CONSOLE_IMPL") == "rust":
+            impl = "xiao-console-rs"
+        check(fw == f"{impl} {a.console_version}", f"target firmware: {fw!r}")
     return f"{b.version()}, target {info.get('chip')}, {fw or 'firmware ?'}"
 
 
