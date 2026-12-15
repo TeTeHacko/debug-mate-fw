@@ -51,3 +51,4 @@ void bridge_attach(bool on);
 
 /* Self-test: internal TX→RX loopback of the bridge UART (dmctl loopback on|off). */
 void bridge_set_loopback(bool on);
+bool bridge_loopback(void); /* the loopback state in effect (GET_STATUS flag) */

@@ -41,12 +41,17 @@ bool dm_saver_set_minutes(dm_saver_t *s, unsigned minutes, uint32_t now_ms);
 #define DM_PREFS_LEDS_CHANGED 2u
 #define DM_PREFS_ROT_CHANGED 4u
 #define DM_PREFS_BOOT_CHANGED 8u
+#define DM_PREFS_WHEEL_CHANGED 16u
+#define DM_PREFS_UART_TS_CHANGED 32u
+#define DM_PREFS_DISP_INSIDE_CHANGED 64u
 /* DM_REQ_PREFS wValue: low byte = saver minutes (0xFF = keep), high byte = back LEDs 0 / 1 (0xFF = keep);
- * wIndex bits 8..9 = rotation: 0 keep, 1 = 0 degrees, 2 = 180 degrees (3 is invalid). An invalid value is
- * wIndex bits 12..14 = boot screen: 0 keep, 1 menu, 2 power, 3 port, 4 last (5..7 ignored); *boot is
- * dm_boot_t (0 menu .. 3 last). An invalid value is kept. Returns DM_PREFS_* for what changed. */
-unsigned dm_prefs_request(uint8_t *minutes, bool *back_leds, uint8_t *rotation, uint8_t *boot, uint16_t wValue,
-                          uint16_t wIndex);
+ * wIndex bit 0 = wake (caller), bits 1..2 = physical wheel direction: 0 keep, 1 = normal, 2 = inverted
+ * (3 invalid); bits 4..5 = UART log timestamps, bits 6..7 = display fit inside the corners (each: 0 keep,
+ * 1 = off / fill, 2 = on / inside, 3 invalid); bits 8..9 = rotation: 0 keep, 1 = 0 degrees, 2 = 180 degrees
+ * (3 is invalid); bits 12..14 = boot screen: 0 keep, 1 menu, 2 power, 3 port, 4 last (5..7 ignored); *boot
+ * is dm_boot_t (0 menu .. 3 last). An invalid value is kept. Returns DM_PREFS_* for what changed. */
+unsigned dm_prefs_request(uint8_t *minutes, bool *back_leds, uint8_t *rotation, uint8_t *boot, bool *wheel_invert,
+                          bool *uart_ts, bool *disp_inside, uint16_t wValue, uint16_t wIndex);
 
 #ifdef __cplusplus
 }

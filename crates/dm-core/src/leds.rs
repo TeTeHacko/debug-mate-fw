@@ -16,11 +16,9 @@ pub const BAUD_COUNT: usize = 15;
 /// Frame bit of the backlight LEDs (`DM_LEDS_BACKLIGHT`).
 pub const BACKLIGHT: u16 = 0x8000;
 
-/// Baud rates of the BAUD page (`dm_baud_rates`): the first [`BAUD_GROUPS`] have an LED group each.
-pub const BAUD_RATES: [u32; BAUD_COUNT] = [
-    4800, 9600, 19200, 38400, 57600, 115_200, 230_400, 460_800, 921_600, 1_000_000, 1_500_000,
-    2_000_000, 3_000_000, 4_000_000, 5_000_000,
-];
+/// Baud rates of the BAUD page (`dm_baud_rates`), shared with the hosts as
+/// [`dm_proto::remote::BAUD_PRESETS`]: the first [`BAUD_GROUPS`] have an LED group each.
+pub use dm_proto::remote::BAUD_PRESETS as BAUD_RATES;
 
 /// Port of `dm_baud_index()`: index of `baud` in [`BAUD_RATES`].
 #[must_use]

@@ -87,6 +87,7 @@ async fn main(spawner: Spawner) -> ! {
     spawner.spawn(crash::task().expect("spawned once"));
     spawner.spawn(crash::crash_test_task().expect("spawned once"));
     let stored = flash::with(|f| settings::load(f)).await;
+    ui::set_wheel_inverted(stored.wheel_invert);
 
     let usb = esp_hal::usb::otg::Usb::new_fs(p.USB_FS, p.GPIO20, p.GPIO19);
     let (cdc, dap_ep, stream_ep) = usb::start(spawner, usb, env!("DM_FW_VERSION"));

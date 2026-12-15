@@ -18,8 +18,8 @@
 use dm_core::current::CompMode;
 use dm_core::remote::req;
 use dm_core::remote::{
-    STATUS_FLAG_CALIB_OK, STATUS_FLAG_INA_OK, STATUS_FLAG_RAW, STATUS_FLAG_USB_OPEN, SamplerStatus,
-    Status,
+    STATUS_FLAG_CALIB_OK, STATUS_FLAG_INA_OK, STATUS_FLAG_LOOPBACK, STATUS_FLAG_LOOPBACK_KNOWN,
+    STATUS_FLAG_RAW, STATUS_FLAG_USB_OPEN, SamplerStatus, Status,
 };
 use embassy_executor::Spawner;
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
@@ -230,6 +230,12 @@ fn status() -> Status {
             STATUS_FLAG_RAW
         } else {
             0
+        }
+        | STATUS_FLAG_LOOPBACK_KNOWN
+        | if bridge::loopback() {
+            STATUS_FLAG_LOOPBACK
+        } else {
+            0
         };
     Status {
         target: u8::from(bridge::grove()),
@@ -321,6 +327,7 @@ impl Handler for Remote {
                 reply(buf, want, &b)
             }
             req::GET_STATUS => reply(buf, want, &status().pack()),
+            req::GET_VIEW => reply(buf, want, &ui::view_info().pack()),
             req::GET_SAMPLER => {
                 let p = power::get();
                 let (stream_frames, stream_dropped) = stream::counters();

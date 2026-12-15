@@ -70,6 +70,41 @@ pub fn prefs(w_value: u16, saver_min: u8, back_leds: bool) -> (u8, bool) {
     (saver, back)
 }
 
+/// The `PREFS` request's wIndex bits 1..2 applied to the current physical wheel inversion:
+/// 0 keeps it, 1 = normal, 2 = inverted; 3 is invalid and keeps it too. Applied only to the
+/// physical detents in the encoder path; remote `INPUT` events stay literal.
+#[must_use]
+pub fn prefs_wheel_invert(w_index: u16, wheel_invert: bool) -> bool {
+    match (w_index >> 1) & 3 {
+        1 => false,
+        2 => true,
+        _ => wheel_invert,
+    }
+}
+
+/// The `PREFS` request's wIndex bits 4..5 applied to the current UART timestamps option:
+/// 0 keeps it, 1 = off, 2 = on; 3 is invalid and keeps it too. Runtime only, not saved.
+#[must_use]
+pub fn prefs_uart_ts(w_index: u16, uart_ts: bool) -> bool {
+    match (w_index >> 4) & 3 {
+        1 => false,
+        2 => true,
+        _ => uart_ts,
+    }
+}
+
+/// The `PREFS` request's wIndex bits 6..7 applied to the current display fit option:
+/// 0 keeps it, 1 = fill, 2 = inside the rounded corners; 3 is invalid and keeps it too.
+/// Runtime only, not saved.
+#[must_use]
+pub fn prefs_disp_inside(w_index: u16, disp_inside: bool) -> bool {
+    match (w_index >> 6) & 3 {
+        1 => false,
+        2 => true,
+        _ => disp_inside,
+    }
+}
+
 /// The `PREFS` request's wIndex bits 8..9 applied to the current rotation: 0 keeps it, 1 = 0°,
 /// 2 = 180°; anything else keeps it too. Returns the rotation now wanted (0 / 1). Bit 0 of wIndex
 /// (wake) is read by the caller.

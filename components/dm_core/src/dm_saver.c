@@ -56,8 +56,8 @@ bool dm_saver_set_minutes(dm_saver_t *s, unsigned minutes, uint32_t now_ms)
     return true;
 }
 
-unsigned dm_prefs_request(uint8_t *minutes, bool *back_leds, uint8_t *rotation, uint8_t *boot, uint16_t wValue,
-                          uint16_t wIndex)
+unsigned dm_prefs_request(uint8_t *minutes, bool *back_leds, uint8_t *rotation, uint8_t *boot, bool *wheel_invert,
+                          bool *uart_ts, bool *disp_inside, uint16_t wValue, uint16_t wIndex)
 {
     unsigned changed = 0;
     unsigned m = wValue & 0xFF;
@@ -69,6 +69,30 @@ unsigned dm_prefs_request(uint8_t *minutes, bool *back_leds, uint8_t *rotation, 
     if (b <= 1 && (b != 0) != *back_leds) {
         *back_leds = b != 0;
         changed |= DM_PREFS_LEDS_CHANGED;
+    }
+    unsigned w = (wIndex >> 1) & 3u;
+    if (w == 1 || w == 2) {
+        bool inv = w == 2;
+        if (inv != *wheel_invert) {
+            *wheel_invert = inv;
+            changed |= DM_PREFS_WHEEL_CHANGED;
+        }
+    }
+    unsigned ts = (wIndex >> 4) & 3u;
+    if (ts == 1 || ts == 2) {
+        bool on = ts == 2;
+        if (on != *uart_ts) {
+            *uart_ts = on;
+            changed |= DM_PREFS_UART_TS_CHANGED;
+        }
+    }
+    unsigned fit = (wIndex >> 6) & 3u;
+    if (fit == 1 || fit == 2) {
+        bool on = fit == 2;
+        if (on != *disp_inside) {
+            *disp_inside = on;
+            changed |= DM_PREFS_DISP_INSIDE_CHANGED;
+        }
     }
     unsigned r = (wIndex >> 8) & 3u;
     if (r == 1 || r == 2) {

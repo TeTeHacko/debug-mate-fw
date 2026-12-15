@@ -1,5 +1,6 @@
-//! The Settings page: one list of rows, the common ones (screen saver, back LEDs, rotation) and
-//! then the port's own for its mode. The list scrolls by whole rows ([`dm_core::ui::scroll_top`],
+//! The Settings page: one list of rows, the common ones (backlight, screen saver, back LEDs,
+//! rotation, corner radius, boot screen, physical wheel direction) and then the port's own for
+//! its mode. The list scrolls by whole rows ([`dm_core::ui::scroll_top`],
 //! `ui.port_top`; the selected row in the middle where it can be): [`SETTINGS_VISIBLE`] rows
 //! show at once, the title, the firmware's version and the hint stay put. The
 //! wheel browses the rows, a click enters the selected row's value (shown in the accent colour,
@@ -37,6 +38,7 @@ fn row_label(row: Row) -> &'static str {
         Row::Common(SettingsRow::Rotation) => "Rotation",
         Row::Common(SettingsRow::Corner) => "Corner radius",
         Row::Common(SettingsRow::Boot) => "Boot screen",
+        Row::Common(SettingsRow::Wheel) => "Wheel",
         Row::Port(PortRow::Port) => "Port",
         Row::Port(PortRow::Mode) => "Mode",
         Row::Port(PortRow::Pullups) => "Pull-ups",
@@ -76,6 +78,13 @@ fn row_value<'a>(row: Row, ui: &Ui, m: &Model, buf: &'a mut FixedStr<16>) -> &'a
             buf.as_str()
         }
         Row::Common(SettingsRow::BackLeds) => on_off(ui.back_leds),
+        Row::Common(SettingsRow::Wheel) => {
+            if ui.wheel_invert {
+                "Inverted"
+            } else {
+                "Normal"
+            }
+        }
         Row::Common(SettingsRow::Rotation) => {
             if ui.rotation == 0 {
                 "0\u{b0}"
@@ -96,12 +105,12 @@ fn row_value<'a>(row: Row, ui: &Ui, m: &Model, buf: &'a mut FixedStr<16>) -> &'a
             let _ = write!(buf, "{rate}");
             buf.as_str()
         }
-        Row::Port(PortRow::Time) => on_off(ui.uart_ts),
+        Row::Port(PortRow::Time) => on_off(ui.uart_ts_shown()),
         Row::Port(PortRow::IoType) => IoType::NAMES[ui.io_type as usize],
         Row::Port(PortRow::I2cRole) => I2cRole::NAMES[ui.i2c_role as usize],
         Row::Port(PortRow::View) => ui.view_name(),
         Row::Port(PortRow::DispFit) => {
-            if ui.disp_inside {
+            if ui.disp_inside_shown() {
                 "inside"
             } else {
                 "fill"

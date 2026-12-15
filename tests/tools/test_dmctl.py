@@ -55,15 +55,23 @@ class FakeMate:
         self.i2c_out: list[bytes] = []  # DM_REQ_I2C payloads
         self.i2c_seq = 7
         self.dark = 0  # DM_REQ_DARK flags
+        self.status_flags = 0b10000111  # flags: INA/CAL/PC-open + loopback known (off)
         self.prefs = [
             10,
             1,
             0,
             0,
             0,
-        ]  # DM_REQ_PREFS: saver minutes, back LEDs, dimmed, rotation (0 / 1), boot screen
-        self.prefs_len = 5  # an older firmware answers three or four bytes
+            0,
+            0,
+            0,
+        ]  # DM_REQ_PREFS: saver, back LEDs, dimmed, rotation, boot, wheel, uart_ts, disp_inside
+        self.prefs_len = 8  # an older firmware answers 3..6 bytes
         self.prefs_req: list[tuple[int, int]] = []  # (wValue, wIndex)
+        self.view = bytes(
+            [1, 0, 0, 0, 0, 0x80, 0, 0]
+        )  # GET_VIEW: menu, new firmware extension
+        self.view_req = 0
 
     def ctrl_transfer(
         self, req_type: int, req: int, w_value: int = 0, w_index: int = 0, data=None
@@ -89,11 +97,20 @@ class FakeMate:
                 self.prefs[1] = w_value >> 8
             if w_index & 1:
                 self.prefs[2] = 0
+            if (w_index >> 1) & 3 in (1, 2):
+                self.prefs[5] = ((w_index >> 1) & 3) - 1
+            if (w_index >> 4) & 3 in (1, 2):
+                self.prefs[6] = ((w_index >> 4) & 3) - 1
+            if (w_index >> 6) & 3 in (1, 2):
+                self.prefs[7] = ((w_index >> 6) & 3) - 1
             if (w_index >> 8) & 3 in (1, 2):
                 self.prefs[3] = ((w_index >> 8) & 3) - 1
             if 1 <= (w_index >> 12) & 7 <= 4:
                 self.prefs[4] = ((w_index >> 12) & 7) - 1
             return bytes(self.prefs[: min(self.prefs_len, data)])
+        if req == d.GET_VIEW:
+            self.view_req += 1
+            return self.view[:data]
         if req == d.DARK:
             if w_value != 0xFFFF:
                 self.dark = w_value & 3
@@ -142,7 +159,7 @@ class FakeMate:
                 1,
                 1,
                 1,
-                0b0111,
+                self.status_flags,
                 115200,
                 5.01,
                 0.0072,
@@ -1130,6 +1147,16 @@ class Prefs(unittest.TestCase):
         self.assertFalse(dmctl.lock_read_only("boot", ns(screen="last")))
         self.assertTrue(dmctl.lock_read_only("rotate", ns(degrees=None)))
         self.assertFalse(dmctl.lock_read_only("rotate", ns(degrees="180")))
+        self.assertTrue(dmctl.lock_read_only("wheel", ns(direction=None)))
+        self.assertFalse(dmctl.lock_read_only("wheel", ns(direction="inverted")))
+        self.assertTrue(dmctl.lock_read_only("timestamps", ns(state=None)))
+        self.assertFalse(dmctl.lock_read_only("timestamps", ns(state="on")))
+        self.assertTrue(dmctl.lock_read_only("fit", ns(state=None)))
+        self.assertFalse(dmctl.lock_read_only("fit", ns(state="inside")))
+        self.assertTrue(dmctl.lock_read_only("loopback", ns(state=None)))
+        self.assertFalse(dmctl.lock_read_only("loopback", ns(state="on")))
+        self.assertTrue(dmctl.lock_read_only("view", ns(which=None)))
+        self.assertFalse(dmctl.lock_read_only("view", ns(which="menu")))
 
     def test_rotate(self) -> None:
         m = FakeMate()
@@ -1211,8 +1238,106 @@ class Prefs(unittest.TestCase):
                 "dimmed": False,
                 "rotation": 0,
                 "boot": "menu",
+                "wheel_inverted": False,
+                "uart_ts": False,
+                "disp_inside": False,
             },
         )
+
+    def test_wheel(self) -> None:
+        m = FakeMate()
+        self.assertEqual(self.run_cmd(m, "wheel"), "normal")
+        self.assertEqual(m.prefs_req[-1], (0xFFFF, 0), "no value = query only")
+        self.assertEqual(self.run_cmd(m, "wheel", "inverted"), "inverted")
+        self.assertEqual(m.prefs_req[-1], (0xFFFF, 2 << 1))
+        self.assertEqual(m.prefs[5], 1)
+        self.assertEqual(self.run_cmd(m, "wheel", "normal"), "normal")
+        self.assertEqual(m.prefs_req[-1], (0xFFFF, 1 << 1))
+        self.assertEqual(self.run_cmd(m, "wheel", "inverted"), "inverted")
+        self.assertEqual(self.run_cmd(m, "saver", "5"), "5 min")
+        self.assertEqual(m.prefs_req[-1], (0xFF05, 0), "other fields keep wheel")
+        with self.assertRaises(SystemExit):
+            self.run_cmd(m, "wheel", "sideways")
+
+    def test_wheel_old_firmware(self) -> None:
+        m = FakeMate()
+        m.prefs_len = 5  # no sixth byte: wheel unknown
+        for argv in (("wheel", "inverted"), ("wheel",)):
+            with self.assertRaises(SystemExit) as e:
+                self.run_cmd(m, *argv)
+            self.assertIn("a newer firmware", str(e.exception))
+
+    def test_runtime_options(self) -> None:
+        m = FakeMate()
+        self.assertEqual(self.run_cmd(m, "timestamps"), "off")
+        self.assertEqual(m.prefs_req[-1], (0xFFFF, 0))
+        self.assertEqual(self.run_cmd(m, "timestamps", "on"), "on")
+        self.assertEqual(m.prefs_req[-1], (0xFFFF, 2 << 4))
+        self.assertEqual(m.prefs[6], 1)
+        self.assertEqual(self.run_cmd(m, "fit"), "fill")
+        self.assertEqual(self.run_cmd(m, "fit", "inside"), "inside")
+        self.assertEqual(m.prefs_req[-1], (0xFFFF, 2 << 6))
+        self.assertEqual(m.prefs[7], 1)
+        self.assertEqual(self.run_cmd(m, "timestamps", "off"), "off")
+        self.assertEqual(m.prefs[6], 0)
+        self.assertEqual(self.run_cmd(m, "fit", "fill"), "fill")
+        self.assertEqual(m.prefs[7], 0)
+
+    def test_runtime_options_old_firmware(self) -> None:
+        m = FakeMate()
+        m.prefs_len = 6  # wheel only, no runtime UI option bytes
+        for argv in (
+            ("timestamps", "on"),
+            ("fit", "inside"),
+            ("timestamps",),
+            ("fit",),
+        ):
+            with self.assertRaises(SystemExit) as e:
+                self.run_cmd(m, *argv)
+            self.assertIn("a newer firmware", str(e.exception))
+
+    def test_view_query(self) -> None:
+        m = FakeMate()
+        m.view = bytes([1, 1, 5, 0, 2, 0x83, 2, 0])
+        self.assertEqual(
+            self.run_cmd(m, "view"),
+            "page=port subview=5 param=0 flags=0x02 uart_ts=on disp_inside=on power_view=2",
+        )
+        self.assertEqual(m.view_req, 1)
+        m.view = bytes(
+            [1, 0, 1, 0, 0, 0, 0, 0]
+        )  # old firmware: reserved zeros, no extension
+        self.assertEqual(
+            self.run_cmd(m, "view"), "page=menu subview=1 param=0 flags=0x00"
+        )
+
+    def test_view_query_old_firmware(self) -> None:
+        class Old(FakeMate):
+            def ctrl_transfer(self, req_type, req, *a, **kw):
+                if req == dmctl.GET_VIEW:
+                    raise usb.core.USBError("STALL")
+                return super().ctrl_transfer(req_type, req, *a, **kw)
+
+        with self.assertRaises(SystemExit) as e:
+            self.run_cmd(Old(), "view")
+        self.assertIn("a newer firmware", str(e.exception))
+
+    def test_loopback_read(self) -> None:
+        m = FakeMate()
+        self.assertEqual(self.run_cmd(m, "loopback"), "off")
+        m.status_flags |= dmctl.STATUS_FLAG_LOOPBACK
+        self.assertEqual(self.run_cmd(m, "loopback"), "on")
+        self.assertEqual(self.run_cmd(m, "loopback", "off"), "")
+        self.assertIn((dmctl.LOOPBACK, 0, 0), m.out)
+
+    def test_loopback_old_firmware(self) -> None:
+        m = FakeMate()
+        m.status_flags = 0x07  # bit 7 absent: old firmware does not report loopback
+        with self.assertRaises(SystemExit) as e:
+            self.run_cmd(m, "loopback")
+        self.assertIn("a newer firmware", str(e.exception))
+        self.run_cmd(m, "loopback", "on")  # setting still works
+        self.assertIn((dmctl.LOOPBACK, 1, 0), m.out)
 
 
 if __name__ == "__main__":

@@ -35,3 +35,6 @@ void ui_settings_flush(void);
 
 /* Remote input: the same events as the wheel / button (dmctl press). */
 bool ui_inject(dm_ev_t ev);
+
+/* GET_VIEW: the active page/subview state applied by the UI task (dm_remote.h), atomically published. */
+void ui_get_view(uint8_t out[DM_VIEW_SIZE]);

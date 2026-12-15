@@ -1,6 +1,9 @@
 //! The screen saver's idle timer, wake rules and the `PREFS` argument parsing.
 
-use dm_core::saver::{DEFAULT_MINUTES, ScreenSaver, prefs, step, valid};
+use dm_core::saver::{
+    DEFAULT_MINUTES, ScreenSaver, prefs, prefs_disp_inside, prefs_uart_ts, prefs_wheel_invert,
+    step, valid,
+};
 
 const MIN: u64 = 60_000;
 
@@ -141,4 +144,35 @@ fn prefs_boot_from_windex() {
         "rotation and wake bits do not matter"
     );
     assert_eq!(prefs_boot(0x8000, 2), 2, "bit 15 is not a boot bit");
+}
+
+#[test]
+fn prefs_wheel_from_windex() {
+    assert!(prefs_wheel_invert(0x0000, true), "0 keeps inverted");
+    assert!(!prefs_wheel_invert(0x0000, false), "0 keeps normal");
+    assert!(!prefs_wheel_invert(0x0002, true), "1 = normal");
+    assert!(prefs_wheel_invert(0x0004, false), "2 = inverted");
+    assert!(!prefs_wheel_invert(0x0006, false), "3 is invalid: kept");
+    assert!(
+        prefs_wheel_invert(0x0204, false),
+        "bits 1..2 independent of rotation/wake"
+    );
+}
+
+#[test]
+fn prefs_runtime_ui_options_from_windex() {
+    assert!(prefs_uart_ts(0x0000, true), "0 keeps timestamps on");
+    assert!(!prefs_uart_ts(0x0000, false), "0 keeps off");
+    assert!(!prefs_uart_ts(0x0010, true), "1 = off");
+    assert!(prefs_uart_ts(0x0020, false), "2 = on");
+    assert!(prefs_uart_ts(0x0030, true), "3 is invalid: kept");
+    assert!(prefs_disp_inside(0x0000, true), "0 keeps inside");
+    assert!(!prefs_disp_inside(0x0000, false), "0 keeps fill");
+    assert!(!prefs_disp_inside(0x0040, true), "1 = fill");
+    assert!(prefs_disp_inside(0x0080, false), "2 = inside");
+    assert!(prefs_disp_inside(0x00C0, true), "3 is invalid: kept");
+    assert!(
+        prefs_uart_ts(0x00A0, false) && prefs_disp_inside(0x00A0, false),
+        "both bits independent"
+    );
 }

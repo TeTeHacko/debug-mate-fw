@@ -136,3 +136,15 @@ impl Encoder {
         steps
     }
 }
+
+/// Maps decoder steps to UI steps for the physical wheel: the unit's wiring direction (`INVERT`
+/// in the firmware) flipped by the stored wheel-inversion setting. Applied only when physical
+/// detents become CW / CCW; remote `INPUT` events are literal and bypass it.
+#[must_use]
+pub fn map_steps(steps: i32, wiring_invert: bool, wheel_invert: bool) -> i32 {
+    if wiring_invert == wheel_invert {
+        steps
+    } else {
+        -steps
+    }
+}

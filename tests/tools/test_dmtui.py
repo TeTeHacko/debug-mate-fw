@@ -107,6 +107,8 @@ class Tui(unittest.IsolatedAsyncioTestCase):
                 "/out 0",
                 "/role sniff",
                 "/comp raw",
+                "/wheel inverted",
+                "/loopback on",
                 "/pins",
                 "/diag",
             ):
@@ -119,6 +121,8 @@ class Tui(unittest.IsolatedAsyncioTestCase):
             self.assertIn((d.IO_OUT, 0, 0), mate.out)
             self.assertIn((1, 0x100), mate.port_req, "/role sniff = I2C sniff")
             self.assertIn((d.COMP, 1, 0), mate.out)
+            self.assertEqual(mate.prefs[5], 1, "/wheel inverted")
+            self.assertIn((d.LOOPBACK, 1, 0), mate.out, "/loopback on")
             self.assertTrue(
                 any(x.startswith("D4   P0.04  TWIM0") for x in app.log_lines),
                 "/pins table",

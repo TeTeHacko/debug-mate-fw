@@ -319,9 +319,9 @@ fn port_views() {
     // the view comes before its own properties: the display view's fit replaces the log's timestamps
     assert_eq!(rows_of(&ui), "port,mode,baud,view,fit");
     assert!(!ui.disp_inside, "fills by default");
-    edit(&mut ui, 4, 1);
+    assert_eq!(edit(&mut ui, 4, 1), Act::ViewOptsChanged);
     assert!(ui.disp_inside, "fit: inside");
-    edit(&mut ui, 4, -1);
+    assert_eq!(edit(&mut ui, 4, -1), Act::ViewOptsChanged);
     assert!(!ui.disp_inside, "fit: fill again");
     // the display view: the wheel and the click belong to the board's game; the game is the
     // innermost level: long → the settings, their long → the menu, the menu's Port → the game again
@@ -521,7 +521,7 @@ fn ui_nav() {
     ui.handle(Ev::Cw);
     assert_eq!(ui.uart_scroll, 0, "clamped at newest");
     // Click = deeper: the settings on the first row; the list is the UART's rows (port, mode,
-    // baud, timestamps, view), then the six common ones.
+    // baud, timestamps, view), then the seven common ones.
     assert!(
         ui.handle(Ev::Click) == Act::None && !ui.port_live && ui.port_sel == 0,
         "click opens the settings"
@@ -537,12 +537,12 @@ fn ui_nav() {
         "click enters the value"
     );
     assert!(
-        ui.handle(Ev::Cw) == Act::None && ui.uart_ts,
-        "the wheel: timestamps on"
+        ui.handle(Ev::Cw) == Act::None && !ui.uart_ts && ui.uart_ts_shown(),
+        "the wheel picks timestamps (a draft), not applied yet"
     );
     assert!(
-        ui.handle(Ev::Click) == Act::None && !ui.row_edit && ui.uart_ts && !ui.port_live,
-        "click confirms"
+        ui.handle(Ev::Click) == Act::ViewOptsChanged && !ui.row_edit && ui.uart_ts && !ui.port_live,
+        "click confirms and tells the firmware about the runtime UI option"
     );
     for _ in 0..4 {
         ui.handle(Ev::Ccw);
@@ -650,6 +650,7 @@ fn ui_settings() {
         R::Rotation,
         R::Corner,
         R::Boot,
+        R::Wheel,
     ];
     assert_eq!(SettingsRow::ALL, order, "the order of the common rows");
     for (i, r) in order.into_iter().enumerate() {
@@ -745,6 +746,18 @@ fn ui_settings() {
     assert_eq!(ui.corner_r, 83);
     assert_eq!(ui.handle(Ev::Long), Act::None);
     assert!(!ui.corner_editing(), "the frame goes with the edit");
+    // physical wheel row: Normal / Inverted, appended after Boot, applied live and toggled back
+    assert!(!ui.wheel_invert, "default: Normal");
+    assert_eq!(ui.settings_rows().0[c + 6], Row::Common(R::Wheel));
+    enter(&mut ui, c + 6);
+    assert_eq!(ui.handle(Ev::Cw), Act::SettingsChanged);
+    assert!(ui.wheel_invert);
+    assert_eq!(ui.handle(Ev::Cw), Act::None, "already Inverted");
+    assert_eq!(ui.handle(Ev::Ccw), Act::SettingsChanged);
+    assert!(!ui.wheel_invert);
+    assert_eq!(ui.handle(Ev::Ccw), Act::None, "already Normal");
+    assert_eq!(ui.handle(Ev::Click), Act::None);
+    assert!(!ui.row_edit);
     // boot screen row: menu → power → port → last, the ends hold
     assert_eq!(ui.boot_screen, 0, "the menu by default");
     enter(&mut ui, c + 5);
@@ -819,7 +832,7 @@ fn port_rows_confirm_and_cancel() {
     ui.handle(Ev::Ccw);
     assert_eq!(ui.handle(Ev::Click), Act::None);
     // timestamps / fit / view only change what the page shows: no pins to apply
-    assert_eq!(edit(&mut ui, 4, 1), Act::None);
+    assert_eq!(edit(&mut ui, 4, 1), Act::ViewOptsChanged);
     assert!(ui.uart_ts);
     // a common row's long press keeps what the wheel set
     ui.port_sel = ui.common_start() as i32 + 1;
@@ -827,6 +840,107 @@ fn port_rows_confirm_and_cancel() {
     ui.handle(Ev::Cw);
     ui.handle(Ev::Long);
     assert_eq!(ui.saver_min, 30);
+}
+
+// Display Fit and UART Time are runtime options the host also writes (PREFS): the wheel edits a
+// draft, the applied state stays visible to GET_VIEW, a sync while editing does not clobber the
+// draft, and confirming changes only the edited option (the host's write to the other survives).
+#[test]
+fn runtime_view_options_drafts_confirm_cancel_and_host_sync() {
+    // UART / Grove: rows port, mode, baud, view, time (4); the display view replaces time with fit (4).
+    let mut ui = Ui::new();
+    ui.open_settings(4);
+    assert_eq!(ui.selected_row(), Some(Row::Port(PortRow::Time)));
+    ui.handle(Ev::Click);
+    assert!(ui.editing_port());
+    assert_eq!(ui.handle(Ev::Cw), Act::None);
+    assert!(
+        !ui.uart_ts,
+        "the Time draft is not applied before the click"
+    );
+    assert!(ui.uart_ts_shown(), "the Time row shows the draft");
+    assert_eq!(
+        ui.view_info().uart_timestamps,
+        Some(false),
+        "GET_VIEW shows the applied state, not the draft"
+    );
+    // a sync while editing picks up the host's write to the other option, not over the draft
+    ui.disp_inside = true;
+    assert!(ui.disp_inside_shown(), "host change to Fit is applied");
+    assert!(ui.uart_ts_shown(), "the Time draft survives the sync");
+    assert_eq!(
+        (ui.view_info().uart_timestamps, ui.view_info().disp_inside),
+        (Some(false), Some(true)),
+        "GET_VIEW reports the applied state of both"
+    );
+    // cancel: the draft is dropped, the applied state stays
+    assert_eq!(ui.handle(Ev::Long), Act::None);
+    assert!(!ui.row_edit && !ui.editing_port());
+    assert!(!ui.uart_ts && ui.disp_inside, "cancel keeps applied state");
+    assert_eq!(ui.take_view_opts_changed(), (false, false));
+    // confirm: only Time is marked changed; the host's Fit write stays
+    ui.handle(Ev::Click);
+    ui.handle(Ev::Cw);
+    ui.disp_inside = true;
+    assert_eq!(ui.handle(Ev::Click), Act::ViewOptsChanged);
+    assert!(
+        ui.uart_ts && ui.disp_inside,
+        "confirmed; the other option kept"
+    );
+    assert_eq!(
+        ui.take_view_opts_changed(),
+        (true, false),
+        "only Time changed"
+    );
+    assert_eq!(ui.take_view_opts_changed(), (false, false), "cleared");
+    // wheel off and back: no change, nothing applied
+    ui.open_settings(4);
+    ui.handle(Ev::Click);
+    ui.handle(Ev::Ccw);
+    assert!(
+        ui.uart_ts && !ui.uart_ts_shown(),
+        "draft off, applied still on"
+    );
+    ui.handle(Ev::Cw);
+    assert!(ui.uart_ts_shown(), "draft back on");
+    assert_eq!(ui.handle(Ev::Click), Act::None);
+    assert!(ui.uart_ts, "unchanged applied state");
+    assert_eq!(ui.take_view_opts_changed(), (false, false));
+
+    // Display Fit: the same, with the host writing Time meanwhile.
+    let mut ui = Ui::new();
+    ui.port_view = PortView::Display;
+    ui.open_settings(4);
+    assert_eq!(ui.selected_row(), Some(Row::Port(PortRow::DispFit)));
+    ui.handle(Ev::Click);
+    ui.handle(Ev::Cw);
+    assert!(
+        !ui.disp_inside,
+        "the Fit draft is not applied before the click"
+    );
+    assert!(ui.disp_inside_shown(), "the Fit row shows the draft");
+    assert_eq!(ui.view_info().disp_inside, Some(false), "GET_VIEW: applied");
+    // cancel: host's Time write stays, draft dropped
+    ui.uart_ts = true;
+    assert!(ui.disp_inside_shown(), "the Fit draft survives the sync");
+    assert_eq!(ui.handle(Ev::Long), Act::None);
+    assert!(!ui.disp_inside && ui.uart_ts, "cancel keeps applied state");
+    assert!(!ui.disp_inside_shown(), "the row shows the applied state");
+    // confirm: only Fit changed, host's Time write survives
+    ui.handle(Ev::Click);
+    ui.handle(Ev::Cw);
+    ui.uart_ts = true;
+    assert_eq!(ui.view_info().disp_inside, Some(false));
+    assert_eq!(ui.handle(Ev::Click), Act::ViewOptsChanged);
+    assert!(
+        ui.disp_inside && ui.uart_ts,
+        "confirmed; the other option kept"
+    );
+    assert_eq!(
+        ui.take_view_opts_changed(),
+        (false, true),
+        "only Fit changed"
+    );
 }
 
 #[test]
@@ -848,12 +962,12 @@ fn settings_scroll() {
     assert_eq!(scroll_top(7, 8), 5, "the last row ends the list");
     assert_eq!(scroll_top(1, 2), 0, "a short list does not scroll");
     assert_eq!(scroll_top(0, 0), 0, "an empty one neither");
-    // walking the UART's list (5 port + 6 common rows) with the wheel: the selected row stays
+    // walking the UART's list (5 port + 7 common rows) with the wheel: the selected row stays
     // visible
     let mut ui = Ui::new();
     ui.open_settings(0);
     let (_, n) = ui.settings_rows();
-    assert_eq!(n, 11);
+    assert_eq!(n, 12);
     let mut tops = Vec::new();
     for _ in 0..n {
         let sel = ui.port_sel as usize;
@@ -867,17 +981,17 @@ fn settings_scroll() {
     }
     assert_eq!(
         tops,
-        [0, 0, 1, 2, 3, 4, 5, 6, 7, 8, 8],
+        [0, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 9],
         "scroll positions going down"
     );
-    assert_eq!((ui.port_sel, ui.port_top), (10, 8), "the end: no wrap");
+    assert_eq!((ui.port_sel, ui.port_top), (11, 9), "the end: no wrap");
     ui.handle(Ev::Cw);
-    assert_eq!((ui.port_sel, ui.port_top), (10, 8), "cw on the last row");
+    assert_eq!((ui.port_sel, ui.port_top), (11, 9), "cw on the last row");
     for _ in 0..n {
         ui.handle(Ev::Ccw);
     }
     assert_eq!((ui.port_sel, ui.port_top), (0, 0), "ccw on the first row");
-    // IO on XIAO: port, mode, pull-ups, view (4 + 6 rows)
+    // IO on XIAO: port, mode, pull-ups, view (4 + 7 rows)
     let mut io = Ui::new();
     io.grove = false;
     io.port_mode = PortMode::Io;
@@ -886,7 +1000,7 @@ fn settings_scroll() {
     assert_eq!(io.common_start(), 4, "the port rows come first");
     // opening past the end is clamped
     io.open_settings(99);
-    assert_eq!(io.port_sel, 9);
+    assert_eq!(io.port_sel, 10);
 }
 
 // What the Mate shows after the splash: the chosen page, or the page saved last.
@@ -1018,4 +1132,91 @@ fn power_graph_click_unchanged() {
     assert_eq!(ui.handle(Ev::Click), Act::None);
     assert_eq!(ui.chart_tb, 1);
     assert!(!ui.power_hold && !ui.stats_stopped);
+}
+
+#[test]
+fn view_info_maps_the_applied_state() {
+    use dm_core::remote::{
+        VIEW_FLAG_PORT_LIVE, VIEW_FLAG_POWER_HOLD, VIEW_FLAG_SETTINGS_EDITING,
+        VIEW_FLAG_STATS_STOPPED, VIEW_PAGE_BOARD, VIEW_PAGE_MENU, VIEW_PAGE_PORT, VIEW_PAGE_POWER,
+    };
+    let mut ui = Ui::new();
+    let v = ui.view_info();
+    assert_eq!(
+        (v.page, v.subview, v.param, v.flags),
+        (VIEW_PAGE_MENU, 0, 0, 0),
+        "boot: menu on Port"
+    );
+    assert_eq!(
+        (v.uart_timestamps, v.disp_inside, v.power_view),
+        (Some(false), Some(false), Some(0)),
+        "new firmware reports the runtime options and stored power view on every page"
+    );
+    ui.uart_ts = true;
+    ui.disp_inside = true;
+    ui.power_view = 2;
+    let v = ui.view_info();
+    assert_eq!(
+        (v.uart_timestamps, v.disp_inside, v.power_view),
+        (Some(true), Some(true), Some(2)),
+        "outside the Power page too"
+    );
+    ui.uart_ts = false;
+    ui.disp_inside = false;
+    ui.power_view = 0;
+    ui.handle(Ev::Cw);
+    let v = ui.view_info();
+    assert_eq!((v.page, v.subview), (VIEW_PAGE_MENU, 1), "menu wheel");
+    ui.handle(Ev::Click);
+    assert_eq!(ui.page, Page::Power);
+    ui.power_view = POWER_VIEW_GRAPH;
+    ui.chart_tb = 2;
+    let v = ui.view_info();
+    assert_eq!(
+        (v.page, v.subview, v.param, v.flags),
+        (VIEW_PAGE_POWER, 3, 2, 0),
+        "power graph time base"
+    );
+    assert_eq!(v.power_view, Some(3));
+    ui.power_hold = true;
+    ui.stats_stopped = true;
+    let v = ui.view_info();
+    assert_eq!(v.flags, VIEW_FLAG_POWER_HOLD | VIEW_FLAG_STATS_STOPPED);
+    // port live logic time base
+    ui.page = Page::Port;
+    ui.port_live = true;
+    ui.port_view = PortView::Logic;
+    ui.la_zoom = 2;
+    let v = ui.view_info();
+    assert_eq!(
+        (v.page, v.subview, v.param, v.flags),
+        (
+            VIEW_PAGE_PORT,
+            PortView::Logic as u8,
+            2,
+            VIEW_FLAG_PORT_LIVE
+        ),
+        "port live logic"
+    );
+    ui.port_view = PortView::Main;
+    let v = ui.view_info();
+    assert_eq!((v.subview, v.param), (PortView::Main as u8, 0));
+    // port settings row + edit flag
+    ui.open_settings(4);
+    ui.row_edit = true;
+    let v = ui.view_info();
+    assert_eq!(
+        (v.page, v.subview, v.flags),
+        (VIEW_PAGE_PORT, 4, VIEW_FLAG_SETTINGS_EDITING),
+        "settings row and edit"
+    );
+    // board pins
+    ui.page = Page::Board;
+    ui.board_view = dm_core::ui::BOARD_VIEW_PINS;
+    let v = ui.view_info();
+    assert_eq!(
+        (v.page, v.subview, v.flags),
+        (VIEW_PAGE_BOARD, 1, 0),
+        "board pins"
+    );
 }

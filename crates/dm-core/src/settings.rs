@@ -23,6 +23,7 @@ pub const BACKLIGHT_MAX: u8 = 100;
 /// The persisted settings (`dm_settings_t`). The enum-like fields stay raw numbers (what NVS
 /// holds, possibly garbage) until [`Settings::sanitize`] has checked them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(clippy::struct_excessive_bools)] // the persisted plain settings, as in C
 pub struct Settings {
     /// UART target: true = Grove (default), false = XIAO.
     pub grove: bool,
@@ -52,6 +53,8 @@ pub struct Settings {
     /// The page shown when this was last saved (only kept while `boot_screen` is "last"): 0 menu,
     /// 1 power, 2 port, 3 board (C: NVS key `lastpg`).
     pub last_page: u8,
+    /// Physical wheel detents inverted; false = the current direction (C: NVS key `winv`).
+    pub wheel_invert: bool,
 }
 
 /// Values of [`Settings::boot_screen`].
@@ -77,6 +80,7 @@ impl Default for Settings {
             rotation: 0,
             boot_screen: 0,
             last_page: 0,
+            wheel_invert: false,
         }
     }
 }
@@ -84,10 +88,10 @@ impl Default for Settings {
 /// Format version of the stored record (the first byte of [`Settings::to_bytes`]).
 pub const FORMAT_VERSION: u8 = 1;
 /// Size of the stored record, bytes.
-pub const RECORD_SIZE: usize = 17;
+pub const RECORD_SIZE: usize = 18;
 /// A record from before `corner_r` (read with the default radius), and without the fields after
-/// it: `corner_r`, `saver_min`, `back_leds`, `rotation`, `boot_screen`, `last_page` are each optional at the end of a stored
-/// record.
+/// it: `corner_r`, `saver_min`, `back_leds`, `rotation`, `boot_screen`, `last_page`, `wheel_invert`
+/// are each optional at the end of a stored record.
 const RECORD_SIZE_V1_SHORT: usize = 11;
 /// The display's corner radius without a calibration (`DISP_CORNER_R`).
 pub const CORNER_R_DEFAULT: u8 = 64;
@@ -100,9 +104,9 @@ impl Settings {
     /// is there (nothing to take over). Not sanitized yet ([`Settings::sanitize`]).
     #[must_use]
     pub fn from_c_nvs(nvs: &[u8]) -> Option<Self> {
-        const KEYS: [&str; 13] = [
+        const KEYS: [&str; 14] = [
             "grove", "baud", "pview", "bl", "pmode", "i2crole", "pullup", "corner_r", "saver",
-            "backleds", "rot", "boot", "lastpg",
+            "backleds", "rot", "boot", "lastpg", "winv",
         ];
         let get = |k: &str| crate::nvs::get_i32(nvs, "dm", k);
         if KEYS.iter().all(|k| get(k).is_none()) {
@@ -124,11 +128,13 @@ impl Settings {
             rotation: byte("rot", d.rotation),
             boot_screen: byte("boot", d.boot_screen),
             last_page: byte("lastpg", d.last_page),
+            wheel_invert: get("winv").map_or(d.wheel_invert, |v| v != 0),
         })
     }
 
     /// The stored record: version, grove, baud (u32 LE), power view, backlight, port mode, I²C
-    /// role, pull-ups, corner radius, screen saver minutes, back LEDs, rotation, boot screen, last page.
+    /// role, pull-ups, corner radius, screen saver minutes, back LEDs, rotation, boot screen, last
+    /// page, physical wheel inversion.
     #[must_use]
     pub fn to_bytes(&self) -> [u8; RECORD_SIZE] {
         let b = self.baud.to_le_bytes();
@@ -150,6 +156,7 @@ impl Settings {
             self.rotation,
             self.boot_screen,
             self.last_page,
+            u8::from(self.wheel_invert),
         ]
     }
 
@@ -165,6 +172,7 @@ impl Settings {
         let rotation = b.get(14).copied().unwrap_or(d.rotation);
         let boot_screen = b.get(15).copied().unwrap_or(d.boot_screen);
         let last_page = b.get(16).copied().unwrap_or(d.last_page);
+        let wheel_invert = b.get(17).is_some_and(|&v| v != 0);
         let b = b.get(..RECORD_SIZE_V1_SHORT)?;
         if b[0] != FORMAT_VERSION {
             return None;
@@ -183,6 +191,7 @@ impl Settings {
             rotation,
             boot_screen,
             last_page,
+            wheel_invert,
         })
     }
 

@@ -23,7 +23,7 @@ The guide to what each feature is for: [`USAGE.md`](USAGE.md).
 | [`log`](#log) | UART scrollback (history kept on the Mate) |
 | [`send`](#send) | send a line to the target UART (console) |
 | [`monitor`](#monitor) | the last ≤ 512 characters the target sent |
-| [`loopback`](#loopback) | UART TX→RX loopback inside the Mate (self-test) |
+| [`loopback`](#loopback) | UART TX→RX loopback inside the Mate (self-test; no value = print state, newer firmware) |
 
 **Port modes, I2C, IO, logic analyzer**
 
@@ -50,13 +50,16 @@ The guide to what each feature is for: [`USAGE.md`](USAGE.md).
 | [`tui`](#tui) | full-screen terminal UI (tools/dmtui.py) |
 | [`display`](#display) | the board's frames in the terminal, the PC's keys back (tools/dmdisplay.py, docs/DISPLAY.md) |
 | [`press`](#press) | remote wheel / button: cw ccw click long (several allowed) |
-| [`view`](#view) | show a Power page view, a port page, the board page or the menu |
+| [`view`](#view) | show a Power page view, a port page, the board page or the menu; no value = print the active view |
 | [`screenshot`](#screenshot) | save the display as PNG |
 | [`backlight`](#backlight) | display backlight in percent, steps of 5 (saved in the Mate) |
 | [`leds`](#leds) | switch all LEDs off or on (not saved; a wheel turn or click lights them again); `leds back on|off` = the LEDs on the back for good (saved) |
 | [`saver`](#saver) | screen saver: the backlight dims after N idle minutes (saved); the first touch only wakes it |
 | [`rotate`](#rotate) | turn the display 180 degrees in the controller (saved; the screenshots and the UI are unchanged) |
 | [`boot`](#boot) | the page the Mate shows after a start: menu, power, port or last (the page it was on; saved) |
+| [`wheel`](#wheel) | physical wheel direction on the Mate: normal or inverted (saved; remote presses stay literal) |
+| [`timestamps`](#timestamps) | UART log timestamps on the Mate's screen: on or off (runtime, not saved) |
+| [`fit`](#fit) | display view on the Mate: fill the screen or fit inside the rounded corners (runtime, not saved) |
 | [`wake`](#wake) | restart the screen saver's idle timer and brighten the display (remote requests alone never do) |
 
 **Sharing the Mate between sessions**
@@ -223,10 +226,10 @@ options:
 ## loopback
 
 ```
-usage: dmctl loopback [-h] {on,off}
+usage: dmctl loopback [-h] [{on,off}]
 
 positional arguments:
-  {on,off}
+  {on,off}    no value = print
 
 options:
   -h, --help  show this help message and exit
@@ -421,7 +424,7 @@ options:
 
 ```
 usage: dmctl view [-h]
-                  {u,low,stats,graph,board,pins,display,port,log,logic,settings,prefs,menu,splash}
+                  [{u,low,stats,graph,board,pins,display,port,log,logic,settings,prefs,menu,splash}]
                   [timebase]
 
 positional arguments:
@@ -507,6 +510,42 @@ positional arguments:
 
 options:
   -h, --help            show this help message and exit
+```
+
+## wheel
+
+```
+usage: dmctl wheel [-h] [{normal,inverted}]
+
+positional arguments:
+  {normal,inverted}  no value = print
+
+options:
+  -h, --help         show this help message and exit
+```
+
+## timestamps
+
+```
+usage: dmctl timestamps [-h] [{on,off}]
+
+positional arguments:
+  {on,off}    no value = print
+
+options:
+  -h, --help  show this help message and exit
+```
+
+## fit
+
+```
+usage: dmctl fit [-h] [{fill,inside}]
+
+positional arguments:
+  {fill,inside}  no value = print
+
+options:
+  -h, --help     show this help message and exit
 ```
 
 ## wake

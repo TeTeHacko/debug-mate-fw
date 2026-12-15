@@ -15,7 +15,8 @@ use esp_hal::peripherals::{GPIO0, GPIO17, GPIO18};
 const PERIOD_MS: u64 = 5;
 /// The counter wraps back to 0 at ±LIMIT; deltas are unwrapped against it.
 const LIMIT: i16 = 1000;
-/// A right turn counted negative on this unit (C, 2026-12-06): flip so CW is positive.
+/// A right turn counted negative on this unit (C, 2026-12-06): the wiring direction, flipped by
+/// the stored physical wheel-inversion setting at mapping time (`dm_core::input::map_steps`).
 const INVERT: bool = true;
 
 /// UI input events (wheel, click, long press), in order.
@@ -88,10 +89,12 @@ pub async fn task(hw: Hw) -> ! {
         let now_ms = Instant::now().as_millis() as u32;
         // the raw pin levels tell when the wheel rests: every detent re-synchronises the decoder
         let pins = u8::from(hw.a.is_high()) | (u8::from(hw.b.is_high()) << 1);
-        let mut steps = enc.update(delta, pins, now_ms);
-        if INVERT {
-            steps = -steps;
-        }
+        // Only the physical detents are mapped here; remote INPUT events stay literal.
+        let steps = dm_core::input::map_steps(
+            enc.update(delta, pins, now_ms),
+            INVERT,
+            crate::ui::wheel_inverted(),
+        );
         // a dimmed screen is only woken by the first input: it does not act
         if steps != 0 && !crate::ui::local_input() {
             for _ in 0..steps.unsigned_abs() {

@@ -43,6 +43,11 @@ udev rule of OpenOCD (product "*CMSIS-DAP*" → uaccess).
     tools/dmctl.py backlight [0|5-100] # display backlight in % (saved, steps of 5: 42 gives 40); prints what the Mate applied; 0 = off (not saved)
     tools/dmctl.py boot [menu|power|port|last]  # the page shown after a start (saved); no value = print
     tools/dmctl.py rotate [0|180]      # turn the display 180 degrees (saved); no value = print
+    tools/dmctl.py wheel [normal|inverted]  # physical wheel direction on the Mate (saved); no value = print
+    tools/dmctl.py timestamps [on|off]  # UART log timestamps on the Mate's screen (runtime); no value = print
+    tools/dmctl.py fit [fill|inside]   # Mate display view fit (runtime); no value = print
+    tools/dmctl.py view                # print the active Mate page/subview and runtime options
+    tools/dmctl.py loopback [on|off]   # UART loopback self-test; no value = print the actual state
     tools/dmctl.py leds [on|off]       # all LEDs under the board / on the baud groups off or on (not saved)
     tools/dmctl.py update [--check] [FILE.zip|FILE.bin]   # firmware update over USB (latest release)
     tools/dmctl.py coredump [-o core.bin] [--elf F] [--erase]  # the last crash: backtrace (+ the dump)
@@ -127,7 +132,16 @@ DARK, DARK_QUERY, DARK_LEDS, DARK_BACKLIGHT = 0x2F, 0xFFFF, 1, 2
 PREFS, PREFS_KEEP = (
     0x30,
     0xFF,
-)  # screen saver minutes + back LEDs (wValue low / high byte), wake (wIndex bit 0), rotation (bits 8..9), boot screen (bits 12..14)
+)  # screen saver minutes + back LEDs (wValue low / high byte), wake (wIndex bit 0), wheel (bits 1..2), timestamps (bits 4..5), fit (bits 6..7), rotation (bits 8..9), boot screen (bits 12..14)
+GET_VIEW = (
+    0x31  # IN 8 B: applied page/subview/param/flags, options and stored power view
+)
+STATUS_FLAG_LOOPBACK = (
+    1 << 4
+)  # GET_STATUS flags: UART loopback on (valid with LOOPBACK_KNOWN)
+STATUS_FLAG_LOOPBACK_KNOWN = (
+    1 << 7
+)  # GET_STATUS flags: the firmware reports loopback state
 SAVER_MINUTES = (0, 1, 5, 10, 30)  # 0 = never
 BOOT_SCREENS = ("menu", "power", "port", "last")  # DM_REQ_PREFS boot screen, 0..3
 UART_TX, UART_TX_MAX, TARGET_INFO, PINS, PORT = 0x1E, 256, 0x1F, 0x20, 0x21
@@ -1376,13 +1390,20 @@ def dark(dev: Any, value: int) -> int:
 
 
 def prefs_dict(r: bytes) -> dict:
-    """The "<BBBB" reply of DM_REQ_PREFS: saver minutes, back LEDs, dimmed, rotation (0 / 180 degrees;
-    absent in the older three-byte reply)."""
+    """The reply of DM_REQ_PREFS: saver minutes, back LEDs, dimmed, rotation (0 / 180 degrees;
+    absent in the older three-byte reply), boot screen, wheel inversion (6th byte), and runtime
+    UART timestamps / display fit (7th / 8th byte; absent on firmware that replies fewer than 8)."""
     d: dict[str, Any] = {"saver": r[0], "back_leds": bool(r[1]), "dimmed": bool(r[2])}
     if len(r) > 3:
         d["rotation"] = 180 if r[3] else 0
     if len(r) > 4:
         d["boot"] = BOOT_SCREENS[r[4]] if r[4] < len(BOOT_SCREENS) else "menu"
+    if len(r) > 5:
+        d["wheel_inverted"] = bool(r[5])
+    if len(r) > 6:
+        d["uart_ts"] = bool(r[6])
+    if len(r) > 7:
+        d["disp_inside"] = bool(r[7])
     return d
 
 
@@ -1393,18 +1414,28 @@ def prefs(
     wake: bool = False,
     rotation: int | None = None,
     boot: str | None = None,
+    wheel_inverted: bool | None = None,
+    uart_ts: bool | None = None,
+    disp_inside: bool | None = None,
 ) -> dict:
     """DM_REQ_PREFS: sets what is given (None = keep) and returns what is in effect now:
     {"saver": minutes (0 = never), "back_leds": bool, "dimmed": bool, "rotation": 0 | 180,
-    "boot": menu | power | port | last}; the last two are absent on an older firmware."""
+    "boot": menu | power | port | last, "wheel_inverted": bool, "uart_ts": bool,
+    "disp_inside": bool}; fields an older firmware does not reply are absent."""
     value = (PREFS_KEEP if back_leds is None else int(back_leds)) << 8 | (
         PREFS_KEEP if saver is None else saver
     )
     index = int(wake) | (0 if rotation is None else (2 if rotation == 180 else 1) << 8)
     if boot is not None:
         index |= (BOOT_SCREENS.index(boot) + 1) << 12
+    if wheel_inverted is not None:
+        index |= (2 if wheel_inverted else 1) << 1
+    if uart_ts is not None:
+        index |= (2 if uart_ts else 1) << 4
+    if disp_inside is not None:
+        index |= (2 if disp_inside else 1) << 6
     try:
-        r = bytes(dev.ctrl_transfer(REQ_IN, PREFS, value, index, 5))
+        r = bytes(dev.ctrl_transfer(REQ_IN, PREFS, value, index, 8))
     except usb.core.USBError:
         sys.exit(
             "ERROR: this firmware has no screen saver / back-LED setting: a newer firmware is needed "
@@ -1416,10 +1447,53 @@ def prefs(
 def prefs_status(dev: Any) -> dict:
     """The same for the status JSON; empty on a firmware without it."""
     try:
-        r = bytes(dev.ctrl_transfer(REQ_IN, PREFS, 0xFFFF, 0, 5))
+        r = bytes(dev.ctrl_transfer(REQ_IN, PREFS, 0xFFFF, 0, 8))
     except usb.core.USBError:
         return {}
     return prefs_dict(r)
+
+
+def view_dict(r: bytes) -> dict:
+    """GET_VIEW reply (8 B): page/subview/param/flags and, with the extension bit in byte 5,
+    uart_ts, disp_inside and the stored power_view (old firmware leaves bytes 5..7 zero)."""
+    if len(r) < 8:
+        raise ValueError(f"view reply has {len(r)} B, expected 8")
+    d: dict[str, Any] = {
+        "version": r[0],
+        "page": r[1],
+        "subview": r[2],
+        "param": r[3],
+        "flags": r[4],
+    }
+    if r[5] & 0x80:
+        d["uart_ts"] = bool(r[5] & 0x01)
+        d["disp_inside"] = bool(r[5] & 0x02)
+        d["power_view"] = r[6]
+    return d
+
+
+def view_text(d: dict) -> str:
+    pages = {0: "menu", 1: "port", 2: "power", 3: "board"}
+    parts = [
+        f"page={pages.get(d['page'], d['page'])}",
+        f"subview={d['subview']}",
+        f"param={d['param']}",
+        f"flags=0x{d['flags']:02x}",
+    ]
+    if "uart_ts" in d:
+        parts += [
+            f"uart_ts={'on' if d['uart_ts'] else 'off'}",
+            f"disp_inside={'on' if d['disp_inside'] else 'off'}",
+            f"power_view={d['power_view']}",
+        ]
+    return " ".join(parts)
+
+
+def status_loopback(flags: int) -> bool | None:
+    """The actual UART loopback state from GET_STATUS flags; None on old firmware (no valid bit)."""
+    if not flags & STATUS_FLAG_LOOPBACK_KNOWN:
+        return None
+    return bool(flags & STATUS_FLAG_LOOPBACK)
 
 
 def saver_text(p: dict) -> str:
@@ -2287,6 +2361,11 @@ def lock_read_only(cmd: str, args: argparse.Namespace) -> bool:
         "saver": get("minutes") is None,
         "rotate": get("degrees") is None,
         "boot": get("screen") is None,
+        "wheel": get("direction") is None,
+        "timestamps": get("state") is None,
+        "fit": get("state") is None,
+        "loopback": get("state") is None,
+        "view": get("which") is None,
         "corner": get("radius") is None,
         "display": bool(get("demo") or get("port")),  # not through the Mate
     }.get(cmd, False)
@@ -2718,6 +2797,7 @@ def web_status(dev: usb.core.Device) -> dict:
         "ina": bool(flags & 1),
         "calib": bool(flags & 2),
         "raw": bool(flags & 8),
+        "loopback": status_loopback(flags),
         "range": rng,
         "U": u,
         "I": i,
@@ -3381,6 +3461,12 @@ def make_web_server(
             choice(q, "rotation", ("0", "180"))
             choice(q, "boot", BOOT_SCREENS)
             choice(q, "wake", ("1",))
+            choice(q, "wheel", ("normal", "inverted"))
+            choice(q, "timestamps", ("on", "off"))
+            choice(q, "fit", ("fill", "inside"))
+            corner = int_param(q, "corner", 64, 2, 120) if "corner" in q else None
+            if corner is not None and corner % 2:
+                raise ValueError("corner must be an even number 2..120")
             eol = EOL[choice(q, "eol", tuple(EOL)) or "lf"]
             baud = (
                 None
@@ -3428,12 +3514,17 @@ def make_web_server(
                     applied = bytes(
                         dev.ctrl_transfer(REQ_IN, BACKLIGHT, backlight, 0, 1)
                     )[0]
+                if corner is not None:
+                    dev.ctrl_transfer(REQ_OUT, SET_CORNER, corner, 0)
                 if (
                     "saver" in q
                     or "backleds" in q
                     or "wake" in q
                     or "rotation" in q
                     or "boot" in q
+                    or "wheel" in q
+                    or "timestamps" in q
+                    or "fit" in q
                 ):
                     prefs(
                         dev,
@@ -3444,6 +3535,11 @@ def make_web_server(
                         wake="wake" in q,
                         rotation=int(q["rotation"]) if "rotation" in q else None,
                         boot=q.get("boot"),
+                        wheel_inverted=q["wheel"] == "inverted"
+                        if "wheel" in q
+                        else None,
+                        uart_ts=q["timestamps"] == "on" if "timestamps" in q else None,
+                        disp_inside=q["fit"] == "inside" if "fit" in q else None,
                     )
             self.reply(
                 b"OK\n" + (b"" if applied is None else b"backlight=%d\n" % applied),
@@ -3584,9 +3680,10 @@ def build_parser() -> argparse.ArgumentParser:
     )
     cp.add_argument("mode", choices=["stock", "raw"])
     lb = sub.add_parser(
-        "loopback", help="UART TX→RX loopback inside the Mate (self-test)"
+        "loopback",
+        help="UART TX→RX loopback inside the Mate (self-test; no value = print state, newer firmware)",
     )
-    lb.add_argument("state", choices=["on", "off"])
+    lb.add_argument("state", nargs="?", choices=["on", "off"], help="no value = print")
     pr = sub.add_parser(
         "press", help="remote wheel / button: cw ccw click long (several allowed)"
     )
@@ -3830,14 +3927,34 @@ def build_parser() -> argparse.ArgumentParser:
         help="the page the Mate shows after a start: menu, power, port or last (the page it was on; saved)",
     )
     bt.add_argument("screen", nargs="?", choices=BOOT_SCREENS, help="no value = print")
+    wh = sub.add_parser(
+        "wheel",
+        help="physical wheel direction on the Mate: normal or inverted (saved; remote presses stay literal)",
+    )
+    wh.add_argument(
+        "direction", nargs="?", choices=("normal", "inverted"), help="no value = print"
+    )
+    ts = sub.add_parser(
+        "timestamps",
+        help="UART log timestamps on the Mate's screen: on or off (runtime, not saved)",
+    )
+    ts.add_argument("state", nargs="?", choices=("on", "off"), help="no value = print")
+    ft = sub.add_parser(
+        "fit",
+        help="display view on the Mate: fill the screen or fit inside the rounded corners (runtime, not saved)",
+    )
+    ft.add_argument(
+        "state", nargs="?", choices=("fill", "inside"), help="no value = print"
+    )
     sub.add_parser(
         "wake",
         help="restart the screen saver's idle timer and brighten the display (remote requests alone never do)",
     )
     vw = sub.add_parser(
-        "view", help="show a Power page view, a port page, the board page or the menu"
+        "view",
+        help="show a Power page view, a port page, the board page or the menu; no value = print the active view",
     )
-    vw.add_argument("which", choices=list(VIEWS))
+    vw.add_argument("which", nargs="?", choices=list(VIEWS))
     vw.add_argument(
         "timebase",
         type=int,
@@ -3884,6 +4001,9 @@ def cli_markdown(ap: argparse.ArgumentParser) -> str:
             "saver",
             "rotate",
             "boot",
+            "wheel",
+            "timestamps",
+            "fit",
             "wake",
         ],
         "Sharing the Mate between sessions": ["lock"],
@@ -4221,7 +4341,17 @@ def main() -> int:
     elif cmd == "comp":
         dev.ctrl_transfer(REQ_OUT, COMP, 1 if args.mode == "raw" else 0, 0)
     elif cmd == "loopback":
-        dev.ctrl_transfer(REQ_OUT, LOOPBACK, 1 if args.state == "on" else 0, 0)
+        if args.state is None:
+            raw = bytes(dev.ctrl_transfer(REQ_IN, GET_STATUS, 0, 0, 64))
+            state = status_loopback(parse_status(raw)["flags"])
+            if state is None:
+                sys.exit(
+                    "ERROR: this firmware cannot report the UART loopback state: a newer firmware is needed "
+                    "(dmctl update)"
+                )
+            print("on" if state else "off")
+        else:
+            dev.ctrl_transfer(REQ_OUT, LOOPBACK, 1 if args.state == "on" else 0, 0)
     elif cmd == "press":
         for ev in args.events:
             dev.ctrl_transfer(REQ_OUT, INPUT, EVENTS[ev], 0)
@@ -4251,9 +4381,19 @@ def main() -> int:
         else:
             dev.ctrl_transfer(REQ_OUT, SET_CORNER, args.radius, 0)
     elif cmd == "view":
-        tb = 0xFFFF if args.timebase is None else args.timebase
-        tb = VIEW_ARG.get(args.which, tb)
-        dev.ctrl_transfer(REQ_OUT, SET_VIEW, VIEWS[args.which], tb)
+        if args.which is None:
+            try:
+                raw = bytes(dev.ctrl_transfer(REQ_IN, GET_VIEW, 0, 0, 8))
+            except usb.core.USBError:
+                sys.exit(
+                    "ERROR: this firmware cannot read the active view: a newer firmware is needed "
+                    "(dmctl update)"
+                )
+            print(view_text(view_dict(raw)))
+        else:
+            tb = 0xFFFF if args.timebase is None else args.timebase
+            tb = VIEW_ARG.get(args.which, tb)
+            dev.ctrl_transfer(REQ_OUT, SET_VIEW, VIEWS[args.which], tb)
     elif cmd == "stream":
         return stream(dev, args)
     elif cmd == "board":
@@ -4303,6 +4443,37 @@ def main() -> int:
                 "ERROR: this firmware has no boot screen setting: a newer firmware is needed (dmctl update)"
             )
         print(p["boot"])
+    elif cmd == "wheel":
+        p = prefs(
+            dev,
+            wheel_inverted=None
+            if args.direction is None
+            else args.direction == "inverted",
+        )
+        if "wheel_inverted" not in p:
+            sys.exit(
+                "ERROR: this firmware has no physical wheel setting: a newer firmware is needed "
+                "(dmctl update)"
+            )
+        print("inverted" if p["wheel_inverted"] else "normal")
+    elif cmd == "timestamps":
+        p = prefs(dev, uart_ts=None if args.state is None else args.state == "on")
+        if "uart_ts" not in p:
+            sys.exit(
+                "ERROR: this firmware has no UART timestamps setting: a newer firmware is needed "
+                "(dmctl update)"
+            )
+        print("on" if p["uart_ts"] else "off")
+    elif cmd == "fit":
+        p = prefs(
+            dev, disp_inside=None if args.state is None else args.state == "inside"
+        )
+        if "disp_inside" not in p:
+            sys.exit(
+                "ERROR: this firmware has no display fit setting: a newer firmware is needed "
+                "(dmctl update)"
+            )
+        print("inside" if p["disp_inside"] else "fill")
     elif cmd == "wake":
         was_dimmed = prefs(dev)["dimmed"]
         prefs(dev, wake=True)

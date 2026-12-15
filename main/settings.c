@@ -60,6 +60,7 @@ void settings_load(dm_settings_t *out)
     out->rotation = (uint8_t)settings_get_i32("rot", out->rotation);
     out->boot_screen = (uint8_t)settings_get_i32("boot", out->boot_screen);
     out->last_page = (uint8_t)settings_get_i32("lastpg", out->last_page);
+    out->wheel_invert = settings_get_i32("winv", out->wheel_invert) != 0;
     if (dm_settings_sanitize(out)) {
         ESP_LOGW(TAG, "invalid stored settings replaced by defaults");
     }
@@ -79,6 +80,7 @@ void settings_save(const dm_settings_t *s)
               nvs_set_i32(h, "pullup", s->pullups) == ESP_OK && nvs_set_i32(h, "saver", s->saver_min) == ESP_OK &&
               nvs_set_i32(h, "backleds", s->back_leds) == ESP_OK && nvs_set_i32(h, "rot", s->rotation) == ESP_OK &&
               nvs_set_i32(h, "boot", s->boot_screen) == ESP_OK && nvs_set_i32(h, "lastpg", s->last_page) == ESP_OK &&
+              nvs_set_i32(h, "winv", s->wheel_invert) == ESP_OK &&
               nvs_commit(h) == ESP_OK;
     nvs_close(h);
     ESP_LOGI(TAG, "settings %s: %s, %lu Bd, view %u, backlight %u %%, port mode %u / role %u", ok ? "saved" : "NOT saved",

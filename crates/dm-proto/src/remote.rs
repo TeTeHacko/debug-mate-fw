@@ -93,7 +93,7 @@ pub mod req {
     pub const COREDUMP_READ: u8 = 0x2e;
     /// IN, wLength 1: wValue 0xFFFF = query; else bit 0 = LEDs off, bit 1 = backlight off (both set from wValue, 0 = all on; not persisted, local input clears them); returns u8 flags in effect
     pub const DARK: u8 = 0x2f;
-    /// IN, wLength 5 (a shorter wLength gets the first bytes): wValue low byte = saver minutes (0, 1, 5, 10, 30; 0xFF = keep), high byte = back LEDs (0 off, 1 on, 0xFF = keep); wValue 0xFFFF = query only; wIndex bit 0 = wake (restart the idle timer, undim), bits 8..9 = display rotation (0 keep, 1 = 0°, 2 = 180°), bits 12..14 = boot screen (0 keep, 1 menu, 2 power, 3 port, 4 last; 5..7 ignored); returns "\<BBBBB" saver minutes, back LEDs, dimmed (0/1), rotation (0/1), boot screen (0 menu, 1 power, 2 port, 3 last) now in effect. Settings are saved (deferred, like the rest); an invalid value is ignored (kept).
+    /// IN, wLength 8 (a shorter wLength gets the first bytes; older firmware sends 3, 4, 5 or 6 B): wValue low byte = saver minutes (0, 1, 5, 10, 30; 0xFF = keep), high byte = back LEDs (0 off, 1 on, 0xFF = keep); wValue 0xFFFF = query only; wIndex bit 0 = wake (restart the idle timer, undim), bits 1..2 = physical wheel direction, bits 4..5 = UART log timestamps, bits 6..7 = display fit inside the corners (each: 0 keep, 1 off/fill, 2 on/inside, 3 ignored), bits 8..9 = display rotation (0 keep, 1 = 0°, 2 = 180°), bits 12..14 = boot screen (0 keep, 1 menu, 2 power, 3 port, 4 last; 5..7 ignored); returns "\<BBBBBBBB" saver minutes, back LEDs, dimmed (0/1), rotation (0/1), boot screen (0 menu, 1 power, 2 port, 3 last), physical wheel inverted (0/1), UART timestamps (0/1), display fit inside (0/1) now in effect; older 3/4/5/6-byte replies have no wheel/timestamps/fit bytes as applicable. Persistent settings are saved (deferred, like the rest); the two runtime UI options reset after a restart; an invalid value is ignored (kept).
     pub const PREFS: u8 = 0x30;
     /// IN: "\<II" esp_reset_reason() of the last boot, port breadcrumb (RTC no-init)
     pub const DIAG: u8 = 0x26;
@@ -107,6 +107,9 @@ pub mod req {
     pub const STATS: u8 = 0x1d;
     /// IN: wValue 1 = start a new stream session, 0 = stop; returns u8 session (dm_stream.h)
     pub const STREAM: u8 = 0x0d;
+    /// IN: [`ViewInfo`] (8 B): the page / subview the UI task has applied; read-only. Older firmware
+    /// STALLs 0x31 (no reply): that is the unambiguous unsupported signal.
+    pub const GET_VIEW: u8 = 0x31;
 }
 
 /// Status flag: INA228 answers (`DM_STATUS_FLAG_INA_OK`).
@@ -117,6 +120,12 @@ pub const STATUS_FLAG_CALIB_OK: u8 = 1 << 1;
 pub const STATUS_FLAG_USB_OPEN: u8 = 1 << 2;
 /// Status flag: current without stock compensation (`DM_STATUS_FLAG_RAW`).
 pub const STATUS_FLAG_RAW: u8 = 1 << 3;
+/// Status flag: the UART TX→RX loopback is on, valid only when [`STATUS_FLAG_LOOPBACK_KNOWN`] is set
+/// (`DM_STATUS_FLAG_LOOPBACK`).
+pub const STATUS_FLAG_LOOPBACK: u8 = 1 << 4;
+/// Status flag: the firmware reports the loopback bit (`DM_STATUS_FLAG_LOOPBACK_KNOWN`); older
+/// firmware leaves it 0, so [`Status::loopback`] is then `None` (unknown, not off).
+pub const STATUS_FLAG_LOOPBACK_KNOWN: u8 = 1 << 7;
 
 /// Size of the packed status (`DM_STATUS_SIZE`).
 pub const STATUS_SIZE: usize = 45;
@@ -166,6 +175,14 @@ pub struct Status {
 }
 
 impl Status {
+    /// The actual UART loopback state when the firmware reports it (`STATUS_FLAG_LOOPBACK_KNOWN`),
+    /// else `None` (old firmware does not report it; do not treat `None` as off).
+    #[must_use]
+    pub fn loopback(&self) -> Option<bool> {
+        (self.flags & STATUS_FLAG_LOOPBACK_KNOWN != 0)
+            .then_some(self.flags & STATUS_FLAG_LOOPBACK != 0)
+    }
+
     /// Port of `dm_status_pack()`: exactly [`STATUS_SIZE`] bytes, little endian.
     #[must_use]
     pub fn pack(&self) -> [u8; STATUS_SIZE] {
@@ -452,7 +469,102 @@ impl PortInfo {
     }
 }
 
-/// The `PREFS` reply (`"<BBBBB"`): settings in effect.
+/// `PREFS` reply layout: 8 bytes with the wheel-inversion byte and two runtime UI options; older
+/// firmware sends 3, 4, 5 or 6.
+pub const PREFS_SIZE: usize = 8;
+/// The previous 6-byte reply (with the wheel byte, without the runtime UI options).
+pub const PREFS_SIZE_V1: usize = 6;
+/// The shortest `PREFS` reply (the original three bytes).
+pub const PREFS_MIN_SIZE: usize = 3;
+/// `PREFS` `wIndex` bits 1..2: keep the stored physical wheel direction.
+pub const PREFS_WHEEL_KEEP: u16 = 0;
+/// `PREFS` `wIndex` bits 1..2: physical wheel normal (the current direction).
+pub const PREFS_WHEEL_NORMAL: u16 = 1;
+/// `PREFS` `wIndex` bits 1..2: physical wheel inverted.
+pub const PREFS_WHEEL_INVERTED: u16 = 2;
+
+/// Parses the `PREFS` `wIndex` bits 1..2: `None` keeps, `Some(false)` normal, `Some(true)`
+/// inverted; 3 is invalid and also keeps.
+#[must_use]
+pub fn prefs_wheel(w_index: u16) -> Option<bool> {
+    match (w_index >> 1) & 3 {
+        1 => Some(false),
+        2 => Some(true),
+        _ => None,
+    }
+}
+
+/// Encodes the `PREFS` `wIndex` bits 1..2 for the desired wheel direction.
+#[must_use]
+pub fn prefs_wheel_bits(wheel_inverted: Option<bool>) -> u16 {
+    let field = match wheel_inverted {
+        None => PREFS_WHEEL_KEEP,
+        Some(false) => PREFS_WHEEL_NORMAL,
+        Some(true) => PREFS_WHEEL_INVERTED,
+    };
+    field << 1
+}
+
+/// `PREFS` `wIndex` bits 4..5: keep the runtime UART timestamps option.
+pub const PREFS_UART_TS_KEEP: u16 = 0;
+/// `PREFS` `wIndex` bits 4..5: UART timestamps off.
+pub const PREFS_UART_TS_OFF: u16 = 1;
+/// `PREFS` `wIndex` bits 4..5: UART timestamps on.
+pub const PREFS_UART_TS_ON: u16 = 2;
+/// `PREFS` `wIndex` bits 6..7: keep the runtime display fit option.
+pub const PREFS_DISP_INSIDE_KEEP: u16 = 0;
+/// `PREFS` `wIndex` bits 6..7: display fills the screen.
+pub const PREFS_DISP_INSIDE_FILL: u16 = 1;
+/// `PREFS` `wIndex` bits 6..7: display fits inside the rounded corners.
+pub const PREFS_DISP_INSIDE_INSIDE: u16 = 2;
+
+/// Parses the `PREFS` `wIndex` bits 4..5: `None` keeps, `Some(false)` off, `Some(true)` on;
+/// 3 is invalid and also keeps.
+#[must_use]
+pub fn prefs_uart_ts(w_index: u16) -> Option<bool> {
+    match (w_index >> 4) & 3 {
+        1 => Some(false),
+        2 => Some(true),
+        _ => None,
+    }
+}
+
+/// Encodes the `PREFS` `wIndex` bits 4..5 for the desired UART timestamps option.
+#[must_use]
+pub fn prefs_uart_ts_bits(uart_ts: Option<bool>) -> u16 {
+    let field = match uart_ts {
+        None => PREFS_UART_TS_KEEP,
+        Some(false) => PREFS_UART_TS_OFF,
+        Some(true) => PREFS_UART_TS_ON,
+    };
+    field << 4
+}
+
+/// Parses the `PREFS` `wIndex` bits 6..7: `None` keeps, `Some(false)` fill, `Some(true)` inside;
+/// 3 is invalid and also keeps.
+#[must_use]
+pub fn prefs_disp_inside(w_index: u16) -> Option<bool> {
+    match (w_index >> 6) & 3 {
+        1 => Some(false),
+        2 => Some(true),
+        _ => None,
+    }
+}
+
+/// Encodes the `PREFS` `wIndex` bits 6..7 for the desired display fit option.
+#[must_use]
+pub fn prefs_disp_inside_bits(disp_inside: Option<bool>) -> u16 {
+    let field = match disp_inside {
+        None => PREFS_DISP_INSIDE_KEEP,
+        Some(false) => PREFS_DISP_INSIDE_FILL,
+        Some(true) => PREFS_DISP_INSIDE_INSIDE,
+    };
+    field << 6
+}
+
+/// The `PREFS` reply (`"<BBBBBBBB"`): settings in effect. Older firmware replies 3, 4, 5 or 6
+/// bytes: missing rotation / boot screen read as 0 and [`Prefs::wheel_inverted`],
+/// [`Prefs::uart_timestamps`] and [`Prefs::disp_inside`] are `None` when not reported.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Prefs {
     /// Screen saver minutes (0 = off).
@@ -465,26 +577,302 @@ pub struct Prefs {
     pub rotation: u8,
     /// Boot screen: 0 menu, 1 power, 2 port, 3 last.
     pub boot_screen: u8,
+    /// Physical wheel inverted; `None` on a firmware without the sixth reply byte.
+    pub wheel_inverted: Option<bool>,
+    /// UART log timestamps on; `None` on older firmware (fewer than 8 bytes).
+    pub uart_timestamps: Option<bool>,
+    /// Display view fits inside the rounded corners; `None` on older firmware (fewer than 8 bytes).
+    pub disp_inside: Option<bool>,
 }
 
 impl Prefs {
-    /// Parses a `PREFS` reply of exactly 5 bytes.
+    /// Parses a `PREFS` reply of 3 to 8 bytes (extra bytes of a newer firmware are ignored):
+    /// fields an older firmware does not send read as 0 / `None`.
     ///
     /// # Errors
-    /// [`UnpackError::BadLength`] for any other length.
+    /// [`UnpackError::BadLength`] for fewer than [`PREFS_MIN_SIZE`] bytes.
     pub fn unpack(b: &[u8]) -> Result<Self, UnpackError> {
-        if b.len() != 5 {
+        if b.len() < PREFS_MIN_SIZE {
             return Err(UnpackError::BadLength {
                 got: b.len(),
-                expected: 5,
+                expected: PREFS_MIN_SIZE,
             });
         }
         Ok(Self {
             saver_minutes: b[0],
             back_leds: b[1] != 0,
             dimmed: b[2] != 0,
-            rotation: b[3],
-            boot_screen: b[4],
+            rotation: b.get(3).copied().unwrap_or(0),
+            boot_screen: b.get(4).copied().unwrap_or(0),
+            wheel_inverted: b.get(5).map(|&v| v != 0),
+            uart_timestamps: b.get(6).map(|&v| v != 0),
+            disp_inside: b.get(7).map(|&v| v != 0),
+        })
+    }
+}
+
+// ── GET_VIEW ────────────────────────────────────────────────────────────────────────────────────
+
+/// Size of the `GET_VIEW` reply (`DM_VIEW_SIZE`).
+pub const VIEW_SIZE: usize = 8;
+/// Reply format version (`DM_VIEW_VERSION`).
+pub const VIEW_VERSION: u8 = 1;
+/// `GET_VIEW` page: the menu.
+pub const VIEW_PAGE_MENU: u8 = 0;
+/// `GET_VIEW` page: the port page (live view or Settings).
+pub const VIEW_PAGE_PORT: u8 = 1;
+/// `GET_VIEW` page: the Power page.
+pub const VIEW_PAGE_POWER: u8 = 2;
+/// `GET_VIEW` page: the Board page.
+pub const VIEW_PAGE_BOARD: u8 = 3;
+/// `GET_VIEW` flag: the port page shows its live view (else the Settings list).
+pub const VIEW_FLAG_PORT_LIVE: u8 = 1 << 0;
+/// `GET_VIEW` flag: a Settings row's value is being edited.
+pub const VIEW_FLAG_SETTINGS_EDITING: u8 = 1 << 1;
+/// `GET_VIEW` flag: Power HOLD is on.
+pub const VIEW_FLAG_POWER_HOLD: u8 = 1 << 2;
+/// `GET_VIEW` flag: the Power statistics window is stopped.
+pub const VIEW_FLAG_STATS_STOPPED: u8 = 1 << 3;
+/// `GET_VIEW` options byte bit 0: UART log timestamps are on (`DM_VIEW_OPT_UART_TS`).
+pub const VIEW_OPT_UART_TS: u8 = 1 << 0;
+/// `GET_VIEW` options byte bit 1: display fits inside the rounded corners (`DM_VIEW_OPT_DISP_INSIDE`).
+pub const VIEW_OPT_DISP_INSIDE: u8 = 1 << 1;
+/// `GET_VIEW` options byte bit 7: the extension fields are present (`DM_VIEW_OPT_EXT`); old
+/// firmware leaves bytes 5..7 zero, so the options and the stored Power view are then `None`.
+pub const VIEW_OPT_EXT: u8 = 1 << 7;
+
+/// The applied UI state (`GET_VIEW` reply, 8 B). Older firmware STALLs `GET_VIEW` (no reply):
+/// the host sees the control transfer fail; a newer reply format has another version byte.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ViewInfo {
+    /// `VIEW_PAGE_*` (same codes as the boot page / last page setting).
+    pub page: u8,
+    /// Page-specific: menu item (`0` port, `1` power, `2` board); port live view
+    /// ([`PortInfo`]-style index: 0 main, 1 log, 2 logic, 3 display) while
+    /// [`VIEW_FLAG_PORT_LIVE`] is set, else the selected Settings row; Power view (0 U/I/P,
+    /// 1 low power, 2 statistics, 3 graph); Board view (0 summary, 1 pins).
+    pub subview: u8,
+    /// Page-specific: menu 0; port live: logic analyzer time base 0..3 (0 when not in the logic
+    /// view); port Settings 0; Power: graph time base 0..3; Board 0.
+    pub param: u8,
+    /// `VIEW_FLAG_*` bits; 0 outside their page.
+    pub flags: u8,
+    /// UART log timestamps on; `None` on old firmware without the extension.
+    pub uart_timestamps: Option<bool>,
+    /// Display view fits inside the rounded corners; `None` on old firmware without the extension.
+    pub disp_inside: Option<bool>,
+    /// The stored Power page view 0..3, reported on every page; `None` on old firmware.
+    pub power_view: Option<u8>,
+}
+
+impl Default for ViewInfo {
+    /// The boot state before the UI task has published anything: the menu.
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ViewInfo {
+    /// The menu / port item 0 state (the boot default); the extended fields are not set.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            page: VIEW_PAGE_MENU,
+            subview: 0,
+            param: 0,
+            flags: 0,
+            uart_timestamps: None,
+            disp_inside: None,
+            power_view: None,
+        }
+    }
+
+    /// Packs the reply: version, page, subview, param, flags, options (extension bit set when any
+    /// extended field is set), stored Power view and a zero reserved byte.
+    #[must_use]
+    pub fn pack(&self) -> [u8; VIEW_SIZE] {
+        let extended = self.uart_timestamps.is_some()
+            || self.disp_inside.is_some()
+            || self.power_view.is_some();
+        let mut options = 0u8;
+        if extended {
+            options |= VIEW_OPT_EXT;
+        }
+        if self.uart_timestamps == Some(true) {
+            options |= VIEW_OPT_UART_TS;
+        }
+        if self.disp_inside == Some(true) {
+            options |= VIEW_OPT_DISP_INSIDE;
+        }
+        [
+            VIEW_VERSION,
+            self.page,
+            self.subview,
+            self.param,
+            self.flags,
+            options,
+            self.power_view.unwrap_or(0),
+            0,
+        ]
+    }
+
+    /// Parses a `GET_VIEW` reply (`>= 8` bytes; extra bytes of a newer firmware are ignored).
+    /// The extended fields are `Some` only when the options byte has [`VIEW_OPT_EXT`]; old
+    /// firmware's zero reserved bytes therefore read as unknown, not off/0. An older firmware
+    /// STALLs the request: no bytes arrive.
+    ///
+    /// # Errors
+    /// [`UnpackError::BadLength`] for fewer than [`VIEW_SIZE`] bytes, [`UnpackError::Version`]
+    /// for another version byte.
+    pub fn unpack(b: &[u8]) -> Result<Self, UnpackError> {
+        if b.len() < VIEW_SIZE {
+            return Err(UnpackError::BadLength {
+                got: b.len(),
+                expected: VIEW_SIZE,
+            });
+        }
+        if b[0] != VIEW_VERSION {
+            return Err(UnpackError::Version(b[0]));
+        }
+        let extended = b[5] & VIEW_OPT_EXT != 0;
+        Ok(Self {
+            page: b[1],
+            subview: b[2],
+            param: b[3],
+            flags: b[4],
+            uart_timestamps: extended.then_some(b[5] & VIEW_OPT_UART_TS != 0),
+            disp_inside: extended.then_some(b[5] & VIEW_OPT_DISP_INSIDE != 0),
+            power_view: extended.then_some(b[6]),
+        })
+    }
+}
+
+// ── AUTOBAUD and the baud presets ───────────────────────────────────────────────────────────────
+
+/// `AUTOBAUD` reply layout: 5-byte state / measured-rate prefix plus a 12-byte diagnostic tail.
+pub const AUTOBAUD_SIZE: usize = 17;
+/// The shortest `AUTOBAUD` reply (state + measured rate).
+pub const AUTOBAUD_MIN_SIZE: usize = 5;
+
+/// The firmware's BAUD menu presets (`dm_baud_rates`, `dm_core::leds::BAUD_RATES`), 4800 .. 5 Mbd.
+pub const BAUD_PRESETS: [u32; 15] = [
+    4800, 9600, 19_200, 38_400, 57_600, 115_200, 230_400, 460_800, 921_600, 1_000_000, 1_500_000,
+    2_000_000, 3_000_000, 4_000_000, 5_000_000,
+];
+
+/// State of the one-shot auto-baud detector (`bridge_autobaud_state_t`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AutobaudState {
+    /// Nothing started yet (0).
+    Idle,
+    /// Measuring (1).
+    Running,
+    /// A rate was measured (2).
+    Ok,
+    /// No supported rate found (3).
+    Failed,
+    /// A state this crate does not know (a newer firmware).
+    Unknown(u8),
+}
+
+impl AutobaudState {
+    /// Maps the wire byte; unknown values are kept in [`AutobaudState::Unknown`].
+    #[must_use]
+    pub const fn from_raw(v: u8) -> Self {
+        match v {
+            0 => Self::Idle,
+            1 => Self::Running,
+            2 => Self::Ok,
+            3 => Self::Failed,
+            other => Self::Unknown(other),
+        }
+    }
+
+    /// The wire byte.
+    #[must_use]
+    pub const fn to_raw(self) -> u8 {
+        match self {
+            Self::Idle => 0,
+            Self::Running => 1,
+            Self::Ok => 2,
+            Self::Failed => 3,
+            Self::Unknown(v) => v,
+        }
+    }
+}
+
+/// The diagnostic tail of the `AUTOBAUD` reply (offsets 5, 9, 13).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AutobaudDiagnostics {
+    /// Shortest pulse, in 25 ns ticks.
+    pub shortest_pulse_25ns: u32,
+    /// Bit time in 1/16 × 25 ns ticks.
+    pub bit_time_16x25ns: u32,
+    /// Pulses in the capture.
+    pub pulses: u32,
+}
+
+/// The `AUTOBAUD` reply (`"<BIIII"`, 17 B; older firmware or a short read may carry only the
+/// 5-byte state / measured-rate prefix).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AutobaudStatus {
+    /// Detector state.
+    pub state: AutobaudState,
+    /// Raw measured baud rate (may differ from the applied rate; 0 until a successful detection).
+    pub measured_baud: u32,
+    /// The 12-byte diagnostic tail; `None` when the reply was only the 5-byte prefix.
+    pub diagnostics: Option<AutobaudDiagnostics>,
+}
+
+impl AutobaudStatus {
+    /// Packs the 17-byte reply (missing diagnostics are written as zero).
+    #[must_use]
+    pub fn pack(&self) -> [u8; AUTOBAUD_SIZE] {
+        let mut w = Packer::<AUTOBAUD_SIZE>::new();
+        w.u8(self.state.to_raw());
+        w.u32(self.measured_baud);
+        let d = self.diagnostics.unwrap_or(AutobaudDiagnostics {
+            shortest_pulse_25ns: 0,
+            bit_time_16x25ns: 0,
+            pulses: 0,
+        });
+        w.u32(d.shortest_pulse_25ns);
+        w.u32(d.bit_time_16x25ns);
+        w.u32(d.pulses);
+        w.finish()
+    }
+
+    /// Parses an `AUTOBAUD` reply: at least the 5-byte prefix; the 12-byte diagnostic tail is read
+    /// when the reply has all 17 bytes (anything shorter leaves `diagnostics` as `None`).
+    ///
+    /// # Errors
+    /// [`UnpackError::BadLength`] for fewer than [`AUTOBAUD_MIN_SIZE`] bytes.
+    pub fn unpack(b: &[u8]) -> Result<Self, UnpackError> {
+        if b.len() < AUTOBAUD_MIN_SIZE {
+            return Err(UnpackError::BadLength {
+                got: b.len(),
+                expected: AUTOBAUD_MIN_SIZE,
+            });
+        }
+        let mut r = Reader { b, n: 1 };
+        let measured_baud = r.u32();
+        let diagnostics = if b.len() >= AUTOBAUD_SIZE {
+            let mut d = Reader {
+                b,
+                n: AUTOBAUD_MIN_SIZE,
+            };
+            Some(AutobaudDiagnostics {
+                shortest_pulse_25ns: d.u32(),
+                bit_time_16x25ns: d.u32(),
+                pulses: d.u32(),
+            })
+        } else {
+            None
+        };
+        Ok(Self {
+            state: AutobaudState::from_raw(b[0]),
+            measured_baud,
+            diagnostics,
         })
     }
 }
@@ -574,6 +962,27 @@ pub enum Command<'a> {
     GetVersion,
     /// `STATS`: reply [`SessionStats`].
     GetStats,
+    /// `GET_VIEW`: reply [`ViewInfo`]. Older firmware STALLs it (unsupported).
+    GetView,
+    /// `PREFS`: read or change settings; `None` keeps a value. Reply: [`Prefs`].
+    Prefs {
+        /// Screen saver minutes (0, 1, 5, 10, 30), `None` keeps.
+        saver_minutes: Option<u8>,
+        /// Back LEDs on/off, `None` keeps.
+        back_leds: Option<bool>,
+        /// Restart the idle timer and undim.
+        wake: bool,
+        /// Display rotation: 0 = 0°, 1 = 180°, `None` keeps.
+        rotation: Option<u8>,
+        /// Boot screen: 0 menu, 1 power, 2 port, 3 last, `None` keeps.
+        boot_screen: Option<u8>,
+        /// Physical wheel inverted, `None` keeps.
+        wheel_inverted: Option<bool>,
+        /// UART log timestamps on (runtime), `None` keeps.
+        uart_timestamps: Option<bool>,
+        /// Display fits inside the rounded corners (runtime), `None` keeps.
+        disp_inside: Option<bool>,
+    },
     /// `STREAM`: start (reply: the session, [`stream_session`]) or stop the sample stream.
     Stream {
         /// Start (true) or stop.
@@ -606,8 +1015,8 @@ pub enum Command<'a> {
         /// The new mode.
         mode: Option<PortMode>,
     },
-    /// `AUTOBAUD`: start the detection, or ask for its state (reply `"<BI"`: state 0 idle,
-    /// 1 running, 2 ok, 3 failed; measured Bd).
+    /// `AUTOBAUD`: start the detection, or ask for its state. Requests the full
+    /// [`AutobaudStatus`] reply, including diagnostics when the firmware supplies them.
     Autobaud {
         /// Start (true) or ask.
         start: bool,
@@ -682,6 +1091,38 @@ impl Command<'_> {
             Self::GetSampler => inp(req::GET_SAMPLER, 0, 64),
             Self::GetVersion => inp(req::GET_VERSION, 0, 64),
             Self::GetStats => inp(req::STATS, 0, 16),
+            Self::GetView => inp(req::GET_VIEW, 0, VIEW_SIZE as u16),
+            Self::Prefs {
+                saver_minutes,
+                back_leds,
+                wake,
+                rotation,
+                boot_screen,
+                wheel_inverted,
+                uart_timestamps,
+                disp_inside,
+            } => {
+                let value = (u16::from(back_leds.map_or(0xFF, u8::from)) << 8)
+                    | u16::from(saver_minutes.unwrap_or(0xFF));
+                let mut index = u16::from(wake)
+                    | prefs_wheel_bits(wheel_inverted)
+                    | prefs_uart_ts_bits(uart_timestamps)
+                    | prefs_disp_inside_bits(disp_inside);
+                if let Some(rotation) = rotation {
+                    index |= (u16::from(rotation) + 1) << 8;
+                }
+                if let Some(boot) = boot_screen {
+                    index |= (u16::from(boot) + 1) << 12;
+                }
+                ControlSpec {
+                    request_type: REQ_IN,
+                    request: req::PREFS,
+                    value,
+                    index,
+                    length: PREFS_SIZE as u16,
+                    data: &[],
+                }
+            }
             Self::Stream { on } => inp(req::STREAM, u16::from(on), 1),
             Self::SetTarget { target } => {
                 out(req::SET_TARGET, u16::from(target == UartTarget::Grove), 0)
@@ -700,7 +1141,7 @@ impl Command<'_> {
                 Some(_) => return Err(CommandError::OutOfRange("backlight")),
             },
             Self::Port { mode } => inp(req::PORT, mode.map_or(0xFFFF, |m| m as u16), 5),
-            Self::Autobaud { start } => inp(req::AUTOBAUD, u16::from(start), 5),
+            Self::Autobaud { start } => inp(req::AUTOBAUD, u16::from(start), AUTOBAUD_SIZE as u16),
             Self::UartTx { data } => {
                 if data.len() > UART_TX_MAX {
                     return Err(CommandError::OutOfRange("uart tx"));

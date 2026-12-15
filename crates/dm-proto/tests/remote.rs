@@ -155,6 +155,7 @@ fn request_numbers_match_c_header() {
         ("UART_TX", req::UART_TX),
         ("STATS", req::STATS),
         ("STREAM", req::STREAM),
+        ("GET_VIEW", req::GET_VIEW),
     ];
     // PREFS: compared with the C header (it has been there since the screen saver settings)
     if header.contains("DM_REQ_PREFS") {
@@ -179,4 +180,76 @@ fn request_numbers_match_c_header() {
         seen += 1;
     }
     assert_eq!(seen, table.len(), "same set of requests");
+}
+
+#[test]
+fn view_and_prefs_commands() {
+    use dm_proto::remote::{Command, VIEW_SIZE};
+    let s = Command::GetView.spec().unwrap();
+    assert_eq!(
+        (s.request_type, s.request, s.value, s.index, s.length),
+        (0xC0, req::GET_VIEW, 0, 0, VIEW_SIZE as u16)
+    );
+    // query: all keep, 8-byte reply
+    let s = Command::Prefs {
+        saver_minutes: None,
+        back_leds: None,
+        wake: false,
+        rotation: None,
+        boot_screen: None,
+        wheel_inverted: None,
+        uart_timestamps: None,
+        disp_inside: None,
+    }
+    .spec()
+    .unwrap();
+    assert_eq!(
+        (s.request, s.value, s.index, s.length),
+        (req::PREFS, 0xFFFF, 0, 8)
+    );
+    // set the wheel inverted, runtime UI options, saver 5, boot last, rotation 180, wake
+    let s = Command::Prefs {
+        saver_minutes: Some(5),
+        back_leds: Some(false),
+        wake: true,
+        rotation: Some(1),
+        boot_screen: Some(3),
+        wheel_inverted: Some(true),
+        uart_timestamps: Some(true),
+        disp_inside: Some(false),
+    }
+    .spec()
+    .unwrap();
+    assert_eq!(
+        (s.value, s.index),
+        (
+            0x0005,
+            1 | (2 << 1) | (2 << 4) | (1 << 6) | (2 << 8) | (4 << 12)
+        )
+    );
+    assert_eq!(remote::prefs_wheel(s.index), Some(true));
+    assert_eq!(remote::prefs_wheel_bits(Some(false)), 1 << 1);
+    assert_eq!(remote::prefs_wheel_bits(None), 0);
+    assert_eq!(remote::prefs_wheel(0), None);
+    assert_eq!(remote::prefs_wheel(3 << 1), None);
+    assert_eq!(remote::prefs_uart_ts(s.index), Some(true));
+    assert_eq!(remote::prefs_uart_ts_bits(Some(false)), 1 << 4);
+    assert_eq!(remote::prefs_uart_ts_bits(None), 0);
+    assert_eq!(remote::prefs_uart_ts(3 << 4), None);
+    assert_eq!(remote::prefs_disp_inside(s.index), Some(false));
+    assert_eq!(remote::prefs_disp_inside_bits(Some(true)), 2 << 6);
+    assert_eq!(remote::prefs_disp_inside_bits(None), 0);
+    assert_eq!(remote::prefs_disp_inside(3 << 6), None);
+}
+
+#[test]
+fn loopback_flags() {
+    let mut s = Status::default();
+    assert_eq!(s.loopback(), None, "old firmware: unknown, not off");
+    s.flags = remote::STATUS_FLAG_LOOPBACK_KNOWN;
+    assert_eq!(s.loopback(), Some(false));
+    s.flags |= remote::STATUS_FLAG_LOOPBACK;
+    assert_eq!(s.loopback(), Some(true));
+    s.flags = remote::STATUS_FLAG_LOOPBACK;
+    assert_eq!(s.loopback(), None, "the validity bit guards the state");
 }

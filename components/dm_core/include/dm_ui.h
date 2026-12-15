@@ -14,7 +14,7 @@
  *          long: MENU.
  *          SETTINGS: one finite list (the wheel stops at both ends), the port first: dm_ui_port_rows() (port, mode, pull-ups (XIAO, I2C / IO),
  *          baud / IO type / I2C role ..., view, then the view's timestamps / fit), then the common rows (backlight, screen saver, back LEDs,
- *          rotation, corner radius with the calibration frame, boot screen). The wheel moves over
+ *          rotation, corner radius with the calibration frame, boot screen, physical wheel direction). The wheel moves over
  *          the rows (CW = down; the list scrolls, dm_ui_set_top), a click enters the row's value, the
  *          wheel changes it (CW = next / more / on), a click confirms and leaves it, a long press leaves
  *          it too. The common rows apply while the wheel turns; the port rows (and the baud rate) apply on
@@ -35,6 +35,8 @@
 
 #include <stdbool.h>
 #include <stdint.h>
+
+#include "dm_remote.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -88,10 +90,11 @@ typedef enum {
     DM_ROW_BACKLIGHT, /* 5 .. 100 % in steps of 5 */
     DM_ROW_CORNER,    /* the rounded-corner mask's radius, DM_CORNER_MIN .. DM_CORNER_MAX in steps of 2 */
     DM_ROW_BOOT,      /* the page shown after a start: menu / power / port / last */
+    DM_ROW_WHEEL,     /* the physical wheel detents: Normal / Inverted */
 } dm_port_row_t;
-#define DM_ROW_COUNT (DM_ROW_BOOT + 1) /* row kinds; keep DM_ROW_BOOT last (ui.c's label table is checked against it) */
+#define DM_ROW_COUNT (DM_ROW_WHEEL + 1) /* row kinds; keep DM_ROW_WHEEL last (ui.c's label table is checked against it) */
 #define DM_PORT_ROWS_MAX 6 /* the longest list: XIAO, I2C device: port, mode, pull-ups, role, device, view */
-#define DM_SET_COMMON 6 /* the common rows after the port's own: backlight, screen saver, back LEDs, rotation, corner radius, boot screen */
+#define DM_SET_COMMON 7 /* the common rows after the port's own: backlight, screen saver, back LEDs, rotation, corner radius, boot screen, wheel */
 #define DM_BACKLIGHT_STEP 5
 #define DM_CORNER_MIN 2
 #define DM_CORNER_MAX 120
@@ -149,7 +152,8 @@ typedef enum {
     DM_ACT_DISP_LEFT,      /* display view: a wheel detent → Left held (dm_disp_wheel) */
     DM_ACT_DISP_RIGHT,     /* … Right held */
     DM_ACT_DISP_CLICK,     /* display view: a click → the board's action key (Enter + Ctrl) */
-    DM_ACT_PREFS_CHANGED,  /* Settings: a common row changed (backlight, saver_min, back_leds, rotation, corner_r, boot_screen) */
+    DM_ACT_PREFS_CHANGED,  /* Settings: a common row changed (backlight, saver_min, back_leds, rotation, corner_r, boot_screen, wheel_invert) */
+    DM_ACT_VIEW_OPTS_CHANGED, /* Settings: a port row changed the runtime UI options (uart_ts, disp_inside) */
 } dm_ui_act_t;
 
 typedef struct dm_ui {
@@ -186,13 +190,14 @@ typedef struct dm_ui {
     uint8_t backlight; /* % (the Settings row steps by 5) */
     uint8_t corner_r;  /* px, the corner mask's radius (and the calibration frame while its row is edited) */
     uint8_t boot_screen; /* dm_boot_t */
+    bool wheel_invert; /* physical wheel detents inverted, mirrors the persisted setting (INPUT stays literal) */
 } dm_ui_t;
 
 void dm_ui_init(dm_ui_t *ui);
 
 /* The settings rows of the port page for its current mode; returns their number. */
 int dm_ui_port_rows(const dm_ui_t *ui, dm_port_row_t rows[DM_PORT_ROWS_MAX]);
-/* The Settings page's rows: dm_ui_port_rows(), then the six common ones; returns their number. */
+/* The Settings page's rows: dm_ui_port_rows(), then the seven common ones; returns their number. */
 int dm_ui_set_rows(const dm_ui_t *ui, dm_port_row_t rows[DM_SET_ROWS_MAX]);
 /* The first row shown when `sel` of `n` is selected and DM_SET_VISIBLE rows fit: the selection in the
  * middle where it can be, the list never scrolled past its ends. */
@@ -222,6 +227,9 @@ bool dm_ui_power_entry_resets(const dm_ui_t *ui);
 /* Whether a Settings row applies while the wheel turns (the common rows), else on the click that confirms it
  * (the port's own rows: a passing value never drives the pins). */
 bool dm_ui_row_is_common(dm_port_row_t row);
+
+/* The applied UI state for GET_VIEW (dm_remote.h): page, page-specific subview / param and flags. */
+void dm_ui_view_state(const dm_ui_t *ui, dm_view_state_t *v);
 
 /* The Board pins view's arrangement. A rectangle, and the drawing's box that turns with the display's rotation:
  * with the display turned 180 degrees the XIAO is drawn as the Mate stands (USB connector on the right, the top

@@ -3,7 +3,9 @@
 use dm_proto::display::{
     self, ENC_DEFLATE, ENC_RAW, FRAME, HELLO, PALETTE, PIXELS, Rx, RxEvent, Screen,
 };
-use dm_proto::remote::{self, Command, PortInfo, Prefs, SamplerStatus, SessionStats, Status};
+use dm_proto::remote::{
+    self, AutobaudStatus, Command, PortInfo, Prefs, SamplerStatus, SessionStats, Status, ViewInfo,
+};
 use dm_proto::stream::{self, Decoder, FRAME_SIZE, Packer, Sample, Stats};
 use proptest::prelude::*;
 
@@ -324,6 +326,8 @@ proptest! {
         let _ = SamplerStatus::unpack(&raw);
         let _ = PortInfo::unpack(&raw);
         let _ = Prefs::unpack(&raw);
+        let _ = ViewInfo::unpack(&raw);
+        let _ = AutobaudStatus::unpack(&raw);
         let _ = SessionStats::unpack(&raw);
         let _ = remote::stream_session(&raw);
     }

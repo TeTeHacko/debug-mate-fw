@@ -2,7 +2,10 @@
 //! `tests/native/gen_vectors.cpp`): this crate must reach the same outcome on every case, however
 //! the input is cut into reads. `dmctl.py` and `dmdisplay.py` read the same files.
 use dm_proto::display::{self, Rx, RxEvent, Screen};
-use dm_proto::remote::{self, SamplerStatus, Status, UnpackError};
+use dm_proto::remote::{
+    self, AutobaudDiagnostics, AutobaudState, AutobaudStatus, Prefs, SamplerStatus, Status,
+    UnpackError, ViewInfo,
+};
 use dm_proto::stream::{Decoder, Sample};
 use dm_proto::vectors;
 use miniz_oxide::inflate::TINFLStatus;
@@ -143,6 +146,12 @@ fn status_cases() {
                 "{name}"
             );
             assert_eq!(u32::from(s.backlight), bits(&e["backlight"]), "{name}");
+            let want_loopback = match &e["loopback"] {
+                Value::Null => None,
+                Value::Bool(b) => Some(*b),
+                other => panic!("{name}: loopback expectation {other}"),
+            };
+            assert_eq!(s.loopback(), want_loopback, "{name}");
             if raw.len() == remote::STATUS_MIN_SIZE {
                 // firmware before the backlight byte: the 44 B, the backlight reads as 0
                 assert_eq!(s.backlight, 0, "{name}");
@@ -364,4 +373,191 @@ fn key_packets() {
         .unwrap();
         assert_eq!(hex(&out[..n]), k["hex"].as_str().unwrap());
     }
+}
+
+#[test]
+fn view_cases() {
+    let m = manifest();
+    let v = &m["view"];
+    assert_eq!(u(&v["size"]) as usize, remote::VIEW_SIZE);
+    assert_eq!(u(&v["version"]), u64::from(remote::VIEW_VERSION));
+    assert_eq!(v["unsupported"].as_str(), Some("STALL"));
+    for c in v["cases"].as_array().unwrap() {
+        let name = c["name"].as_str().unwrap();
+        let raw = file(c["file"].as_str().unwrap());
+        let e = &c["expect"];
+        let got = ViewInfo::unpack(raw);
+        if e["ok"].as_bool().unwrap() {
+            let v = got.unwrap_or_else(|err| panic!("{name}: {err}"));
+            assert_eq!(
+                [v.page, v.subview, v.param, v.flags],
+                ["page", "subview", "param", "flags"].map(|k| u8::try_from(u(&e[k])).unwrap()),
+                "{name}"
+            );
+            let extended = e["extended"].as_bool().unwrap();
+            let opt = |key: &str| {
+                if e[key].is_null() {
+                    None
+                } else {
+                    Some(u8::try_from(u(&e[key])).unwrap() != 0)
+                }
+            };
+            assert_eq!(v.uart_timestamps, opt("uart_ts"), "{name}");
+            assert_eq!(v.disp_inside, opt("disp_inside"), "{name}");
+            assert_eq!(
+                v.power_view,
+                if extended {
+                    Some(u8::try_from(u(&e["power_view"])).unwrap())
+                } else {
+                    None
+                },
+                "{name}"
+            );
+            assert_eq!(v.pack().as_slice(), raw, "{name}: packs to the file");
+        } else if e["err"] == "length" {
+            assert!(
+                matches!(got, Err(UnpackError::BadLength { .. })),
+                "{name}: {got:?}"
+            );
+        } else {
+            assert!(
+                matches!(got, Err(UnpackError::Version(_))),
+                "{name}: {got:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn prefs_cases() {
+    let m = manifest();
+    let p = &m["prefs"];
+    assert_eq!(u(&p["size"]) as usize, remote::PREFS_SIZE);
+    for c in p["cases"].as_array().unwrap() {
+        let name = c["name"].as_str().unwrap();
+        let raw = file(c["file"].as_str().unwrap());
+        let e = &c["expect"];
+        let got = Prefs::unpack(raw);
+        if e["ok"].as_bool().unwrap() {
+            let v = got.unwrap_or_else(|err| panic!("{name}: {err}"));
+            assert_eq!(
+                (
+                    v.saver_minutes,
+                    v.back_leds,
+                    v.dimmed,
+                    v.rotation,
+                    v.boot_screen
+                ),
+                (
+                    u8::try_from(u(&e["saver_minutes"])).unwrap(),
+                    u(&e["back_leds"]) != 0,
+                    u(&e["dimmed"]) != 0,
+                    u8::try_from(u(&e["rotation"])).unwrap(),
+                    u8::try_from(u(&e["boot_screen"])).unwrap(),
+                ),
+                "{name}"
+            );
+            let want_wheel = if e["wheel_inverted"].is_null() {
+                None
+            } else {
+                Some(u(&e["wheel_inverted"]) != 0)
+            };
+            assert_eq!(v.wheel_inverted, want_wheel, "{name}");
+            let want_opt = |key: &str| {
+                if e[key].is_null() {
+                    None
+                } else {
+                    Some(u(&e[key]) != 0)
+                }
+            };
+            assert_eq!(v.uart_timestamps, want_opt("uart_ts"), "{name}");
+            assert_eq!(v.disp_inside, want_opt("disp_inside"), "{name}");
+        } else {
+            assert!(
+                matches!(got, Err(UnpackError::BadLength { .. })),
+                "{name}: {got:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn autobaud_cases() {
+    use remote::Command;
+
+    let m = manifest();
+    let a = &m["autobaud"];
+    assert_eq!(u(&a["size"]) as usize, remote::AUTOBAUD_SIZE);
+    assert_eq!(u(&a["min_size"]) as usize, remote::AUTOBAUD_MIN_SIZE);
+    for start in [false, true] {
+        let command = Command::Autobaud { start };
+        let spec = command.spec().unwrap();
+        assert_eq!(
+            (
+                spec.request_type,
+                spec.request,
+                spec.value,
+                spec.index,
+                spec.length
+            ),
+            (
+                0xC0,
+                remote::req::AUTOBAUD,
+                u16::from(start),
+                0,
+                remote::AUTOBAUD_SIZE as u16
+            )
+        );
+        assert!(spec.data.is_empty());
+    }
+    let command = Command::Autobaud { start: false };
+    let spec = command.spec().unwrap();
+    for c in a["cases"].as_array().unwrap() {
+        let name = c["name"].as_str().unwrap();
+        let raw = file(c["file"].as_str().unwrap());
+        let e = &c["expect"];
+        // The firmware returns at most the host's wLength, including for a short legacy reply.
+        let got = AutobaudStatus::unpack(&raw[..raw.len().min(usize::from(spec.length))]);
+        if e["ok"].as_bool().unwrap() {
+            let v = got.unwrap_or_else(|err| panic!("{name}: {err}"));
+            assert_eq!(
+                v.state,
+                AutobaudState::from_raw(u8::try_from(u(&e["state"])).unwrap()),
+                "{name}"
+            );
+            assert_eq!(v.measured_baud, bits(&e["measured"]), "{name}");
+            if e.get("diagnostics").and_then(Value::as_bool) == Some(false) {
+                assert!(v.diagnostics.is_none(), "{name}");
+                assert_eq!(&v.pack()[..raw.len()], raw, "{name}: prefix matches");
+            } else {
+                assert_eq!(
+                    v.diagnostics,
+                    Some(AutobaudDiagnostics {
+                        shortest_pulse_25ns: bits(&e["shortest_pulse"]),
+                        bit_time_16x25ns: bits(&e["bit_time"]),
+                        pulses: bits(&e["pulses"]),
+                    }),
+                    "{name}"
+                );
+                assert_eq!(v.pack().as_slice(), raw, "{name}: packs to the file");
+            }
+        } else {
+            assert!(
+                matches!(got, Err(UnpackError::BadLength { .. })),
+                "{name}: {got:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn baud_presets_match_manifest() {
+    let m = manifest();
+    let presets: Vec<u32> = m["baud_presets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| u32::try_from(u(v)).unwrap())
+        .collect();
+    assert_eq!(presets, remote::BAUD_PRESETS);
 }

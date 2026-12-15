@@ -13,6 +13,7 @@ use dm_core::bridge::Activity;
 use dm_core::dark::Dark;
 use dm_core::leds::{View, back_frame};
 use dm_core::power::{Hold, Readout};
+use dm_core::remote::ViewInfo;
 use dm_core::saver::ScreenSaver;
 use dm_core::target::FixedStr;
 use dm_core::targetprobe::{Info, State};
@@ -91,6 +92,7 @@ pub fn persisted(s: &mut dm_core::settings::Settings) {
     s.rotation = ROTATION.load(Ordering::Relaxed);
     s.boot_screen = BOOT_SCREEN.load(Ordering::Relaxed);
     s.last_page = LAST_PAGE.load(Ordering::Relaxed);
+    s.wheel_invert = WHEEL_INVERT.load(Ordering::Relaxed);
     s.corner_r = CORNER
         .load(Ordering::Relaxed)
         .clamp(1, i32::from(dm_core::settings::CORNER_R_MAX)) as u8;
@@ -185,6 +187,30 @@ static BOOT_SCREEN: AtomicU8 = AtomicU8::new(0);
 /// The page shown last (`Ui::page_code`); only followed while the boot screen is "last", so
 /// navigating costs no flash writes otherwise (persisted).
 static LAST_PAGE: AtomicU8 = AtomicU8::new(0);
+/// Physical wheel detents inverted (persisted); false = the current direction.
+static WHEEL_INVERT: AtomicBool = AtomicBool::new(false);
+/// UART monitor timestamps (runtime UI option, `PREFS`; not persisted).
+static UART_TS: AtomicBool = AtomicBool::new(false);
+/// Display view fits inside the rounded corners (runtime UI option, `PREFS`; not persisted).
+static DISP_INSIDE: AtomicBool = AtomicBool::new(false);
+/// The UI task's applied view (`GET_VIEW`), published for the USB task.
+static VIEW_INFO: Mutex<CriticalSectionRawMutex, Cell<ViewInfo>> =
+    Mutex::new(Cell::new(ViewInfo::new()));
+
+/// The physical wheel inversion setting (`false` = the current direction).
+pub fn wheel_inverted() -> bool {
+    WHEEL_INVERT.load(Ordering::Relaxed)
+}
+
+/// Sets the stored physical wheel inversion before the tasks start.
+pub fn set_wheel_inverted(inverted: bool) {
+    WHEEL_INVERT.store(inverted, Ordering::Relaxed);
+}
+
+/// The applied UI view (`GET_VIEW`): the state published by the UI task.
+pub fn view_info() -> ViewInfo {
+    VIEW_INFO.lock(Cell::get)
+}
 
 /// A local input event (wheel, click, long press): no dark Mate nobody can explain, and it
 /// restarts the screen saver's idle timer. Returns true when the input only woke a dimmed screen
@@ -206,9 +232,12 @@ pub fn local_input() -> bool {
 
 /// `PREFS`: sets the screen saver minutes (low byte) and the back LEDs (high byte) from
 /// `w_value`, keeping what is 0xFF or invalid (0xFFFF only queries); `w_index` bit 0 wakes the
-/// screen, bits 8..9 set the rotation (0 keep, 1 = 0°, 2 = 180°). Returns "saver minutes, back
-/// LEDs, dimmed, rotation" in effect.
-pub fn request_prefs(w_value: u16, w_index: u16) -> [u8; 5] {
+/// screen, bits 1..2 set the physical wheel direction (0 keep, 1 = normal, 2 = inverted), bits
+/// 4..5 set UART timestamps (0 keep, 1 off, 2 on), bits 6..7 set display fit inside the corners
+/// (0 keep, 1 fill, 2 inside), bits 8..9 set the rotation (0 keep, 1 = 0°, 2 = 180°), bits
+/// 12..14 the boot screen. Returns 8 bytes: saver minutes, back LEDs, dimmed, rotation, boot
+/// screen, wheel inverted, UART timestamps, display fit inside.
+pub fn request_prefs(w_value: u16, w_index: u16) -> [u8; 8] {
     BOOT_SCREEN.store(
         dm_core::saver::prefs_boot(w_index, BOOT_SCREEN.load(Ordering::Relaxed)),
         Ordering::Relaxed,
@@ -217,6 +246,18 @@ pub fn request_prefs(w_value: u16, w_index: u16) -> [u8; 5] {
         dm_core::saver::prefs_rotation(w_index, ROTATION.load(Ordering::Relaxed)),
         Ordering::Relaxed,
     );
+    let wheel = dm_core::saver::prefs_wheel_invert(w_index, WHEEL_INVERT.load(Ordering::Relaxed));
+    WHEEL_INVERT.store(wheel, Ordering::Relaxed);
+    // Store only the options this request targets: a concurrent local edit applies its own option
+    // only, so the other one must not be rewritten from a stale snapshot.
+    if let Some(ts) = dm_core::remote::prefs_uart_ts(w_index) {
+        UART_TS.store(ts, Ordering::Relaxed);
+    }
+    if let Some(fit) = dm_core::remote::prefs_disp_inside(w_index) {
+        DISP_INSIDE.store(fit, Ordering::Relaxed);
+    }
+    let ts = UART_TS.load(Ordering::Relaxed);
+    let fit = DISP_INSIDE.load(Ordering::Relaxed);
     let now = Instant::now().as_millis();
     let out = SAVER.lock(|c| {
         let mut s = c.get();
@@ -235,6 +276,9 @@ pub fn request_prefs(w_value: u16, w_index: u16) -> [u8; 5] {
             u8::from(s.dimmed()),
             ROTATION.load(Ordering::Relaxed),
             BOOT_SCREEN.load(Ordering::Relaxed),
+            u8::from(wheel),
+            u8::from(ts),
+            u8::from(fit),
         ]
     });
     WAKE.signal(());
@@ -389,6 +433,11 @@ const LA_AUTO_MS: u64 = 20;
 const LA_HOLD_MS: u64 = 1000;
 
 impl Runner {
+    /// Publishes the applied UI state for `GET_VIEW`.
+    fn publish_view(&self) {
+        VIEW_INFO.lock(|c| c.set(self.ui.view_info()));
+    }
+
     fn apply(&mut self, act: Act) {
         match act {
             Act::BaudChanged => bridge::set_baud(dm_core::leds::BAUD_RATES[self.ui.baud_idx]),
@@ -412,10 +461,22 @@ impl Runner {
                 BACK_LEDS.store(self.ui.back_leds, Ordering::Relaxed);
                 ROTATION.store(self.ui.rotation, Ordering::Relaxed);
                 BOOT_SCREEN.store(self.ui.boot_screen, Ordering::Relaxed);
+                WHEEL_INVERT.store(self.ui.wheel_invert, Ordering::Relaxed);
                 CORNER.store(i32::from(self.ui.corner_r), Ordering::Relaxed);
                 // the same persisted value as `dmctl backlight`
                 self.display.set_brightness(self.ui.backlight);
                 BACKLIGHT.store(i32::from(self.display.brightness()), Ordering::Relaxed);
+            }
+            Act::ViewOptsChanged => {
+                // Only the option(s) the confirmed edit changed; a host PREFS write to the other
+                // one meanwhile stays in its atomic.
+                let (ts, fit) = self.ui.take_view_opts_changed();
+                if ts {
+                    UART_TS.store(self.ui.uart_ts, Ordering::Relaxed);
+                }
+                if fit {
+                    DISP_INSIDE.store(self.ui.disp_inside, Ordering::Relaxed);
+                }
             }
             Act::IoOut => port::io_out(self.ui.io_out),
             Act::PowerReset => power::reset_stats(),
@@ -614,6 +675,9 @@ impl Runner {
         self.ui.back_leds = BACK_LEDS.load(Ordering::Relaxed);
         self.ui.rotation = ROTATION.load(Ordering::Relaxed);
         self.ui.boot_screen = BOOT_SCREEN.load(Ordering::Relaxed);
+        self.ui.wheel_invert = WHEEL_INVERT.load(Ordering::Relaxed);
+        self.ui.uart_ts = UART_TS.load(Ordering::Relaxed);
+        self.ui.disp_inside = DISP_INSIDE.load(Ordering::Relaxed);
         self.ui.backlight = BACKLIGHT.load(Ordering::Relaxed).clamp(0, 100) as u8;
         self.ui.corner_r = CORNER
             .load(Ordering::Relaxed)
@@ -906,6 +970,9 @@ fn apply_stored(stored: &dm_core::settings::Settings) {
     ROTATION.store(stored.rotation, Ordering::Relaxed);
     BOOT_SCREEN.store(stored.boot_screen, Ordering::Relaxed);
     LAST_PAGE.store(stored.last_page, Ordering::Relaxed);
+    WHEEL_INVERT.store(stored.wheel_invert, Ordering::Relaxed);
+    UART_TS.store(false, Ordering::Relaxed); // runtime UI options, not saved
+    DISP_INSIDE.store(false, Ordering::Relaxed);
     SAVER.lock(|c| {
         c.set(ScreenSaver::new(
             stored.saver_min,
@@ -942,6 +1009,7 @@ pub async fn task(
     model.version = FixedStr::from_bytes(version.as_bytes());
     let mut ui = Ui::new();
     ui.power_view = usize::from(stored.power_view);
+    ui.wheel_invert = stored.wheel_invert;
     let mut r = Runner {
         ui,
         model,
@@ -994,6 +1062,7 @@ pub async fn task(
     {
         power::reset_stats();
     }
+    r.publish_view();
 
     loop {
         let live = r.ui.page == Page::Port && r.ui.port_live;
@@ -1025,9 +1094,11 @@ pub async fn task(
                 r.apply(act);
                 Runner::act_async(act).await;
             }
+            r.publish_view();
         }
         r.remote_requests();
         r.sync();
+        r.publish_view();
         crate::dispview::set_active(dm_ui::pages::port::display_view(&r.ui));
         crate::dispview::tick().await;
         let now_ms = Instant::now().as_millis();

@@ -749,13 +749,14 @@ fn settings_page_common_rows() {
     assert_eq!(frame_at(&edit, k), accent, "accent border");
     assert!(count(&edit, accent, band) > 300 + 100, "border and value");
     // every common row's value shows: changing it changes the picture of the page showing the row
-    let rows: [(usize, Change); 6] = [
+    let rows: [(usize, Change); 7] = [
         (0, &|u| u.backlight = 50),
         (1, &|u| u.saver_min = 0),
         (2, &|u| u.back_leds = false),
         (3, &|u| u.rotation = 1),
         (4, &|u| u.corner_r = 100),
         (5, &|u| u.boot_screen = 3),
+        (6, &|u| u.wheel_invert = true),
     ];
     for (row, f) in rows {
         let row = c + row;
@@ -820,8 +821,8 @@ fn settings_page_scrolls() {
     let m = model();
     let top = render_px(&settings_ui(0, 0, false), &m);
     common::write_png(&out_dir().join("settings-top.png"), &top, WIDTH, HEIGHT);
-    // UART grove list (11 rows): the last row (view) selected → rows 8, 9, 10 are shown
-    let end_ui = settings_ui(10, 8, false);
+    // UART grove list (12 rows): the last row (wheel) selected → rows 9, 10, 11 are shown
+    let end_ui = settings_ui(11, 9, false);
     let end = render_px(&end_ui, &m);
     common::write_png(
         &out_dir().join("settings-scrolled.png"),
@@ -839,7 +840,7 @@ fn settings_page_scrolls() {
     assert!(band(&top, 200, 240) == band(&end, 200, 240), "hint stays");
     assert!(band(&top, 56, 196) != band(&end, 56, 196), "rows moved");
     // a state without a scroll position still shows the selected row
-    let lazy = render_px(&settings_ui(10, 0, false), &m);
+    let lazy = render_px(&settings_ui(11, 0, false), &m);
     assert!(lazy == end);
     // the rows (not the title, not the hint) sit inside the visible area: the corner mask does
     // not touch them
@@ -1355,7 +1356,16 @@ fn settings_version_line() {
 fn settings_selected_row_in_the_middle() {
     let m = model();
     // a long list: from the second row on the selected row is the middle one, down to the end
-    for (sel, want_slot) in [(0, 0), (1, 1), (2, 1), (5, 1), (8, 1), (9, 1), (10, 2)] {
+    for (sel, want_slot) in [
+        (0, 0),
+        (1, 1),
+        (2, 1),
+        (5, 1),
+        (8, 1),
+        (9, 1),
+        (10, 1),
+        (11, 2),
+    ] {
         let px = render_px(&settings_ui(sel, 0, false), &m);
         assert_eq!(
             frame_at(&px, want_slot),

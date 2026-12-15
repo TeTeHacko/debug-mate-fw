@@ -52,7 +52,7 @@ HELP = (
     "port: /mode uart|i2c|io  /role master|sniff|device  /emu KIND [values]  /pullups on|off  "
     "/io levels|dht|ultrasonic|output  /out 0|1\n"
     "board: /board  /pins   logic: /la [edge|start|now] (a VCD + I2C in the log)\n"
-    "device: /backlight 5-100  /comp raw|stock  /diag   /help\n"
+    "device: /backlight 5-100  /comp raw|stock  /wheel normal|inverted  /loopback on|off  /diag   /help\n"
     "anything else goes to the target"
 )
 
@@ -418,6 +418,41 @@ class DmTui(App):
             self.device_action(
                 lambda d: d.ctrl_transfer(dmctl.REQ_IN, dmctl.BACKLIGHT, pct, 0, 1)
             )
+        elif cmd == "wheel" and args and args[0] in ("normal", "inverted"):
+            inverted = args[0] == "inverted"
+
+            def set_wheel(d: Any) -> None:
+                if "wheel_inverted" not in dmctl.prefs_status(d):
+                    raise ValueError("this firmware has no physical wheel setting")
+                dmctl.prefs(d, wheel_inverted=inverted)
+
+            self.device_action(set_wheel)
+            self.notify(f"physical wheel: {args[0]}")
+        elif cmd == "loopback" and (not args or args[0] in ("on", "off")):
+            if args:
+                on = args[0] == "on"
+                self.device_action(
+                    lambda d: d.ctrl_transfer(dmctl.REQ_OUT, dmctl.LOOPBACK, int(on), 0)
+                )
+                self.notify(f"loopback: {args[0]}")
+            else:
+
+                def read_loopback(d: Any) -> str:
+                    raw = bytes(
+                        d.ctrl_transfer(dmctl.REQ_IN, dmctl.GET_STATUS, 0, 0, 64)
+                    )
+                    state = dmctl.status_loopback(dmctl.parse_status(raw)["flags"])
+                    if state is None:
+                        raise ValueError(
+                            "this firmware cannot report the loopback state"
+                        )
+                    return "on" if state else "off"
+
+                try:
+                    state = self.call_dev(read_loopback)
+                    self.notify(f"loopback: {state}")
+                except dmctl.LINK_ERRORS as e:
+                    self.notify(f"failed: {e}", severity="error")
         elif cmd == "comp" and args and args[0] in ("raw", "stock"):
             raw = int(args[0] == "raw")
             self.device_action(

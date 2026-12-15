@@ -123,6 +123,12 @@ fn the_c_firmwares_display_and_saver_keys() {
     let s = Settings::from_c_nvs(&nvs).expect("settings found");
     assert_eq!((s.saver_min, s.back_leds, s.rotation), (30, false, 1));
     assert_eq!((s.boot_screen, s.last_page), (3, 2));
+    assert!(
+        !s.wheel_invert,
+        "an old NVS without winv keeps the current direction"
+    );
+    let inverted = page(1, &[(ns, W), (key("rot", 1), W), (key("winv", 1), W)]);
+    assert!(Settings::from_c_nvs(&inverted).expect("found").wheel_invert);
     let only_rot = page(1, &[(ns, W), (key("rot", 1), W)]);
     let s = Settings::from_c_nvs(&only_rot).expect("a lone key is enough");
     assert_eq!(s.rotation, 1);

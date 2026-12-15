@@ -292,6 +292,16 @@ pub fn set_loopback(on: bool) {
     while uart.id().read().reg_update().bit_is_set() {}
 }
 
+/// The actual UART loopback state (reads the register `set_loopback` toggles; reported in
+/// `GET_STATUS` flags when known).
+pub fn loopback() -> bool {
+    esp_hal::peripherals::UART1::regs()
+        .conf0()
+        .read()
+        .loopback()
+        .bit()
+}
+
 /// Starts an auto-baud measurement unless one runs (`AUTOBAUD` wValue 1).
 pub fn autobaud_start() {
     if AB_STATE.load(Ordering::Relaxed) != AbState::Running as u8 {

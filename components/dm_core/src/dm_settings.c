@@ -7,7 +7,7 @@ void dm_settings_defaults(dm_settings_t *s)
 {
     *s = (dm_settings_t){.grove = true, .baud = 9600, .power_view = 0, .backlight = DM_BACKLIGHT_MAX,
                            .saver_min = DM_SAVER_DEFAULT_MIN, .back_leds = true, .rotation = 0,
-                           .boot_screen = 0, .last_page = 0};
+                           .boot_screen = 0, .last_page = 0, .wheel_invert = false};
 }
 
 bool dm_settings_sanitize(dm_settings_t *s)
@@ -75,7 +75,7 @@ bool dm_settings_equal(const dm_settings_t *a, const dm_settings_t *b)
     return a->grove == b->grove && a->baud == b->baud && a->power_view == b->power_view &&
            a->backlight == b->backlight && a->port_mode == b->port_mode && a->i2c_role == b->i2c_role &&
            a->pullups == b->pullups && a->saver_min == b->saver_min && a->back_leds == b->back_leds && a->rotation == b->rotation &&
-           a->boot_screen == b->boot_screen && a->last_page == b->last_page;
+           a->boot_screen == b->boot_screen && a->last_page == b->last_page && a->wheel_invert == b->wheel_invert;
 }
 
 void dm_settings_saver_init(dm_settings_saver_t *sv, const dm_settings_t *loaded)

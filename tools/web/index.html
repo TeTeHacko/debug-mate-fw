@@ -104,6 +104,13 @@ input[type=range]{accent-color:var(--power);flex:1;min-width:120px}
       <select id="rotation" title="turn the display 180 degrees (in the controller; the screenshot stays as it is)"><option value="0">0°</option><option value="180">180°</option></select></div>
     <div class="row"><label for="boot">Boot screen</label>
       <select id="boot" title="the page the Mate shows after a start; last = the page it was on"><option value="menu">Menu</option><option value="power">Power</option><option value="port">Port</option><option value="last">Last</option></select></div>
+    <div class="row"><label for="wheel">Wheel</label>
+      <select id="wheel" title="physical wheel direction on the Mate (Normal = the existing direction; remote wheel commands stay literal)"><option value="normal">Normal</option><option value="inverted">Inverted</option></select></div>
+    <div class="row"><label for="matets">Mate timestamps</label>
+      <select id="matets" title="UART log timestamps on the Mate's own screen (runtime, not saved)"><option value="off">off</option><option value="on">on</option></select></div>
+    <div class="row"><label for="dispfit">Display fit</label>
+      <select id="dispfit" title="display view on the Mate: fill the screen or fit inside the rounded corners (runtime, not saved)"><option value="fill">fill</option><option value="inside">inside</option></select></div>
+    <div class="row"><label for="corner">Corner radius</label><input type="number" id="corner" min="2" max="120" step="2" title="the rounded-corner mask radius in px (saved)"><span class="dim">px</span></div>
     <div class="row"><label>Current conversion</label>
       <button data-c="stock">stock compensation</button><button data-c="raw">raw INA228</button></div>
     <div class="row"><label>Firmware</label><span id="fwv">…</span><button id="fwup" hidden></button><button id="fwcheck" title="ask GitHub for the latest release">Check</button></div>
@@ -414,6 +421,13 @@ function renderStatus(s) {
     if (document.activeElement !== $("rotation") && s.rotation !== undefined) $("rotation").value = String(s.rotation);
     $("dimmed").hidden = !s.dimmed;
   }
+  $("wheel").closest(".row").hidden = s.wheel_inverted === undefined; /* an older firmware */
+  if (document.activeElement !== $("wheel") && s.wheel_inverted !== undefined) $("wheel").value = s.wheel_inverted ? "inverted" : "normal";
+  $("matets").closest(".row").hidden = s.uart_ts === undefined;
+  if (document.activeElement !== $("matets") && s.uart_ts !== undefined) $("matets").value = s.uart_ts ? "on" : "off";
+  $("dispfit").closest(".row").hidden = s.disp_inside === undefined;
+  if (document.activeElement !== $("dispfit") && s.disp_inside !== undefined) $("dispfit").value = s.disp_inside ? "inside" : "fill";
+  if (document.activeElement !== $("corner")) $("corner").value = s.corner_r;
   document.querySelectorAll("button[data-c]").forEach(e => e.classList.toggle("sel", (e.dataset.c === "raw") === s.raw));
   $("dev").textContent = `served over USB by dmctl web · free internal RAM ${Math.round(s.heap_internal / 1024)} KB · last reset: ${s.last_reset}${s.coredump === "ok" || s.coredump === "corrupt" ? " · a crash core dump is stored: dmctl coredump" : ""}`;
 }
@@ -827,6 +841,10 @@ $("saver").onchange = e => set({saver: e.target.value});
 $("backleds").onchange = e => set({backleds: e.target.checked ? 1 : 0});
 $("boot").onchange = e => set({boot: e.target.value});
 $("rotation").onchange = e => set({rotation: e.target.value});
+$("wheel").onchange = e => set({wheel: e.target.value});
+$("matets").onchange = e => set({timestamps: e.target.value});
+$("dispfit").onchange = e => set({fit: e.target.value});
+$("corner").onchange = e => set({corner: e.target.value});
 $("wake").onclick = () => set({wake: 1});
 $("tbs").replaceChildren(...TBS.map(([t, k]) => {
   const b = Object.assign(document.createElement("button"), {textContent: t});

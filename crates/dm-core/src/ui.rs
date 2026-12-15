@@ -8,12 +8,16 @@
 //! | page | behaviour |
 //! |---|---|
 //! | `Menu` | wheel: Port → Power → Board (wraps), click: enter; long press: the settings (on row 0; their long press returns to the menu) |
-//! | `Port` | the bridge pins (XIAO D6/D7 or Grove) in a mode: UART, I²C or IO. Live view: UART monitor (wheel scrolls the history, CCW = older) / I²C devices / IO values (IO output: the wheel sets pin 1, CW = high, CCW = low); click: the settings, long: menu. Settings: one list, [`Ui::settings_rows`] ([`Ui::port_rows`] first: the port, its mode and the mode's properties; then the six common rows: backlight, screen saver, back LEDs, rotation, corner radius, boot screen; the list is finite); wheel moves over the rows, click enters a row's value, the wheel changes it (CW = next / more / on). The common rows apply at once; a port row applies on the click that confirms it (a passing value never drives the pins) and a long press cancels it; baud is edited the same way (the back LEDs show its cursor). A long press on the list: back to where the settings were opened from, the live view (click) or the menu (long press in the menu); a remote view request always returns to the live view |
+//! | `Port` | the bridge pins (XIAO D6/D7 or Grove) in a mode: UART, I²C or IO. Live view: UART monitor (wheel scrolls the history, CCW = older) / I²C devices / IO values (IO output: the wheel sets pin 1, CW = high, CCW = low); click: the settings, long: menu. Settings: one list, [`Ui::settings_rows`] ([`Ui::port_rows`] first: the port, its mode and the mode's properties; then the seven common rows: backlight, screen saver, back LEDs, rotation, corner radius, boot screen, physical wheel direction; the list is finite); wheel moves over the rows, click enters a row's value, the wheel changes it (CW = next / more / on). The common rows apply at once; a port row applies on the click that confirms it (a passing value never drives the pins) and a long press cancels it; baud is edited the same way (the back LEDs show its cursor). A long press on the list: back to where the settings were opened from, the live view (click) or the menu (long press in the menu); a remote view request always returns to the live view |
 //! | `Power` | wheel: view 0..3 (it releases a hold), click: the view's action, long: menu. U/I/P and low power: click = HOLD, the shown values freeze (a copy; sampling, statistics and the stream go on), a second click releases; statistics: click = a measured window: it runs from entering the page (RUN), a click stops it and freezes time, average, maximum, Ah and Wh (STOP), the next click starts a new one (the statistics are reset); graph: click = time base. Entering the page starts a new window and leaving resets it — unless a stopped window is on screen, which stays until the next click (or `dmctl reset-stats`) |
 //! | `Board` | wheel: summary ↔ pins (nRF52840 over SWD); click: probe again / read the pins again; long: menu |
 
 use crate::i2cemu::EMU_KINDS;
 use crate::leds::BAUD_COUNT;
+use crate::remote::{
+    VIEW_FLAG_PORT_LIVE, VIEW_FLAG_POWER_HOLD, VIEW_FLAG_SETTINGS_EDITING, VIEW_FLAG_STATS_STOPPED,
+    VIEW_PAGE_BOARD, VIEW_PAGE_MENU, VIEW_PAGE_PORT, VIEW_PAGE_POWER, ViewInfo,
+};
 
 /// Power page views (`DM_POWER_VIEWS`).
 pub const POWER_VIEWS: usize = 4;
@@ -30,7 +34,7 @@ pub const BOARD_VIEW_PINS: usize = 1;
 /// Menu items (`DM_MENU_ITEMS`).
 pub const MENU_ITEMS: usize = 3;
 /// The common rows at the end of the settings list ([`SettingsRow`]).
-pub const COMMON_ROWS: usize = 6;
+pub const COMMON_ROWS: usize = 7;
 /// Most rows the settings list has: the port's and the common ones.
 pub const SETTINGS_ROWS_MAX: usize = COMMON_ROWS + PORT_ROWS_MAX;
 /// Rows of the settings list visible at once; the list scrolls ([`scroll_top`]).
@@ -104,6 +108,8 @@ pub enum SettingsRow {
     Corner,
     /// What the Mate shows after the splash (menu / power / port / last page).
     Boot,
+    /// The physical wheel detents (Normal / Inverted).
+    Wheel,
 }
 
 impl SettingsRow {
@@ -115,6 +121,7 @@ impl SettingsRow {
         Self::Rotation,
         Self::Corner,
         Self::Boot,
+        Self::Wheel,
     ];
 }
 
@@ -297,8 +304,10 @@ pub enum Act {
     BaudChanged,
     /// New `grove` / `port_mode` / `io_type` / `i2c_role` (a confirmed edit): apply them.
     PortChanged,
-    /// New `saver_min` / `back_leds` / `rotation`: apply and persist them.
+    /// New `saver_min` / `back_leds` / `rotation` / `wheel_invert`: apply and persist them.
     SettingsChanged,
+    /// New runtime UI options `uart_ts` / `disp_inside` (local Port rows, applied on confirm).
+    ViewOptsChanged,
     /// Start a new statistics window: reset the measurement statistics (and run them).
     PowerReset,
     /// Stop the statistics window: freeze its time, average, maximum, charge and energy.
@@ -461,8 +470,16 @@ pub struct Ui {
     pub io_out: bool,
     /// Monitor: lines back from the newest (0 = follow); the renderer clamps it.
     pub uart_scroll: i32,
-    /// Monitor: show timestamps.
+    /// Monitor: show timestamps (applied state; the draft is `uart_ts_draft`).
     pub uart_ts: bool,
+    /// The `Time` row's draft while it is edited; [`Ui::uart_ts`] stays the applied state (what
+    /// `GET_VIEW` and the host see).
+    pub uart_ts_draft: bool,
+    /// The `Fit` row's draft while it is edited; [`Ui::disp_inside`] stays the applied state.
+    pub disp_inside_draft: bool,
+    /// Which runtime UI options the last confirmed edit changed: bit 0 `uart_ts`, bit 1
+    /// `disp_inside`; consumed by [`Ui::take_view_opts_changed`].
+    pub view_opts_changed: u8,
     /// False = XIAO, true = Grove.
     pub grove: bool,
     /// XIAO in I²C / IO: the Mate's internal pull-ups on D6 / D7.
@@ -494,6 +511,8 @@ pub struct Ui {
     pub corner_r: u8,
     /// What the Mate shows after the splash: 0 menu, 1 power, 2 port, 3 the last page.
     pub boot_screen: u8,
+    /// Physical wheel detents inverted (`false` = Normal, the current direction).
+    pub wheel_invert: bool,
 }
 
 /// The port state a settings edit works on: what a port row's wheel changes before the click
@@ -542,6 +561,9 @@ impl Ui {
             io_out: true, // default Grove (stock: XIAO; a target XIAO often uses D6/D7 for I2C)
             uart_scroll: 0,
             uart_ts: false,
+            uart_ts_draft: false,
+            disp_inside_draft: false,
+            view_opts_changed: 0,
             grove: true,
             pullups: false,
             baud_idx: 1, // 9600 like stock
@@ -557,6 +579,7 @@ impl Ui {
             backlight: crate::settings::BACKLIGHT_MAX,
             corner_r: crate::settings::CORNER_R_DEFAULT,
             boot_screen: 0,
+            wheel_invert: false,
         }
     }
 
@@ -640,6 +663,36 @@ impl Ui {
     #[must_use]
     pub fn editing_port(&self) -> bool {
         self.row_edit && matches!(self.selected_row(), Some(Row::Port(_)))
+    }
+
+    /// The UART timestamps value as its settings row shows it: the draft while the `Time` row
+    /// is edited, else the applied state ([`Ui::uart_ts`]).
+    #[must_use]
+    pub fn uart_ts_shown(&self) -> bool {
+        if self.row_edit && self.selected_row() == Some(Row::Port(PortRow::Time)) {
+            self.uart_ts_draft
+        } else {
+            self.uart_ts
+        }
+    }
+
+    /// The display fit value as its settings row shows it: the draft while the `Fit` row is
+    /// edited, else the applied state ([`Ui::disp_inside`]).
+    #[must_use]
+    pub fn disp_inside_shown(&self) -> bool {
+        if self.row_edit && self.selected_row() == Some(Row::Port(PortRow::DispFit)) {
+            self.disp_inside_draft
+        } else {
+            self.disp_inside
+        }
+    }
+
+    /// The runtime UI options changed by the last confirmed edit: `(uart_ts, disp_inside)`.
+    /// Clears the record; the firmware applies only the changed option(s), so a concurrent host
+    /// `PREFS` write to the other one is not overwritten.
+    pub fn take_view_opts_changed(&mut self) -> (bool, bool) {
+        let bits = core::mem::replace(&mut self.view_opts_changed, 0);
+        (bits & 1 != 0, bits & 2 != 0)
     }
 
     /// The corner radius row's value is being edited: the firmware shows the calibration frame.
@@ -730,6 +783,60 @@ impl Ui {
                 PortMode::Io => "values",
             },
         }
+    }
+
+    /// The applied UI state for `GET_VIEW` (the same fields as the C `dm_ui_view_state()`):
+    /// page, page-specific subview / param and flags.
+    #[must_use]
+    pub fn view_info(&self) -> ViewInfo {
+        let mut v = ViewInfo::new();
+        v.uart_timestamps = Some(self.uart_ts);
+        v.disp_inside = Some(self.disp_inside);
+        v.power_view = Some(self.power_view as u8);
+        match self.page {
+            Page::Menu => {
+                v.page = VIEW_PAGE_MENU;
+                v.subview = self.menu_sel as u8;
+            }
+            Page::Port => {
+                v.page = VIEW_PAGE_PORT;
+                if self.port_live {
+                    v.flags |= VIEW_FLAG_PORT_LIVE;
+                    v.subview = self.port_view as u8;
+                    v.param = if self.port_view == PortView::Logic {
+                        self.la_zoom as u8
+                    } else {
+                        0
+                    };
+                } else {
+                    let (_, n) = self.settings_rows();
+                    let sel = usize::try_from(self.port_sel)
+                        .ok()
+                        .filter(|&i| i < n)
+                        .unwrap_or(0);
+                    v.subview = sel as u8;
+                    if self.row_edit {
+                        v.flags |= VIEW_FLAG_SETTINGS_EDITING;
+                    }
+                }
+            }
+            Page::Power => {
+                v.page = VIEW_PAGE_POWER;
+                v.subview = self.power_view as u8;
+                v.param = self.chart_tb as u8;
+                if self.power_hold {
+                    v.flags |= VIEW_FLAG_POWER_HOLD;
+                }
+                if self.stats_stopped {
+                    v.flags |= VIEW_FLAG_STATS_STOPPED;
+                }
+            }
+            Page::Board => {
+                v.page = VIEW_PAGE_BOARD;
+                v.subview = self.board_view as u8;
+            }
+        }
+        v
     }
 
     /// Handles one event; returns what the surroundings have to do. Port of `dm_ui_handle()`.
@@ -848,6 +955,8 @@ impl Ui {
                     if let Row::Port(_) = rows[sel] {
                         self.edit_orig = Some(self.port_cfg());
                         self.baud_cursor = self.baud_idx;
+                        self.uart_ts_draft = self.uart_ts;
+                        self.disp_inside_draft = self.disp_inside;
                     }
                 }
                 Ev::Long => {
@@ -916,8 +1025,8 @@ impl Ui {
         self.i2c_role = c.i2c_role;
         self.i2c_emu = c.i2c_emu;
         self.port_view = c.port_view;
-        self.uart_ts = c.uart_ts;
-        self.disp_inside = c.disp_inside;
+        // `uart_ts` / `disp_inside` are applied state, never edited in place (their drafts are
+        // separate), so a cancel keeps whatever the host synced meanwhile.
         self.io_out = c.io_out;
     }
 
@@ -933,6 +1042,26 @@ impl Ui {
             return Act::None;
         }
         let Some(o) = orig else { return Act::None };
+        self.view_opts_changed = 0;
+        // The runtime UI options apply only from their own row's draft; the applied fields may
+        // have been synced from the host meanwhile and must not be read as a local change.
+        let (ts_changed, fit_changed) = match row {
+            PortRow::Time => {
+                let changed = self.uart_ts_draft != o.uart_ts;
+                if changed {
+                    self.uart_ts = self.uart_ts_draft;
+                }
+                (changed, false)
+            }
+            PortRow::DispFit => {
+                let changed = self.disp_inside_draft != o.disp_inside;
+                if changed {
+                    self.disp_inside = self.disp_inside_draft;
+                }
+                (false, changed)
+            }
+            _ => (false, false),
+        };
         let now = self.port_cfg();
         // what the pins are driven by: the I²C role and the IO type only count in their modes
         let pins = |c: &PortCfg| {
@@ -949,6 +1078,9 @@ impl Ui {
             Act::PortChanged
         } else if o.i2c_emu != now.i2c_emu {
             Act::EmuKind
+        } else if ts_changed || fit_changed {
+            self.view_opts_changed = u8::from(ts_changed) | (u8::from(fit_changed) << 1);
+            Act::ViewOptsChanged
         } else {
             Act::None
         }
@@ -987,6 +1119,7 @@ impl Ui {
                     self.boot_screen.saturating_sub(1)
                 };
             }
+            SettingsRow::Wheel => self.wheel_invert = up,
         }
         if before == self.common_values() {
             Act::None
@@ -995,7 +1128,7 @@ impl Ui {
         }
     }
 
-    fn common_values(&self) -> (u8, u8, bool, u8, u8, u8) {
+    fn common_values(&self) -> (u8, u8, bool, u8, u8, u8, bool) {
         (
             self.backlight,
             self.saver_min,
@@ -1003,6 +1136,7 @@ impl Ui {
             self.rotation,
             self.corner_r,
             self.boot_screen,
+            self.wheel_invert,
         )
     }
 
@@ -1070,8 +1204,8 @@ impl Ui {
                 }
             }
             PortRow::Baud => self.baud_cursor = walk(up, self.baud_cursor, BAUD_COUNT, |_| true),
-            PortRow::DispFit => self.disp_inside = up,
-            PortRow::Time => self.uart_ts = up,
+            PortRow::DispFit => self.disp_inside_draft = up,
+            PortRow::Time => self.uart_ts_draft = up,
             PortRow::IoType => {
                 let to = walk(up, self.io_type as usize, IO_TYPES, |_| true);
                 if to != self.io_type as usize {

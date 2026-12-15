@@ -301,7 +301,7 @@ fn rotation_default_round_trip_old_records_and_sanitize() {
         ..d
     };
     let b = s.to_bytes();
-    assert_eq!(b.len(), 17);
+    assert_eq!(b.len(), 18);
     assert_eq!(Settings::from_bytes(&b), Some(s));
     // a record from before the rotation (14 bytes) reads it as normal, and the boot screen as menu
     assert_eq!(Settings::from_bytes(&b[..14]).unwrap().boot_screen, 0);
@@ -372,4 +372,23 @@ fn backlight_rounding() {
     assert_eq!(s.backlight, 40);
     s.backlight = 40;
     assert!(!s.sanitize(), "a multiple is left alone");
+}
+
+#[test]
+fn wheel_inversion_default_round_trip_and_old_records() {
+    let d = Settings::default();
+    assert!(!d.wheel_invert, "default: the current physical direction");
+    let s = Settings {
+        wheel_invert: true,
+        last_page: 2,
+        ..d
+    };
+    let b = s.to_bytes();
+    assert_eq!(b.len(), dm_core::settings::RECORD_SIZE);
+    assert_eq!(b[17], 1, "wheel inversion is the last byte");
+    assert_eq!(Settings::from_bytes(&b), Some(s));
+    // a record from before the field (17 bytes) reads it as false
+    let old = Settings::from_bytes(&b[..17]).unwrap();
+    assert!(!old.wheel_invert);
+    assert_eq!(old.last_page, 2);
 }

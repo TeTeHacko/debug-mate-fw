@@ -59,6 +59,14 @@ void dm_encoder_init(dm_encoder_t *e);
  */
 int dm_encoder_update(dm_encoder_t *e, int32_t delta_counts, unsigned ab, uint32_t now_ms);
 
+/*
+ * Maps the decoder's steps to UI steps for the physical wheel: the unit's wiring direction
+ * (`wiring_invert`, the compile-time ENC_INVERT / INVERT of the board) flipped by the stored
+ * wheel-inversion setting. Applied only when physical detents become CW / CCW events; remote
+ * INPUT events (ui_inject) are literal and bypass it.
+ */
+int dm_encoder_map(int steps, bool wiring_invert, bool wheel_invert);
+
 #ifdef __cplusplus
 }
 #endif

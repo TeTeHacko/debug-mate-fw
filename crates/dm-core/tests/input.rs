@@ -1,5 +1,5 @@
 //! Port of `test_button()` / `test_encoder()` in `tests/native/test_ui.cpp`.
-use dm_core::input::{BtnAction, Button, Encoder, encoder_steps};
+use dm_core::input::{BtnAction, Button, Encoder, encoder_steps, map_steps};
 
 /// Simulates holding the button, sampling every 5 ms.
 #[derive(Default)]
@@ -174,4 +174,14 @@ fn encoder_learns_any_rest_state() {
     // resting in state 3 (a detent between pin transitions) works the same
     assert_eq!(run(&mut e, &mut t, &[(1, 2), (1, 0), (1, 1), (1, 3)]), 1);
     assert_eq!(run(&mut e, &mut t, &[(0, 3); 6]), 0);
+}
+
+#[test]
+fn wheel_inversion_maps_only_the_physical_steps() {
+    assert_eq!(map_steps(1, true, false), -1, "the wiring direction alone");
+    assert_eq!(map_steps(1, true, true), 1, "the stored setting flips it");
+    assert_eq!(map_steps(-2, true, true), -2, "both ways");
+    assert_eq!(map_steps(3, false, false), 3);
+    assert_eq!(map_steps(3, false, true), -3);
+    assert_eq!(map_steps(0, true, true), 0);
 }

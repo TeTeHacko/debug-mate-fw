@@ -34,6 +34,7 @@ typedef struct {
     uint8_t rotation;    /* the display: 0 = normal, 1 = turned 180 degrees (NVS key "rot") */
     uint8_t boot_screen; /* after a start: 0 menu, 1 power, 2 port, 3 the last page (NVS key "boot") */
     uint8_t last_page;   /* the page shown when this was saved: 0 menu, 1 power, 2 port, 3 board (NVS key "lastpg") */
+    bool wheel_invert;   /* physical wheel detents inverted; false = the current direction (NVS key "winv") */
 } dm_settings_t;
 
 /* Defaults: Grove (a target XIAO often uses D6/D7 for I2C), 9600 Bd (stock), view 0, backlight 100 %. */
