@@ -241,7 +241,7 @@ static void bootloader_commit()
     dm_ba_io_t i = io(&s);
     int tries = 0;
     CHECK(dm_ba_run(&p, &i, 0, &tries) && tries == 3, "retry: tries %d", tries);
-    CHECK(s.erased.size() == 3 * 6, "every try erased the 6 sectors again: %zu", s.erased.size());
+    CHECK(s.erased.size() == size_t{3} * 6, "every try erased the 6 sectors again: %zu", s.erased.size());
     // never: three failures → E_COMMIT, the executor gives up
     Sim f;
     memcpy(&f.flash[0], old_bl.data(), old_bl.size());

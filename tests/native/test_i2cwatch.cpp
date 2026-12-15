@@ -64,7 +64,7 @@ int main()
     dm_i2cwatch_feed(&w, "0x77 W D0 | R 58", t);
     static const int dig[12] = {27504, 26435, -1000, 36477, -10685, 3024, 2855, 140, -7, 15500, -14600, 6000};
     uint8_t cal[24];
-    for (int i = 0; i < 12; i++) cal[2 * i] = (uint8_t)(dig[i] & 0xFF), cal[2 * i + 1] = (uint8_t)((dig[i] >> 8) & 0xFF);
+    for (size_t i = 0; i < 12; i++) cal[2 * i] = (uint8_t)(dig[i] & 0xFF), cal[2 * i + 1] = (uint8_t)((dig[i] >> 8) & 0xFF);
     dm_i2cwatch_feed(&w, ("0x77 W 88 | R" + hex(cal, 24)).c_str(), t);
     const uint8_t data[6] = {415148 >> 12, (415148 >> 4) & 0xFF, (415148 & 0xF) << 4,
                              519888 >> 12, (519888 >> 4) & 0xFF, (519888 & 0xF) << 4};
