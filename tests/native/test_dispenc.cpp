@@ -74,8 +74,9 @@ static void test_picture()
         }
     }
     CHECK(bad == 0, "%u wrong pixels", bad);
-    CHECK(shown[0] == 1 && shown[63] == 8 && shown[40 * 64] == 9, "bars: %u %u, counter: %u", shown[0], shown[63],
-          shown[40 * 64]); // 0xA5C3 = 1010...: the first cell is a set bit
+    constexpr size_t counter = size_t{40} * 64;
+    CHECK(shown[0] == 1 && shown[63] == 8 && shown[counter] == 9, "bars: %u %u, counter: %u", shown[0], shown[63],
+          shown[counter]); // 0xA5C3 = 1010...: the first cell is a set bit
     CHECK(s.pal[1] == dm_disp_rgb565(255, 0, 0) && s.shown_pal[8] == dm_disp_rgb565(255, 128, 0), "palette");
 }
 

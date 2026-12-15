@@ -205,6 +205,10 @@ tools/flash.sh                 # build + flash; with this firmware running no BO
 make -C tests/native test      # host tests of the pure logic (components/dm_core)
 ```
 
+Run `make -C tests/native lint-multiplication` to check the native tests for
+implicit widening after integer multiplication, as in Gitea's `pr-check`.
+Install `clang-tidy` (LLVM 17 or newer) and the host test build dependencies first.
+
 The first flash over the stock firmware is done from the ROM bootloader (hold BOOT while connecting
 USB, then `tools/flash.sh`). Before a release, `tools/bench_test.py` runs the hardware regression on
 a Mate with a test XIAO.

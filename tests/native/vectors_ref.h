@@ -177,7 +177,7 @@ struct DisplayStats {
     uint64_t screen_frames = 0, lost = 0, bad = 0;
 };
 
-static const size_t DISPLAY_CAP = 640 * 480;
+static const size_t DISPLAY_CAP = size_t{640} * 480;
 
 struct DisplayRef {
     std::unique_ptr<dm_disp_rx_t> rx{new dm_disp_rx_t};

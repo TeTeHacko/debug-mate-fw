@@ -252,7 +252,7 @@ static void test_fit_and_scale()
     std::memset(out, 0xAA, sizeof out);
     dm_disp_scale565(&s, out, 5, 4, 4); /* 2×2 → 4×4 into a 5-wide buffer */
     CHECK(out[0] == s.shown_pal[10] && out[1] == s.shown_pal[10] && out[2] == s.shown_pal[20], "row 0");
-    CHECK(out[5 * 2] == s.shown_pal[30] && out[5 * 3 + 3] == s.shown_pal[40], "rows 2, 3");
+    CHECK(out[size_t{5} * 2] == s.shown_pal[30] && out[size_t{5} * 3 + 3] == s.shown_pal[40], "rows 2, 3");
     CHECK(out[4] == 0xAAAA, "the stride's gap untouched");
 }
 

@@ -91,7 +91,7 @@ static std::vector<StreamCase> stream_cases()
         s.frames = frames, s.samples = samples, s.lost = lost, s.bad = bad, s.stale = stale, s.carry = carry;
         return s;
     };
-    const unsigned S = DM_STREAM_MAX_SAMPLES;
+    const uint64_t S = DM_STREAM_MAX_SAMPLES;
 
     auto ok = frames(7, 0, 4, 17);
     Bytes okb = join(ok, {0, 1, 2, 3, 4});
@@ -108,7 +108,7 @@ static std::vector<StreamCase> stream_cases()
 
     auto m = frames(7, 0, 5, 0);
     Bytes mb = join(m, {0, 1, 2, 3, 4});
-    mb[2 * DM_STREAM_FRAME_SIZE] ^= 0xFF; // magic of frame 2
+    mb[size_t{2} * DM_STREAM_FRAME_SIZE] ^= 0xFF; // magic of frame 2
     c.push_back({"bad_magic", "frame 2 has a broken magic: the decoder resyncs on frame 3", 7, 2048, mb, st(4, 4 * S, 1, 1, 0, 0)});
 
     Bytes cb = join(m, {0, 1, 2, 3, 4});
@@ -184,9 +184,9 @@ static Bytes pixels(uint32_t off, uint8_t enc, const Bytes &data)
 static Bytes frame_pkt(unsigned n) { return pkt(DM_DISP_FRAME, {(uint8_t)n, (uint8_t)(n >> 8)}, {}); }
 static Bytes image(unsigned w, unsigned h, unsigned no)
 {
-    Bytes b(w * h);
+    Bytes b(static_cast<size_t>(w) * h);
     for (unsigned y = 0; y < h; y++)
-        for (unsigned x = 0; x < w; x++) b[y * w + x] = (uint8_t)(x * 3 + y * 5 + no * 17);
+        for (unsigned x = 0; x < w; x++) b[static_cast<size_t>(y) * w + x] = (uint8_t)(x * 3 + y * 5 + no * 17);
     return b;
 }
 static Bytes slice(const Bytes &b, size_t from, size_t n) { return Bytes(b.begin() + (long)from, b.begin() + (long)(from + n)); }

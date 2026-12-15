@@ -11,6 +11,7 @@
 
 CC       ?= gcc
 CXX      ?= g++
+CLANG_TIDY ?= clang-tidy
 FPFLAGS  := -ffp-contract=off -fno-fast-math
 CFLAGS   ?= -std=c11 -O2 -Wall -Wextra -Wpedantic -Werror -Wconversion -Wno-sign-conversion
 CXXFLAGS ?= -std=c++17 -O2 -Wall -Wextra -Werror
@@ -85,6 +86,16 @@ $(BUILD)/test_cmsis_dap: test_cmsis_dap.cpp check.h cmsis_dap_host/DAP_config.h 
 
 $(BUILD)/test_current: test_current.cpp check.h current_vectors.h golden_current.h $(CORE_OBJS) | $(BUILD)
 	$(CXX) $(CXXFLAGS) $(INC) $< $(CORE_OBJS) -lm -o $@
+
+# Keep this check on native tests. In the firmware and dm_core, it also flags
+# arithmetic whose operands are bounded by target widths or by preceding checks.
+WIDENING_CHECK := bugprone-implicit-widening-of-multiplication-result
+TIDY_FLAGS := --config='{}' --checks='-*,${WIDENING_CHECK}' --warnings-as-errors='${WIDENING_CHECK}' --header-filter='^$(CURDIR)/[^/]+\.h$$'
+
+.PHONY: lint-multiplication
+lint-multiplication:
+	$(CLANG_TIDY) $(TIDY_FLAGS) $(filter-out test_cmsis_dap.cpp,$(wildcard *.cpp)) -- -std=c++17 $(INC)
+	$(CLANG_TIDY) $(TIDY_FLAGS) test_cmsis_dap.cpp -- -std=c++17 $(INC) -D__CC_ARM $(DAP_INC)
 
 clean:
 	rm -rf $(BUILD)

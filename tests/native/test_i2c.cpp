@@ -197,7 +197,7 @@ static void test_sensors()
     // BMP280 datasheet §8.1 example
     static const int dig[12] = {27504, 26435, -1000, 36477, -10685, 3024, 2855, 140, -7, 15500, -14600, 6000};
     uint8_t nvm[24];
-    for (int i = 0; i < 12; i++) {
+    for (size_t i = 0; i < 12; i++) {
         nvm[2 * i] = (uint8_t)(dig[i] & 0xFF);
         nvm[2 * i + 1] = (uint8_t)((dig[i] >> 8) & 0xFF);
     }
