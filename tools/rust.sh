@@ -39,6 +39,8 @@ CHECK="set -e
 cargo fmt --all --check
 cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
+cargo clippy --locked -p dm-proto --all-targets --features uniffi -- -D warnings
+cargo test --locked -p dm-proto --features uniffi
 cargo build --locked --release -p dm-core --target $TARGET -Zbuild-std=core
 # dm-proto is shared with the Android app and dmctl: it must stay pure no_std (no std, no ESP / embassy),
 # also on a bare-metal target that has neither atomics nor an allocator

@@ -16,6 +16,27 @@
 /// Protocol version in the first status byte (`DM_REMOTE_VERSION`).
 pub const REMOTE_VERSION: u8 = 1;
 
+/// Encode the first word of a DIAG reply from an ESP32-S3 ROM reset reason.
+///
+/// The input is the hardware value exposed by `esp_hal::rtc_cntl::SocResetReason`.
+/// The output follows ESP-IDF's ESP32-S3 mapping to `esp_reset_reason_t` without
+/// software reset hints. A missing or unsupported reason encodes as `ESP_RST_UNKNOWN`.
+#[must_use]
+pub const fn esp32s3_diag_reset_word(reason: Option<u32>) -> [u8; 4] {
+    let code: u32 = match reason {
+        Some(0x01) => 1,                                    // ChipPowerOn
+        Some(0x03 | 0x0C) => 3,                             // CoreSw, CpuSw
+        Some(0x05) => 8,                                    // CoreDeepSleep
+        Some(0x07) => 6,                                    // CoreMwdt0
+        Some(0x08) => 5,                                    // CoreMwdt1
+        Some(0x09 | 0x0B | 0x0D | 0x10 | 0x11 | 0x12) => 7, // RTC, CPU main and super watchdogs
+        Some(0x0F) => 9,                                    // SysBrownOut
+        Some(0x15 | 0x16) => 11,                            // CoreUsbUart, CoreUsbJtag
+        _ => 0,
+    };
+    code.to_le_bytes()
+}
+
 /// Vendor request numbers (`DM_REQ_*`, `bRequest`). Documentation after each name is the C
 /// header's comment. 0x0F–0x12 are removed (WiFi provisioning, WiFi status, OTA key, BLE probe)
 /// and must not be reused.
@@ -142,6 +163,7 @@ pub const SAMPLER_STATUS_FULL_SIZE: usize = SAMPLER_STATUS_SIZE;
 pub const SAMPLER_STATUS_MIN_SIZE: usize = 28;
 
 /// Measurement and UART status (`dm_status_t`).
+#[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Status {
     /// UART target: 0 XIAO, 1 Grove.
@@ -207,6 +229,7 @@ impl Status {
 }
 
 /// Sampler health (`GET_SAMPLER`, `dm_sampler_status_t`), little endian `"<IIIIIffIIII"`.
+#[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct SamplerStatus {
     /// Samples per second.
@@ -565,6 +588,7 @@ pub fn prefs_disp_inside_bits(disp_inside: Option<bool>) -> u16 {
 /// The `PREFS` reply (`"<BBBBBBBB"`): settings in effect. Older firmware replies 3, 4, 5 or 6
 /// bytes: missing rotation / boot screen read as 0 and [`Prefs::wheel_inverted`],
 /// [`Prefs::uart_timestamps`] and [`Prefs::disp_inside`] are `None` when not reported.
+#[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Prefs {
     /// Screen saver minutes (0 = off).
@@ -643,6 +667,7 @@ pub const VIEW_OPT_EXT: u8 = 1 << 7;
 
 /// The applied UI state (`GET_VIEW` reply, 8 B). Older firmware STALLs `GET_VIEW` (no reply):
 /// the host sees the control transfer fail; a newer reply format has another version byte.
+#[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ViewInfo {
     /// `VIEW_PAGE_*` (same codes as the boot page / last page setting).

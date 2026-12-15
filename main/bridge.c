@@ -16,6 +16,7 @@
  */
 #include "bridge.h"
 #include "dispview.h"
+#include "stream.h"
 #include "ui.h"
 
 #include <stdio.h>
@@ -147,6 +148,9 @@ static void cdc_line_state_cb(int itf, cdcacm_event_t *event)
 {
     (void)itf;
     bool dtr = event->line_state_changed_data.dtr;
+    if (s_connected && !dtr) {
+        stream_enable(false);
+    }
     s_connected = dtr;
     if (dm_touch_line_state(&s_touch, dtr)) {
         bridge_reboot_to_rom();

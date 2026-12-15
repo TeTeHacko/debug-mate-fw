@@ -401,15 +401,15 @@ impl Handler for Remote {
             req::DIAG => {
                 // As C, the reset reason first (C's second word is the port breadcrumb); then the
                 // UART RX state: DMA ring restarts, RX task turns, CDC drops, bytes available.
-                let reason = esp_hal::rtc_cntl::reset_reason(esp_hal::system::Cpu::ProCpu)
-                    .map_or(0, |r| r as u32);
+                let reason =
+                    esp_hal::rtc_cntl::reset_reason(esp_hal::system::Cpu::ProCpu).map(|r| r as u32);
                 // After the USB record (offset 44 + 4 * RECORD_WORDS) come the RX loss counters,
                 // all u32, cumulative since boot: magic 0x52584431 ("RXD1"), UART RX FIFO
                 // overflows, framing errors, parity errors, glitches, longest RX task turn (µs),
                 // longest `dispview::feed` (µs), bytes fed to the decoder, packets decoded,
                 // damaged packets, packets that did not fit, lost frames, frames shown, CDC bytes dropped on close.
                 let mut b = [0u8; RXD + 4 * (14 + 6 + 3 + 4)];
-                b[..4].copy_from_slice(&reason.to_le_bytes());
+                b[..4].copy_from_slice(&dm_core::remote::esp32s3_diag_reset_word(reason));
                 // then the last USB stall's record (crate::usbwatch)
                 for (o, x) in b[44..].chunks_exact_mut(4).zip(crate::usbwatch::record()) {
                     o.copy_from_slice(&x.to_le_bytes());

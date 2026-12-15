@@ -39,7 +39,7 @@ Parts (each PASS / FAIL with what it saw; the exit code is the number of failure
   freq           the console's `pwm` on D6 / D7: the Mate's IO levels measure 1 kHz and 100 kHz
                  (0.1 %), the logic analyzer the period and the quarter-period phase of `both`
   io             IO levels and the XIAO port's pull-ups
-  stream         5 s of the sample stream: no frame lost; on Rust, CDC DTR falling stops it
+  stream         5 s of the sample stream: no frame lost; CDC DTR falling stops it
   screen         screenshot, a remote wheel turn and back
   display        the console's `disp 10` (the Mate display protocol, tools/xiao-console/dispenc.h) with
                  the Mate in its display view: the screenshot shows the 8 colour bars in order, then
@@ -949,11 +949,8 @@ def t_stream(b: Bench, a: argparse.Namespace) -> str:
     if not m:
         raise Fail(out.splitlines()[-1] if out else "no output")
     check(int(m[3]) == 0 and int(m[2]) > 15000, m[0])
-    detail = f"{m[1]} frames, {m[2]} samples, 0 lost"
-    if dm.mate_is_rust(b.version()):
-        check_stream_dtr(b)
-        detail += ", CDC DTR stopped the stream"
-    return detail
+    check_stream_dtr(b)
+    return f"{m[1]} frames, {m[2]} samples, 0 lost, CDC DTR stopped the stream"
 
 
 def t_screen(b: Bench, a: argparse.Namespace) -> str:

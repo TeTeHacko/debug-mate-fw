@@ -7,6 +7,7 @@
 //! no allocation (the `alloc` feature adds owned helpers for hosts, `std` the error traits), and
 //! no `unsafe`. Whatever arrives from USB or a serial line is untrusted: every decoder returns
 //! counters or `None`, never panics (property-tested).
+//! The optional `uniffi` feature exposes record converters for host bindings.
 //!
 //! The C code in `components/dm_core` is the reference; the byte layouts are checked against the
 //! vectors it generates (`tests/vectors/proto`, [`vectors`] with the `vectors` feature).
@@ -16,6 +17,9 @@
 extern crate alloc;
 #[cfg(feature = "std")]
 extern crate std;
+
+#[cfg(feature = "uniffi")]
+uniffi::setup_scaffolding!();
 
 pub mod display;
 pub mod remote;

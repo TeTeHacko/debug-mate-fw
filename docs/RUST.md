@@ -19,6 +19,19 @@ endpoints, so `dmctl`, the Web UI, `dmtui` and OpenOCD work unchanged. The C fir
 The logic lives in the host-tested crates; `dm-fw` only drives the hardware (DMA, LCD_CAM, the USB
 OTG, flash, the core split), so a port to another board replaces that layer, not the logic.
 
+## Host protocol consumers
+
+`dmctl.py` and `dmdisplay.py` keep their Python parsers. The tools run through `uv` with
+their pinned Python dependencies, so installing and running them needs no native extension.
+`tests/tools/test_vectors.py` checks their wire behavior against the same C-generated vectors
+that the Rust tests and Android bindings consume.
+
+Android builds its `dm-ffi` wrapper with cargo-ndk and generates Kotlin bindings with UniFFI.
+The wrapper uses the shared Rust decoders and owns the Android-facing stream, display and
+direct-buffer APIs. Host bindings can enable `dm-proto/uniffi` to reuse the shared
+`Status`, `SamplerStatus`, `Prefs` and `ViewInfo` records via `uniffi::use_remote_type!`.
+This feature enables `std`. The firmware's default build has no dependencies in `dm-proto`.
+
 ## Where things run
 
 | Core 0 | Core 1 |

@@ -12,11 +12,14 @@ default = []
 alloc = []
 # A host build: implies `alloc`, std::error::Error for the error types.
 std = ["alloc"]
+# UniFFI metadata and converters for shared reply records used by host bindings.
+uniffi = ["std", "dep:uniffi"]
 # The shared test vectors (tests/vectors/proto of the firmware repository) embedded as bytes:
 # `dm_proto::vectors`. For the tests of the crates that build on this one (dm-ffi, a host tool).
 vectors = []
 
 [dependencies]
+uniffi = { version = "=0.33.0", default-features = false, optional = true }
 
 [lints.rust]
 unsafe_code = "forbid"

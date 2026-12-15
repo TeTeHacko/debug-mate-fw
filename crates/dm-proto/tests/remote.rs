@@ -12,6 +12,38 @@ fn f32le(p: &[u8]) -> f32 {
 }
 
 #[test]
+fn esp32s3_diag_reset_word_matches_esp_idf() {
+    for (rom, wire) in [
+        (0x01, 1),
+        (0x03, 3),
+        (0x05, 8),
+        (0x07, 6),
+        (0x08, 5),
+        (0x09, 7),
+        (0x0B, 7),
+        (0x0C, 3),
+        (0x0D, 7),
+        (0x0F, 9),
+        (0x10, 7),
+        (0x11, 7),
+        (0x12, 7),
+        (0x13, 0),
+        (0x14, 0),
+        (0x15, 11),
+        (0x16, 11),
+        (0x17, 0),
+        (0xFF, 0),
+    ] {
+        assert_eq!(
+            remote::esp32s3_diag_reset_word(Some(rom)),
+            [wire, 0, 0, 0],
+            "ROM reset reason {rom:#04x}"
+        );
+    }
+    assert_eq!(remote::esp32s3_diag_reset_word(None), [0; 4]);
+}
+
+#[test]
 fn status_layout() {
     let s = Status {
         target: 1,
