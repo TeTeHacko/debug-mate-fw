@@ -86,8 +86,23 @@ fn hostbaud() {
     assert_eq!(h.line_coding(1200), None, "1200 not applied");
     h.line_state(false);
     assert_eq!(h.line_state(true), None, "reopen at 1200 not applied");
+}
+
+#[test]
+fn dtr_only_preserves_baud_until_the_host_sets_line_coding() {
     let mut h = HostBaud::new();
-    assert_eq!(h.line_state(true), None, "no coding yet");
+    assert_eq!(h.line_state(true), None, "DTR-only open");
+    assert_eq!(h.line_state(false), None, "close without coding");
+    assert_eq!(h.line_state(true), None, "DTR-only reopen");
+
+    // 8000 Bd is also the USB class's default. An explicit request for it is valid.
+    assert_eq!(h.line_coding(8000), Some(8000));
+    assert_eq!(h.line_state(false), None);
+    assert_eq!(h.line_state(true), Some(8000), "reopen with known coding");
+
+    // A USB bus reset starts a fresh control session.
+    let mut h = HostBaud::default();
+    assert_eq!(h.line_state(true), None, "open on a fresh USB connection");
 }
 
 #[test]

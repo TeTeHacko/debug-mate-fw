@@ -49,7 +49,7 @@ use core::pin::pin;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use core::sync::atomic::AtomicU8;
-use dm_core::bridge::{HostBaud, Monitor, Touch};
+use dm_core::bridge::Monitor;
 use dm_core::uartlog::{Line, Scrollback};
 use embassy_futures::select::{Either, select};
 use embassy_sync::blocking_mutex::Mutex;
@@ -57,7 +57,7 @@ use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::pipe::Pipe;
 use embassy_sync::signal::Signal;
 use embassy_time::{Duration, Instant, Timer, with_timeout};
-use embassy_usb::class::cdc_acm::{ControlChanged, Receiver, Sender};
+use embassy_usb::class::cdc_acm::{Receiver, Sender};
 use esp_hal::Async;
 use esp_hal::gpio::{Input, InputConfig, Level, Output, OutputConfig, Pull};
 use esp_hal::peripherals::{DMA_CH0, GPIO43, GPIO44, GPIO48, RMT, UART1, UHCI0};
@@ -69,7 +69,7 @@ use static_cell::StaticCell;
 
 use crate::cdcring::CdcRing;
 use crate::rxring::CircRxBuf;
-use crate::usb::{REBOOT, UsbDriver};
+use crate::usb::UsbDriver;
 
 /// The DMA ring for received bytes (internal RAM).
 const RX_RING: usize = 32 * 1024;
@@ -471,7 +471,7 @@ pub fn start(
     spawner: embassy_executor::Spawner,
     fast: embassy_executor::SendSpawner,
     hw: Hw,
-    cdc: (Receiver<'static, UsbDriver>, ControlChanged<'static>),
+    cdc: Receiver<'static, UsbDriver>,
     baud: u32,
     grove: bool,
 ) -> Option<Channel<'static, Async, Rx>> {
@@ -511,13 +511,12 @@ pub fn start(
     // Static, DMA-aligned, in internal RAM.
     let ring = CircRxBuf::new(esp_hal::dma_rx_stream_buffer!(RX_RING, RX_CHUNK));
 
-    let (receiver, control) = cdc;
     // On the CDC task's interrupt executor (core 0, `main.rs`): above the UI, the display decoder
     // and everything else of core 0's thread executor, so the ring is drained every ~1 ms whatever
     // they do (between their awaits it waited up to 45 ms and overran at 5 Mbaud).
     fast.spawn(rx_task(RxHw(rx, ring)).expect("spawned once"));
     spawner.spawn(tx_task(tx.uart_tx).expect("spawned once"));
-    spawner.spawn(host_task(receiver, control).expect("spawned once"));
+    spawner.spawn(host_task(cdc).expect("spawned once"));
 
     let rmt = Rmt::new(hw.rmt, Rate::from_mhz(80))
         .expect("constant RMT clock")
@@ -749,7 +748,7 @@ fn count_uart_events() {
 pub struct CdcTx(pub Sender<'static, UsbDriver>);
 
 // SAFETY: a `Sender` is not `Send` only for its reference to the class's `ControlShared`, whose
-// `RefCell` holds the waker of `ControlChanged` (`host_task`, core 0). `cdc_task` uses nothing of
+// `RefCell` holds the CDC control waker. `cdc_task` uses nothing of
 // it — only `write_packet`, i.e. the IN endpoint, which the driver guards with critical sections
 // (multi-core safe on the S3), as the update's OUT endpoint that core 1 also reads.
 unsafe impl Send for CdcTx {}
@@ -1010,40 +1009,29 @@ async fn tx_task(mut uart: UartTx<'static, Async>) -> ! {
     }
 }
 
-/// The CDC port: line state / coding (baud, 1200 bps touch) and data from the host.
+/// Updates the CDC bridge's open state on an EP0 line-state request or USB reset.
+pub fn cdc_line_state(dtr: bool) {
+    if dtr {
+        // A close from before must not abort the first write of this session.
+        CDC_CLOSED.reset();
+        OPEN.store(true, Ordering::Relaxed);
+    } else {
+        OPEN.store(false, Ordering::Relaxed);
+        CDC_CLOSED.signal(());
+    }
+}
+
+/// Data from the CDC host to the UART.
 #[embassy_executor::task]
-async fn host_task(mut rx: Receiver<'static, UsbDriver>, control: ControlChanged<'static>) -> ! {
-    let mut touch = Touch::new();
-    let mut host_baud = HostBaud::new();
+async fn host_task(mut rx: Receiver<'static, UsbDriver>) -> ! {
     let mut pkt = [0u8; PACKET];
     loop {
-        match select(control.control_changed(), rx.read_packet(&mut pkt)).await {
-            Either::First(()) => {
-                let dtr = control.dtr();
-                let coding = rx.line_coding().data_rate();
-                if dtr {
-                    // A close from before must not abort the first write of this session.
-                    CDC_CLOSED.reset();
-                    OPEN.store(true, Ordering::Relaxed);
-                } else {
-                    OPEN.store(false, Ordering::Relaxed);
-                    CDC_CLOSED.signal(());
-                }
-                touch.line_coding(coding);
-                if touch.line_state(dtr) {
-                    REBOOT.signal(());
-                }
-                // 0 / None while the port is closed: the host's rate applies only to an open port.
-                let b = host_baud.line_coding(coding).or(host_baud.line_state(dtr));
-                if let Some(b) = b.filter(|&b| b != baud()) {
-                    set_baud(b);
-                }
-            }
-            Either::Second(Ok(n)) => {
+        match rx.read_packet(&mut pkt).await {
+            Ok(n) => {
                 // The pipe gives back-pressure: the host waits while the UART is behind.
                 TX.write_all(&pkt[..n]).await;
             }
-            Either::Second(Err(_)) => rx.wait_connection().await,
+            Err(_) => rx.wait_connection().await,
         }
     }
 }

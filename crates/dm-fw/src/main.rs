@@ -92,7 +92,7 @@ async fn main(spawner: Spawner) -> ! {
     let usb = esp_hal::usb::otg::Usb::new_fs(p.USB_FS, p.GPIO20, p.GPIO19);
     let (cdc, dap_ep, stream_ep) = usb::start(spawner, usb, env!("DM_FW_VERSION"));
     spawner.spawn(stream::task(stream_ep.inp).expect("spawned once"));
-    let (cdc_tx, cdc_rx, cdc_ctl) = cdc.split_with_control();
+    let (cdc_tx, cdc_rx) = cdc.split();
     let cdc_tx = bridge::CdcTx(cdc_tx);
     // CMSIS-DAP on core 1: SWD bit-banging overlaps the USB transfers on core 0 (C measured
     // ~140 KiB/s split vs ~55 on one core; one executor here gave 85). The port sampler there too:
@@ -182,14 +182,7 @@ async fn main(spawner: Spawner) -> ! {
     dispview::init();
     spawner.spawn(dispview::task().expect("spawned once"));
     // and RMT channel 6 on its RX pin for the port's DHT / ultrasonic captures
-    let io_rmt = bridge::start(
-        spawner,
-        fast,
-        uart,
-        (cdc_rx, cdc_ctl),
-        stored.baud,
-        stored.grove,
-    );
+    let io_rmt = bridge::start(spawner, fast, uart, cdc_rx, stored.baud, stored.grove);
     spawner.spawn(settings::task(stored).expect("spawned once"));
     let lcd = display::Hw {
         spi: p.SPI2,

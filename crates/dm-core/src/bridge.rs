@@ -129,8 +129,8 @@ impl HostBaud {
         }
     }
 
-    /// Port of `dm_hostbaud_line_coding()`: the baud to apply to the UART now, `None` = leave it
-    /// (C returns 0).
+    /// Record an explicit CDC `SET_LINE_CODING` request. Returns the baud to apply now,
+    /// or `None` to leave the UART unchanged (C returns 0).
     pub fn line_coding(&mut self, baud: u32) -> Option<u32> {
         self.coding = baud;
         if self.dtr { applicable(baud) } else { None }

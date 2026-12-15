@@ -15,6 +15,7 @@
 //! measurement (status, sampler, stats, chart, INA228 register, compensation mode), the stream, OTA,
 //! the UART bridge, the version and the bootloader; the others STALL as an unknown request does in C.
 
+use dm_core::bridge::{HostBaud, Touch};
 use dm_core::current::CompMode;
 use dm_core::remote::req;
 use dm_core::remote::{
@@ -90,7 +91,7 @@ pub fn start(
     static BOS_DESC: StaticCell<[u8; 64]> = StaticCell::new();
     static CONTROL: StaticCell<[u8; CONTROL_BUF]> = StaticCell::new();
     static CDC_STATE: StaticCell<cdc_acm::State<'static>> = StaticCell::new();
-    static STREAM_DTR: StaticCell<StreamDtr> = StaticCell::new();
+    static CDC_CONTROL: StaticCell<CdcControl> = StaticCell::new();
     static REMOTE: StaticCell<Remote> = StaticCell::new();
     static SERIAL: StaticCell<heapless_str::Str12> = StaticCell::new();
 
@@ -148,7 +149,7 @@ pub fn start(
         &mut [], // no MS OS descriptors: Linux only
         CONTROL.init([0; CONTROL_BUF]),
     );
-    builder.handler(STREAM_DTR.init(StreamDtr { high: false }));
+    builder.handler(CDC_CONTROL.init(CdcControl::default()));
     let cdc = CdcAcmClass::new(&mut builder, CDC_STATE.init(cdc_acm::State::new()), MPS);
     let (dap, dap_name) = vendor_interface(&mut builder, EP_DAP_OUT, EP_DAP_IN);
     let (stream, stream_name) = vendor_interface(&mut builder, EP_STREAM_OUT, EP_STREAM_IN);
@@ -163,29 +164,52 @@ pub fn start(
     (cdc, dap, stream)
 }
 
-/// Observe DTR before the CDC handler accepts the request, in EP0 request order.
-struct StreamDtr {
-    high: bool,
+/// Observe the host's CDC requests in EP0 order before the CDC class accepts them.
+#[derive(Default)]
+struct CdcControl {
+    dtr: bool,
+    host_baud: HostBaud,
+    touch: Touch,
 }
 
-impl Handler for StreamDtr {
+impl Handler for CdcControl {
     fn reset(&mut self) {
-        self.high = false;
+        *self = Self::default();
+        bridge::cdc_line_state(false);
         stream::enable(false);
     }
 
-    fn control_out(&mut self, r: Request, _data: &[u8]) -> Option<OutResponse> {
-        // CDC SET_CONTROL_LINE_STATE on the communication interface (allocated first above).
-        if (r.request_type, r.recipient, r.index, r.request, r.length)
-            == (RequestType::Class, Recipient::Interface, 0, 0x22, 0)
-        {
-            let high = r.value & 1 != 0;
-            if self.high && !high {
-                stream::enable(false);
-            }
-            self.high = high;
+    fn control_out(&mut self, r: Request, data: &[u8]) -> Option<OutResponse> {
+        // CDC communication interface (allocated first above).
+        if (r.request_type, r.recipient, r.index) != (RequestType::Class, Recipient::Interface, 0) {
+            return None;
         }
-        None // the CDC handler still owns the request and UART behavior
+        let baud = match (r.request, r.length, data) {
+            // SET_LINE_CODING. The CDC class defaults are never fed to the baud policy.
+            (0x20, _, [a, b, c, d, _, _, _, ..]) => {
+                let baud = u32::from_le_bytes([*a, *b, *c, *d]);
+                self.touch.line_coding(baud);
+                self.host_baud.line_coding(baud)
+            }
+            // SET_CONTROL_LINE_STATE.
+            (0x22, 0, _) => {
+                let dtr = r.value & 1 != 0;
+                if self.dtr && !dtr {
+                    stream::enable(false);
+                }
+                self.dtr = dtr;
+                bridge::cdc_line_state(dtr);
+                if self.touch.line_state(dtr) {
+                    REBOOT.signal(());
+                }
+                self.host_baud.line_state(dtr)
+            }
+            _ => None,
+        };
+        if let Some(baud) = baud {
+            bridge::set_baud(baud);
+        }
+        None // the CDC class still owns the request and its response
     }
 }
 
