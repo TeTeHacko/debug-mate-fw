@@ -57,6 +57,7 @@ udev rule of OpenOCD (product "*CMSIS-DAP*" → uaccess).
 from __future__ import annotations
 
 import argparse
+import bisect
 import contextlib
 import errno
 import fcntl
@@ -71,6 +72,7 @@ import re
 import secrets
 import select
 import shlex
+import signal
 import socket
 import socketserver
 import struct
@@ -84,6 +86,7 @@ import urllib.parse
 import urllib.request
 import zipfile
 import zlib
+from array import array
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any, TypeVar
@@ -2782,17 +2785,76 @@ def lock_held_serials() -> list[str]:
     return out
 
 
-def web_status(dev: usb.core.Device) -> dict:
-    """/api/status for the Web UI, assembled from USB vendor requests."""
+def web_status(dev: usb.core.Device, samples: Any = None) -> dict:
+    """/api/status for the Web UI, assembled from USB vendor requests. Optional requests
+    that a firmware does not know degrade to harmless defaults, with `caps` saying what
+    the page may use (host stream statistics/graph are computed on the PC)."""
+
+    def opt(fn: Callable[[], Any], default: Any) -> Any:
+        try:
+            return fn()
+        except (usb.core.USBError, ValueError, struct.error, IndexError, OSError):
+            return default
+
     raw = bytes(dev.ctrl_transfer(REQ_IN, GET_STATUS, 0, 0, 64))
     _v, target, rng, flags, baud, u, i, p, ah, wh, el, rx, tx, up = status_fields(raw)
-    sm = bytes(dev.ctrl_transfer(REQ_IN, GET_SAMPLER, 0, 0, 64))
-    rate, _a, errs, _sw, _bl, wmin, wmax = struct.unpack_from("<IIIIIff", sm)
-    iavg, imin, imax, pmax = struct.unpack(
-        "<ffff", bytes(dev.ctrl_transfer(REQ_IN, STATS, 0, 0, 16))
+
+    def sampler_fields() -> tuple[int, int, float, float]:
+        sm = bytes(dev.ctrl_transfer(REQ_IN, GET_SAMPLER, 0, 0, 64))
+        rate, _a, errs, _sw, _bl, wmin, wmax = struct.unpack_from("<IIIIIff", sm)
+        return rate, errs, wmin, wmax
+
+    rate, errs, wmin, wmax = opt(sampler_fields, (0, 0, 0.0, 0.0))
+    iavg, imin, imax, pmax = opt(
+        lambda: struct.unpack(
+            "<ffff", bytes(dev.ctrl_transfer(REQ_IN, STATS, 0, 0, 16))
+        ),
+        (0.0, 0.0, 0.0, 0.0),
     )
-    ab = struct.unpack("<BI", bytes(dev.ctrl_transfer(REQ_IN, AUTOBAUD, 0, 0, 5)))
-    heap = struct.unpack("<IIII", bytes(dev.ctrl_transfer(REQ_IN, GET_HEAP, 0, 0, 16)))
+    ab = opt(
+        lambda: struct.unpack(
+            "<BI", bytes(dev.ctrl_transfer(REQ_IN, AUTOBAUD, 0, 0, 5))
+        ),
+        (0, 0),
+    )
+    heap = opt(
+        lambda: struct.unpack(
+            "<IIII", bytes(dev.ctrl_transfer(REQ_IN, GET_HEAP, 0, 0, 16))
+        ),
+        (0, 0, 0, 0),
+    )
+    diag = opt(
+        lambda: struct.unpack("<II", bytes(dev.ctrl_transfer(REQ_IN, DIAG, 0, 0, 8))),
+        None,
+    )
+    backlight = opt(lambda: bytes(dev.ctrl_transfer(REQ_IN, BACKLIGHT, 0, 0, 1))[0], 0)
+    corner_r = opt(
+        lambda: int.from_bytes(
+            bytes(dev.ctrl_transfer(REQ_IN, GET_CORNER, 0, 0, 2)), "little"
+        ),
+        0,
+    )
+    port = opt(
+        lambda: (
+            (pi := port_info(dev))
+            | (live := {"live": port_live(dev) if pi["mode"] != "uart" else ""})
+            | emu_now(live["live"])
+        ),
+        {
+            "mode": "uart",
+            "io": "levels",
+            "port": "?",
+            "role": "master",
+            "pullups": "off",
+            "live": "",
+            "emu": "",
+            "emu_at": 0,
+        },
+    )
+    board = opt(
+        lambda: board_info(dev),
+        {},
+    )
     return {
         "version": bytes(dev.ctrl_transfer(REQ_IN, GET_VERSION, 0, 0, 64)).decode(),
         "uptime_s": up // 1000,
@@ -2829,11 +2891,9 @@ def web_status(dev: usb.core.Device) -> dict:
         "emu_kinds": {
             k: {"addrs": EMU_ADDRS[k], "values": EMU_VALUES[k]} for k in EMU_KINDS
         },
-        "port": (pi := port_info(dev))
-        | (live := {"live": port_live(dev) if pi["mode"] != "uart" else ""})
-        | emu_now(live["live"]),
+        "port": port,
         "board": {
-            "summary": board_text(b := board_info(dev)),
+            "summary": board_text(b := board),
             "chip": b.get("chip", ""),
             "firmware": b.get("firmware", ""),
             "uart_chip": b.get("uart_chip", ""),
@@ -2844,19 +2904,15 @@ def web_status(dev: usb.core.Device) -> dict:
             "idcode": b.get("idcode", ""),
             "deviceid": b.get("deviceid", ""),
         },
-        "last_reset": RESET_REASONS.get(
-            r := struct.unpack("<II", bytes(dev.ctrl_transfer(REQ_IN, DIAG, 0, 0, 8)))[
-                0
-            ],
-            str(r),
-        ),
+        "last_reset": "" if diag is None else RESET_REASONS.get(diag[0], str(diag[0])),
         "coredump": coredump_info(dev).get("state", ""),
-        "backlight": bytes(dev.ctrl_transfer(REQ_IN, BACKLIGHT, 0, 0, 1))[0],
+        "backlight": backlight,
         **prefs_status(dev),
-        "corner_r": int.from_bytes(
-            bytes(dev.ctrl_transfer(REQ_IN, GET_CORNER, 0, 0, 2)), "little"
-        ),
+        "corner_r": corner_r,
         "heap_internal": heap[0],
+        "caps": samples.caps() if samples is not None else empty_caps(),
+        "stream": samples.state() if samples is not None else empty_stream(),
+        "measure": samples.stats() if samples is not None else empty_measure(),
     }
 
 
@@ -2949,6 +3005,481 @@ class MateLink:
             with contextlib.suppress(Exception):
                 usb.util.dispose_resources(self.dev)
         self.dev = None
+
+
+def empty_caps(available: bool = False) -> dict[str, bool]:
+    """What the Web UI may use on this firmware/connection (host-only features need the stream)."""
+    return {
+        "stream": available,
+        "host_stats": available,
+        "rolling_chart": available,
+        "stats_stop": available,
+    }
+
+
+def empty_measure(available: bool = False) -> dict[str, Any]:
+    """A measurement window before its first sample (or without a host stream)."""
+    return {
+        "available": available,
+        "running": False,
+        "started": False,
+        "samples": 0,
+        "t_s": 0.0,
+        "I_avg": 0.0,
+        "I_rms": 0.0,
+        "I_min": 0.0,
+        "I_max": 0.0,
+        "U_avg": 0.0,
+        "U_rms": 0.0,
+        "U_min": 0.0,
+        "U_max": 0.0,
+        "P_avg": 0.0,
+        "P_rms": 0.0,
+        "P_min": 0.0,
+        "P_max": 0.0,
+        "Q_mAh": 0.0,
+        "E_mWh": 0.0,
+    }
+
+
+def empty_stream() -> dict[str, Any]:
+    return {
+        "available": False,
+        "active": False,
+        "error": "",
+        "session": None,
+        "frames": 0,
+        "samples": 0,
+        "lost": 0,
+        "bad": 0,
+        "rate": 0.0,
+        "last_t_us": 0,
+    }
+
+
+class PowerMeasurement:
+    """One measurement window from the host sample stream: min / max / avg / RMS of current,
+    voltage and power, charge and energy (trapezoid integration; a gap over 1 s is skipped).
+    Stop freezes it; Start begins a new window; Reset clears and stops. Same rules as the
+    Android app."""
+
+    MAX_GAP_US = 1_000_000
+
+    def __init__(self, running: bool = False) -> None:
+        self.running = running
+        self._clear()
+
+    def _clear(self) -> None:
+        self.started = False
+        self.samples = 0
+        self.start_us = 0
+        self.last_us = 0
+        self.prev_i = 0.0
+        self.prev_p = 0.0
+        self.sum_i = self.sum_i2 = 0.0
+        self.min_i = self.max_i = 0.0
+        self.sum_v = self.sum_v2 = 0.0
+        self.min_v = self.max_v = 0.0
+        self.sum_p = self.sum_p2 = 0.0
+        self.min_p = self.max_p = 0.0
+        self.q_ah = 0.0
+        self.e_wh = 0.0
+
+    def reset(self) -> None:
+        self.running = False
+        self._clear()
+
+    def start(self) -> None:
+        self._clear()
+        self.running = True
+
+    def stop(self) -> None:
+        self.running = False
+
+    def add(self, t_us: int, current: float, voltage: float) -> None:
+        if not self.running or not (math.isfinite(current) and math.isfinite(voltage)):
+            return
+        power = current * voltage
+        if not self.started:
+            self.started = True
+            self.start_us = self.last_us = int(t_us)
+            self.samples = 1
+            self.min_i = self.max_i = current
+            self.min_v = self.max_v = voltage
+            self.min_p = self.max_p = power
+            self.sum_i = current
+            self.sum_i2 = current * current
+            self.sum_v = voltage
+            self.sum_v2 = voltage * voltage
+            self.sum_p = power
+            self.sum_p2 = power * power
+            self.prev_i = current
+            self.prev_p = power
+            return
+        if t_us >= self.last_us and t_us - self.last_us <= self.MAX_GAP_US:
+            dt_h = (t_us - self.last_us) / 3600e6
+            self.q_ah += (self.prev_i + current) / 2 * dt_h
+            self.e_wh += (self.prev_p + power) / 2 * dt_h
+        self.last_us = int(t_us)
+        self.prev_i = current
+        self.prev_p = power
+        self.samples += 1
+        self.sum_i += current
+        self.sum_i2 += current * current
+        self.min_i = min(self.min_i, current)
+        self.max_i = max(self.max_i, current)
+        self.sum_v += voltage
+        self.sum_v2 += voltage * voltage
+        self.min_v = min(self.min_v, voltage)
+        self.max_v = max(self.max_v, voltage)
+        self.sum_p += power
+        self.sum_p2 += power * power
+        self.min_p = min(self.min_p, power)
+        self.max_p = max(self.max_p, power)
+
+    def stats(self, available: bool = True) -> dict[str, Any]:
+        if not self.started or self.samples == 0:
+            return empty_measure(available) | {"running": self.running}
+        n = self.samples
+        return {
+            "available": available,
+            "running": self.running,
+            "started": True,
+            "samples": n,
+            "t_s": max(0, self.last_us - self.start_us) / 1e6,
+            "I_avg": self.sum_i / n,
+            "I_rms": math.sqrt(self.sum_i2 / n),
+            "I_min": self.min_i,
+            "I_max": self.max_i,
+            "U_avg": self.sum_v / n,
+            "U_rms": math.sqrt(self.sum_v2 / n),
+            "U_min": self.min_v,
+            "U_max": self.max_v,
+            "P_avg": self.sum_p / n,
+            "P_rms": math.sqrt(self.sum_p2 / n),
+            "P_min": self.min_p,
+            "P_max": self.max_p,
+            "Q_mAh": self.q_ah * 1000.0,
+            "E_mWh": self.e_wh * 1000.0,
+        }
+
+
+class PowerHistory:
+    """The newest samples of the host stream (device time) for the rolling 1 / 10 / 60 s chart
+    and the measurement window. Columns are anchored to device uptime, as the Android app."""
+
+    HISTORY_US = 65_000_000
+    TRIM_AT = 340_000
+
+    def __init__(self, history_us: int = HISTORY_US) -> None:
+        self.history_us = history_us
+        self.lock = threading.Lock()
+        self.ts = array("Q")
+        self.cur = array("d")
+        self.volt = array("d")
+        self.measure = PowerMeasurement()
+
+    def reset(self) -> None:
+        with self.lock:
+            self.ts = array("Q")
+            self.cur = array("d")
+            self.volt = array("d")
+            self.measure.reset()
+
+    def add(self, t_us: int, current: float, voltage: float) -> None:
+        with self.lock:
+            if self.ts and t_us < self.ts[-1] and self.ts[-1] - t_us > 1_000_000:
+                # the device clock restarted (a reboot): keep no stale history or statistics
+                self.ts = array("Q")
+                self.cur = array("d")
+                self.volt = array("d")
+                was_running = self.measure.running
+                self.measure.reset()
+                if was_running:
+                    self.measure.start()
+            if not (math.isfinite(current) and math.isfinite(voltage)):
+                return
+            self.ts.append(t_us)
+            self.cur.append(current)
+            self.volt.append(voltage)
+            self.measure.add(t_us, current, voltage)
+            if len(self.ts) > self.TRIM_AT:
+                cutoff = t_us - self.history_us
+                idx = bisect.bisect_left(self.ts, cutoff)
+                if idx > 0:
+                    del self.ts[:idx]
+                    del self.cur[:idx]
+                    del self.volt[:idx]
+
+    def last_t(self) -> int:
+        with self.lock:
+            return int(self.ts[-1]) if self.ts else 0
+
+    def chart(self, span_s: float, cols: int) -> bytes:
+        """Columns as `<II` bin_us, n + n × `<fff` min, max, mean [A], oldest → newest.
+        Column bins are fixed to device time; a column without samples holds NaN."""
+        cols = max(1, min(cols, 2048))
+        span_us = max(1, round(span_s * 1e6))
+        column_us = (span_us + cols - 1) // cols
+        with self.lock:
+            last = int(self.ts[-1]) if self.ts else 0
+            if last:
+                cutoff = last - column_us * cols
+                start = bisect.bisect_left(self.ts, cutoff)
+                ts = self.ts[start:]
+                cur = self.cur[start:]
+            else:
+                ts = array("Q")
+                cur = array("d")
+        mins = [math.nan] * cols
+        maxs = [math.nan] * cols
+        sums = [0.0] * cols
+        counts = [0] * cols
+        if last:
+            newest = last // column_us
+            previous = last
+            for idx in range(len(ts) - 1, -1, -1):
+                t = int(ts[idx])
+                if t > previous:  # the clock went backwards in acquisition order
+                    break
+                previous = t
+                age = newest - t // column_us
+                if age >= cols:
+                    break
+                value = float(cur[idx])
+                if not math.isfinite(value):
+                    continue
+                col = cols - 1 - int(age)
+                if counts[col] == 0:
+                    mins[col] = maxs[col] = value
+                else:
+                    mins[col] = min(mins[col], value)
+                    maxs[col] = max(maxs[col], value)
+                sums[col] += value
+                counts[col] += 1
+        out = bytearray(struct.pack("<II", column_us, cols))
+        for i in range(cols):
+            mean = sums[i] / counts[i] if counts[i] else math.nan
+            out += struct.pack("<fff", mins[i], maxs[i], mean)
+        return bytes(out)
+
+
+class UsbSampleStream:
+    """The sample stream (bulk IN 0x84) of a USB Mate, claimed for a web session."""
+
+    def __init__(self, dev: Any) -> None:
+        self.dev = dev
+        self.itf: int | None = None
+        try:
+            try:
+                dev.set_configuration()
+            except usb.core.USBError:
+                pass  # already configured (the kernel's cdc_acm keeps its own interfaces)
+            cfg = dev.get_active_configuration()
+            itf = next(
+                i.bInterfaceNumber
+                for i in cfg
+                if any(e.bEndpointAddress == EP_STREAM_IN for e in i)
+            )
+            usb.util.claim_interface(dev, itf)
+            self.itf = itf
+            self.session = bytes(dev.ctrl_transfer(REQ_IN, STREAM, 1, 0, 1))[0]
+        except BaseException:
+            self.close()
+            raise
+
+    def read(self, timeout_ms: int = 500) -> bytes:
+        return bytes(self.dev.read(EP_STREAM_IN, FRAME * 4, timeout=timeout_ms))
+
+    def close(self) -> None:
+        dev, itf = self.dev, self.itf
+        self.itf = None
+        if dev is None:
+            return
+        if itf is not None:
+            with contextlib.suppress(Exception):
+                dev.ctrl_transfer(REQ_IN, STREAM, 0, 0, 1)
+            with contextlib.suppress(Exception):
+                usb.util.release_interface(dev, itf)
+
+
+class WebSamples:
+    """The Web UI's host-side sample stream: a background reader feeds PowerHistory; the
+    graph (rolling 1/10/60 s) and the richer statistics are computed from it. Unavailable
+    on a connection/firmware without the stream: the page falls back to the firmware chart."""
+
+    RETRY_S = 5.0
+
+    def __init__(
+        self, link: MateLink, opener: Callable[[Any], Any] | None = None
+    ) -> None:
+        self.link = link
+        self.opener = opener or UsbSampleStream
+        self.lock = threading.RLock()
+        self.history = PowerHistory()
+        self.stream: Any = None
+        self.thread: threading.Thread | None = None
+        self.stop_flag = threading.Event()
+        self.dev_ref: Any = None
+        self.available = False
+        self.active = False
+        self.error = ""
+        self.session: int | None = None
+        self.frames = self.samples = self.lost = self.bad = 0
+        self.rate = 0.0
+        self._rate_t = 0.0
+        self._rate_count = 0
+        self._last_attempt = -1e9
+        self._failed_dev: Any = None
+        self._decoder: StreamDecoder | None = None
+
+    def caps(self) -> dict[str, bool]:
+        with self.lock:
+            return empty_caps(self.available)
+
+    def state(self) -> dict[str, Any]:
+        with self.lock:
+            return {
+                "available": self.available,
+                "active": self.active,
+                "error": self.error,
+                "session": self.session,
+                "frames": self.frames,
+                "samples": self.samples,
+                "lost": self.lost,
+                "bad": self.bad,
+                "rate": round(self.rate, 2),
+                "last_t_us": self.history.last_t(),
+            }
+
+    def stats(self) -> dict[str, Any]:
+        with self.lock:
+            available = self.available
+            with self.history.lock:
+                return self.history.measure.stats(available)
+
+    def chart(self, span_s: float, cols: int) -> bytes:
+        return self.history.chart(span_s, cols)
+
+    def measure(self, action: str) -> dict[str, Any]:
+        with self.lock:
+            if action in ("start", "stop") and not self.available:
+                raise RuntimeError("host measurement needs the sample stream")
+            if action == "start":
+                with self.history.lock:
+                    self.history.measure.start()
+            elif action == "stop":
+                with self.history.lock:
+                    self.history.measure.stop()
+            elif action == "reset":
+                with self.history.lock:
+                    self.history.measure.reset()
+            else:
+                raise ValueError("action must be start, stop or reset")
+        return self.stats()
+
+    def ensure(self) -> None:
+        if self.active:
+            if self.dev_ref is self.link.dev:
+                return
+            self.close()
+        now = time.monotonic()
+        with self.lock:
+            if (
+                now - self._last_attempt < self.RETRY_S
+                and self._failed_dev is self.link.dev
+            ):
+                return
+            self._last_attempt = now
+        try:
+            dev = self.link.get()
+            st = self.opener(dev)
+        except Exception as e:  # noqa: BLE001 — optional feature: the page falls back
+            with self.lock:
+                self.available = False
+                self.active = False
+                self._failed_dev = self.link.dev
+                self.error = str(e) or type(e).__name__
+            return
+        with self.lock:
+            self.stream = st
+            self.dev_ref = dev
+            self.session = int(getattr(st, "session", 0) or 0)
+            self._decoder = StreamDecoder(self.session)
+            self.frames = self.samples = self.lost = self.bad = 0
+            self.rate = 0.0
+            self._rate_t = time.monotonic()
+            self._rate_count = 0
+            self.error = ""
+            self.available = True
+            self.active = True
+            self.history.reset()
+            with self.history.lock:
+                self.history.measure.start()
+            self.stop_flag = threading.Event()
+            self.thread = threading.Thread(
+                target=self._loop, args=(st, self.stop_flag), daemon=True
+            )
+            self.thread.start()
+
+    def _loop(self, st: Any, stop: threading.Event) -> None:
+        dec = self._decoder
+        assert dec is not None
+        last_data = time.monotonic()
+        try:
+            while not stop.is_set():
+                try:
+                    data = st.read()
+                except usb.core.USBTimeoutError:
+                    data = b""
+                except Exception as e:  # noqa: BLE001 — unplugged / stream stopped
+                    if not stop.is_set():
+                        with self.lock:
+                            self.error = f"stream: {e}"
+                    break
+                if not data:
+                    # A stream that went quiet (e.g. DTR fell on new firmware): reopen it on
+                    # the next request instead of waiting forever on empty reads.
+                    if time.monotonic() - last_data > 2.0:
+                        if not stop.is_set():
+                            with self.lock:
+                                self.error = "stream stopped (no samples for 2 s)"
+                        break
+                    continue
+                last_data = time.monotonic()
+                batch = dec.feed(data)
+                now = time.monotonic()
+                with self.lock:
+                    self.frames, self.samples = dec.frames, dec.samples
+                    self.lost, self.bad = dec.lost, dec.bad
+                    self._rate_count += len(batch)
+                    if now - self._rate_t >= 1.0:
+                        self.rate = self._rate_count / (now - self._rate_t)
+                        self._rate_t = now
+                        self._rate_count = 0
+                for t, _rng, _flags, cur, volt in batch:
+                    self.history.add(t, cur, volt)
+        finally:
+            with self.lock:
+                self.active = False
+                self.available = False
+                if self.stream is st:
+                    self.stream = None
+            with contextlib.suppress(Exception):
+                st.close()
+
+    def close(self) -> None:
+        with self.lock:
+            st, self.stream = self.stream, None
+            self.stop_flag.set()
+            th, self.thread = self.thread, None
+            self.active = False
+            self.available = False
+        if th is not None and th is not threading.current_thread():
+            th.join(1.5)
+        if st is not None:
+            with contextlib.suppress(Exception):
+                st.close()
 
 
 class WebUpdate:
@@ -3231,6 +3762,13 @@ class WebServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
     not shared between them: everything but /api/display/* runs under MateLink.lock."""
 
     daemon_threads = True
+    on_close: Callable[[], None] | None = None
+
+    def server_close(self) -> None:
+        if self.on_close is not None:
+            with contextlib.suppress(Exception):
+                self.on_close()
+        super().server_close()
 
     def handle_error(self, request: Any, client_address: Any) -> None:
         exc = sys.exc_info()[1]
@@ -3244,6 +3782,7 @@ def make_web_server(
     bind: str = "127.0.0.1",
     port: int = 8080,
     display: Callable[[MateLink], WebDisplay] | None = None,
+    samples: Callable[[MateLink], WebSamples] | None = None,
 ) -> WebServer:
     """The Web UI server: tools/web/index.html (re-read per request) and its API
     (/api/status|chart|log|screen, POST /api/set|uart) for the page's own origin only (Host and Origin checked) mapped to USB vendor requests."""
@@ -3251,6 +3790,7 @@ def make_web_server(
     link = MateLink(connect)
     upd = WebUpdate(link)
     disp = display(link) if display else WebDisplay(link)
+    smp = samples(link) if samples else WebSamples(link)
 
     class Handler(http.server.BaseHTTPRequestHandler):
         def log_message(self, fmt: str, *a: object) -> None:  # quiet
@@ -3366,9 +3906,25 @@ def make_web_server(
                 else:
                     self.reply(frame, "application/octet-stream")
                 return
+            if path == "/api/power/chart":
+                span = int_param(q, "span", 10, 1, 60)
+                if span not in (1, 10, 60):
+                    raise ValueError("span must be 1, 10 or 60")
+                cols = int_param(q, "cols", 240, 1, 2048)
+                if not smp.caps()["rolling_chart"]:
+                    self.reply(b"host sample stream unavailable\n", "text/plain", 503)
+                    return
+                self.reply(smp.chart(float(span), cols), "application/octet-stream")
+                return
+            if path == "/api/power/stats":
+                self.reply(json.dumps(smp.stats()).encode(), "application/json")
+                return
             dev = link.get()
             if path == "/api/status":
-                self.reply(json.dumps(web_status(dev)).encode(), "application/json")
+                smp.ensure()
+                self.reply(
+                    json.dumps(web_status(dev, smp)).encode(), "application/json"
+                )
             elif path == "/api/chart":
                 tb = int_param(q, "tb", 0, 0, 3)
                 body = bytes(dev.ctrl_transfer(REQ_IN, CHART, tb, 0, 4096))
@@ -3385,7 +3941,10 @@ def make_web_server(
                 self.reply(la_read(dev, n), "application/octet-stream")
             elif path == "/api/pins":
                 # SWD reads: the target's debug domain wakes briefly
-                age, rows = pins_fresh(dev)
+                if q.get("refresh", "1") == "0":
+                    age, rows = pins_info(dev)
+                else:
+                    age, rows = pins_fresh(dev, int_param(q, "timeout", 10, 1, 30))
                 self.reply(
                     json.dumps({"age_ms": age, "pins": rows}).encode(),
                     "application/json",
@@ -3440,6 +3999,19 @@ def make_web_server(
                     raise ValueError("arm is required")
                 st = la_status(link.get(), arm, int_param(q, "ms", 0, 0, 1000))
                 self.reply(json.dumps(st).encode(), "application/json")
+                return
+            if path == "/api/measure":  # host measurement window: start / stop / reset
+                action = choice(q, "action", ("start", "stop", "reset"))
+                if action is None:
+                    raise ValueError("action is required")
+                if action == "reset":
+                    # firmware session statistics (existing RESET_STATS) + the host window
+                    dev = link.get()
+                    try:
+                        dev.ctrl_transfer(REQ_OUT, RESET_STATS, 0, 0)
+                    except usb.core.USBError:
+                        pass  # an older firmware without RESET_STATS: host window still resets
+                self.reply(json.dumps(smp.measure(action)).encode(), "application/json")
                 return
             if path not in ("/api/uart", "/api/set"):
                 self.reply(b"not found\n", "text/plain", 404)
@@ -3556,7 +4128,9 @@ def make_web_server(
                 "text/plain",
             )
 
-    return WebServer((bind, port), Handler)
+    srv = WebServer((bind, port), Handler)
+    srv.on_close = smp.close
+    return srv
 
 
 def web(args: argparse.Namespace) -> int:
@@ -3571,8 +4145,17 @@ def web(args: argparse.Namespace) -> int:
 
     srv = make_web_server(connect, args.bind, args.port, display)
     print(f"Web UI over USB: http://{args.bind}:{args.port}/  (Ctrl+C to stop)")
-    with contextlib.suppress(KeyboardInterrupt):
-        srv.serve_forever()
+
+    def terminate(signum: int, frame: Any) -> None:
+        raise KeyboardInterrupt
+
+    previous = signal.signal(signal.SIGTERM, terminate)
+    try:
+        with contextlib.suppress(KeyboardInterrupt):
+            srv.serve_forever()
+    finally:
+        signal.signal(signal.SIGTERM, previous)
+        srv.server_close()  # stops the sample stream and releases the USB interface
     return 0
 
 

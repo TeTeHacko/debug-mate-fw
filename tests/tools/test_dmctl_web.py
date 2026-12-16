@@ -9,8 +9,11 @@ from __future__ import annotations
 import contextlib
 import io
 import json
+import math
 import re
+import shutil
 import struct
+import subprocess
 import tempfile
 import threading
 import time
@@ -684,6 +687,7 @@ class WebOrigin(WebBase):
             "/api/update",
             "/api/la?arm=now",
             "/api/display/start",
+            "/api/measure?action=stop",
             "/api/nope",
         ):
             h = {"Origin": "http://evil.example", "X-Dmctl": "1"}
@@ -702,6 +706,267 @@ class WebOrigin(WebBase):
         )  # the shared POST options
         self.assertIn('headers: {"X-Dmctl": "1"}', page)
         self.assertNotIn("get(`/api/la?arm", page)
+
+
+class FakeStream:
+    """A fake bulk IN sample stream: feed() queues transfer bytes for WebSamples."""
+
+    def __init__(self, session: int = 7) -> None:
+        self.session = session
+        self.cond = threading.Condition()
+        self.queue: list[bytes] = []
+        self.closed = False
+
+    def feed(self, data: bytes) -> None:
+        with self.cond:
+            self.queue.append(data)
+            self.cond.notify_all()
+
+    def read(self, timeout_ms: int = 500) -> bytes:
+        with self.cond:
+            self.cond.wait_for(lambda: self.queue or self.closed, timeout_ms / 1000)
+            if self.closed:
+                raise usb.core.USBError("closed")
+            return self.queue.pop(0) if self.queue else b""
+
+    def close(self) -> None:
+        with self.cond:
+            self.closed = True
+            self.cond.notify_all()
+
+
+def stream_frames(
+    samples: list[tuple[int, float, float]], session: int = 7
+) -> list[bytes]:
+    """512 B sample-stream frames for (t_us, current_A, voltage_V) samples."""
+    out: list[bytes] = []
+    for seq, start in enumerate(range(0, len(samples), dmctl.StreamDecoder.MAX_COUNT)):
+        chunk = samples[start : start + dmctl.StreamDecoder.MAX_COUNT]
+        frame = bytearray(dmctl.FRAME)
+        dt = 0
+        prev = chunk[0][0]
+        dmctl.FRAME_HDR.pack_into(
+            frame, 0, dmctl.MAGIC, 1, len(chunk), session, seq, prev
+        )
+        off = dmctl.FRAME_HDR.size
+        for t, cur, volt in chunk:
+            dt = max(0, min(65535, t - prev)) if off > dmctl.FRAME_HDR.size else 0
+            dmctl.FRAME_SAMPLE.pack_into(frame, off, dt, 1, 0, cur, volt)
+            off += dmctl.FRAME_SAMPLE.size
+            prev = t
+        out.append(bytes(frame))
+    return out
+
+
+class HostPowerApi(unittest.TestCase):
+    def setUp(self) -> None:
+        self.mate = FakeMate()
+        self.stream = FakeStream(7)
+        self.opened: list[object] = []
+
+        def opener(dev: object) -> FakeStream:
+            self.opened.append(dev)
+            return self.stream
+
+        def connect() -> FakeMate:
+            return self.mate
+
+        self.srv = dmctl.make_web_server(
+            connect,
+            "127.0.0.1",
+            0,
+            samples=lambda link: dmctl.WebSamples(link, opener),
+        )
+        self.base = f"http://127.0.0.1:{self.srv.server_address[1]}"
+        threading.Thread(target=self.srv.serve_forever, daemon=True).start()
+
+    def tearDown(self) -> None:
+        self.srv.shutdown()
+        self.srv.server_close()
+
+    get = WebBase.get
+    request = WebBase.request
+
+    def post(self, path: str) -> tuple[int, bytes]:
+        return self.get(path, b"")
+
+    def wait_samples(self, n: int) -> dict:
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            st = json.loads(self.get("/api/status")[1])
+            if st["stream"]["samples"] >= n:
+                return st
+            time.sleep(0.02)
+        self.fail(f"stream did not reach {n} samples: {st['stream']}")
+
+    def test_stream_stats_chart_and_measure(self) -> None:
+        st = json.loads(self.get("/api/status")[1])
+        self.assertTrue(st["caps"]["stream"])
+        self.assertTrue(st["caps"]["host_stats"])
+        self.assertTrue(st["caps"]["rolling_chart"])
+        self.assertEqual(st["stream"]["session"], 7)
+        self.assertEqual(len(self.opened), 1)
+        # 101 samples at 1 mA, 3.3 V every 2 ms = 0.2 s
+        samples = [(1_000_000 + i * 2000, 0.001, 3.3) for i in range(101)]
+        for frame in stream_frames(samples):
+            self.stream.feed(frame)
+        st = self.wait_samples(101)
+        m = st["measure"]
+        self.assertTrue(m["available"] and m["running"] and m["started"])
+        self.assertEqual(m["samples"], 101)
+        self.assertAlmostEqual(m["t_s"], 0.2, places=3)
+        self.assertAlmostEqual(m["I_avg"], 0.001, places=6)
+        self.assertAlmostEqual(m["I_rms"], 0.001, places=6)
+        self.assertAlmostEqual(m["U_avg"], 3.3, places=3)
+        self.assertAlmostEqual(m["P_avg"], 0.0033, places=5)
+        self.assertAlmostEqual(m["Q_mAh"], 0.001 * 0.2 / 3600 * 1000, places=5)
+
+        code, body, headers = self.request("/api/power/chart?span=1&cols=100")
+        self.assertEqual(code, 200)
+        self.assertEqual(headers["Content-Type"], "application/octet-stream")
+        bin_us, n = struct.unpack_from("<II", body)
+        self.assertEqual((bin_us, n), (10_000, 100))
+        self.assertEqual(len(body), 8 + 12 * 100)
+        last = struct.unpack_from("<fff", body, 8 + 12 * 99)
+        for v in last:
+            self.assertAlmostEqual(v, 0.001, places=6)
+        first = struct.unpack_from("<fff", body, 8)
+        self.assertTrue(all(math.isnan(v) for v in first), "empty column is NaN")
+        self.assertEqual(self.get("/api/power/chart?span=2")[0], 400)
+        self.assertEqual(self.get("/api/power/chart?span=1&cols=0")[0], 400)
+
+        # Stop freezes the host window; more samples still arrive in the stream
+        code, body = self.post("/api/measure?action=stop")
+        self.assertEqual(code, 200)
+        self.assertFalse(json.loads(body)["running"])
+        for frame in stream_frames(
+            [(1_200_000 + i * 2000, 0.02, 3.3) for i in range(50)], session=7
+        ):
+            self.stream.feed(frame)
+        self.wait_samples(151)
+        stopped = json.loads(self.get("/api/power/stats")[1])
+        self.assertFalse(stopped["running"])
+        self.assertEqual(stopped["samples"], 101)
+
+        # Start begins a clean window; Reset also resets the firmware session (RESET_STATS)
+        self.assertEqual(self.post("/api/measure?action=start")[0], 200)
+        fresh = json.loads(self.get("/api/power/stats")[1])
+        self.assertTrue(fresh["running"])
+        self.assertFalse(fresh["started"])
+        self.assertEqual(fresh["samples"], 0)
+        self.mate.out.clear()
+        code, body = self.post("/api/measure?action=reset")
+        self.assertEqual(code, 200)
+        self.assertIn((dmctl.RESET_STATS, 0, 0), self.mate.out)
+        reset = json.loads(body)
+        self.assertFalse(reset["running"])
+        self.assertEqual(reset["samples"], 0)
+        self.assertEqual(self.post("/api/measure")[0], 400)
+        self.assertEqual(self.post("/api/measure?action=bad")[0], 400)
+
+    def test_no_stream_falls_back_by_capability(self) -> None:
+        self.stream.close()
+        # a fresh server with the default USB opener against FakeMate (no stream endpoints)
+        srv = dmctl.make_web_server(lambda: FakeMate(), "127.0.0.1", 0)
+        base = f"http://127.0.0.1:{srv.server_address[1]}"
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        try:
+
+            def get(path: str, data: bytes | None = None) -> tuple[int, bytes]:
+                req = urllib.request.Request(
+                    base + path,
+                    data=data,
+                    headers={"Origin": base, "X-Dmctl": "1"}
+                    if data is not None
+                    else {},
+                )
+                try:
+                    with urllib.request.urlopen(req, timeout=5) as r:
+                        return r.status, r.read()
+                except urllib.error.HTTPError as e:
+                    return e.code, e.read()
+
+            st = json.loads(get("/api/status")[1])
+            self.assertFalse(st["caps"]["stream"])
+            self.assertEqual(st["caps"], dmctl.empty_caps())
+            self.assertEqual(get("/api/power/chart?span=1")[0], 503)
+            stats = json.loads(get("/api/power/stats")[1])
+            self.assertFalse(stats["available"])
+            self.assertEqual(get("/api/measure?action=start", b"")[0], 400)
+            self.assertEqual(get("/api/measure?action=stop", b"")[0], 400)
+            code, body = get("/api/measure?action=reset", b"")
+            self.assertEqual(code, 200)
+            self.assertFalse(json.loads(body)["available"])
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_page_current_scale_hysteresis_matches_android(self) -> None:
+        node = shutil.which("node")
+        if node is None:
+            self.skipTest("node is not installed")
+        page = (ROOT / "tools/web/index.html").read_text()
+        match = re.search(r"class CurrentScale \{.*?\n\}", page, re.DOTALL)
+        self.assertIsNotNone(match, "CurrentScale class in the page")
+        script = (
+            match.group(0)
+            + r"""
+const s = new CurrentScale();
+const assertEq = (a, b, m) => { if (Math.abs(a.low - b.low) > 1e-12 || Math.abs(a.high - b.high) > 1e-12) throw new Error(m + ": " + JSON.stringify(a) + " != " + JSON.stringify(b)); };
+const at = (peak, t) => s.update(0.0, peak, false, false, null, t);
+assertEq(at(0.010, 0), {low: 0, high: 0.02}, "initial rounded");
+assertEq(at(0.011, 250), {low: 0, high: 0.02}, "headroom holds");
+assertEq(at(0.025, 500), {low: 0, high: 0.05}, "immediate expansion");
+assertEq(at(0.010, 1000), {low: 0, high: 0.05}, "dwell starts");
+assertEq(at(0.010, 2999), {low: 0, high: 0.05}, "dwell not over");
+assertEq(at(0.010, 3000), {low: 0, high: 0.02}, "shrink after 2 s");
+const locked = s.update(0.0, 0.08, false, true, null, 3100);
+assertEq(locked, {low: 0, high: 0.02}, "lock ignores a peak");
+assertEq(s.update(-0.05, 0.08, false, true, null, 3200), {low: 0, high: 0.02}, "lock stays");
+assertEq(s.update(-3.0, 4.0, false, false, {low: -1, high: 1}, 3300), {low: -1, high: 1}, "manual applies exactly");
+assertEq(s.update(-3.7, -2.1, true, false, null, 3400), {low: -4, high: -2}, "log floors/ceils");
+"""
+        )
+        result = subprocess.run(
+            [node, "-e", script], check=False, capture_output=True, text=True
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_page_has_tabs_power_controls_and_svg_pinmap(self) -> None:
+        page = (ROOT / "tools/web/index.html").read_text()
+        for href in (
+            "#workbench",
+            "#power",
+            "#uart",
+            "#port",
+            "#display",
+            "#board",
+            "#mate",
+        ):
+            self.assertIn(f'href="{href}"', page)
+        for control in (
+            'id="hold"',
+            'id="logbtn"',
+            'id="lockrange"',
+            'id="manualbtn"',
+            'id="cursorsbtn"',
+            'id="mstart"',
+            'id="mstop"',
+            'id="reset"',
+            'id="pinmap"',
+            'id="pinzoom"',
+            'id="pinzin"',
+            'id="pinzout"',
+        ):
+            self.assertIn(control, page)
+        for span in ("1 s", "10 s", "60 s"):
+            self.assertIn(span, page)
+        self.assertIn('<svg id="pinmap"', page)
+        self.assertIn("class CurrentScale", page)
+        self.assertIn("shrinkSince", page)
+        self.assertIn("minma", page)
+        self.assertIn("mAh", page)
+        self.assertIn("mWh", page)
 
 
 if __name__ == "__main__":

@@ -141,10 +141,19 @@ From the PC everything works without touching the Mate:
 | `dmctl saver [off\|1\|5\|10\|30]`, `dmctl leds back [on\|off]`, `dmctl rotate [0\|180]`, `dmctl boot [menu\|power\|port\|last]`, `dmctl wheel [normal\|inverted]`, `dmctl wake` | the screen saver's idle minutes, the back LEDs, the display rotation, the boot screen and the physical wheel direction (all saved; no value = print), and a remote wake (restarts the idle timer, brightens the display) |
 | `dmctl timestamps [on\|off]`, `dmctl fit [fill\|inside]`, `dmctl loopback [on\|off]` | the runtime UART timestamps and display-fit UI options (no value = print; not saved) and the UART loopback self-test (no value = print the actual state on newer firmware) |
 
-The Web UI opens in **Workbench**. Power readings, the current graph and statistics sit alongside
-the UART log and console on wide screens. On narrow screens the UART panel follows the Power panels.
-Use **Display** for board frames and the Mate snapshot, **Tools** for the logic analyzer and board
-inspection, and **Settings** for device preferences and firmware updates.
+The Web UI has the Android app's tabs. On wide screens **Workbench** shows Power (readings, the
+rolling 1 / 10 / 60 s graph and statistics) beside the UART log and console; on narrow screens they
+are separate **Power** and **UART** tabs. **Port** holds the port routing, the I2C simulator, IO
+modes and the logic analyzer. **Display** has the board's own frames and the Mate snapshot,
+**Board** the board in the XIAO socket with the XIAO pinout SVG (pin states, labels, zoom) and
+**Mate** the device preferences, current conversion and firmware update.
+
+The Power graph supports **Hold** (freeze the display while the stream keeps arriving), **Log**,
+**Lock range**, a manual linear range and two time cursors. The Statistics card adds a host
+measurement window from the sample stream (Start / Stop / Reset; min, max, average and RMS of
+current, voltage and power, charge mAh, energy mWh, duration); Reset also calls the firmware's
+`reset-stats`. On a firmware without the host sample stream the page falls back to the firmware
+chart and firmware-only statistics.
 
 The Web UI server only answers requests whose `Host` is its own address and port, and only accepts changes (every
 POST) that carry its own `Origin` and an `X-Dmctl` header, so another web page open in your browser (also by DNS
@@ -398,7 +407,7 @@ their UART boot log (bridge or sniffer on the XIAO port while they boot).
 
 For a XIAO nRF52840 also the **pin state** of D0–D10 — which peripheral owns each pin (UARTE, TWIM,
 SPIM, PWM, SAADC, GPIOTE, GPIO), direction, pull and level: the pins view, `dmctl pins [--watch]
-[--json]`, the Web UI's Pins button.
+[--json]`, the Web UI's **Board** tab (pinout SVG with pin states, labels, zoom and a table).
 
 The **pins view** on the Mate draws the XIAO as it sits in the socket with all eleven pins and the power pins
 (5V, GND, 3V3) at once; the values not read yet show a "-", and the first SWD read only fills them in, nothing
@@ -463,7 +472,7 @@ works as without it.
 ## Updates, crashes and troubleshooting
 
 - **Update:** `dmctl update [--check]` installs the latest release over USB (~11 s, settings kept),
-  also the Web UI's Settings → Firmware. A Mate older than v0.3.0 needs one install through the ROM
+  also the Web UI's Mate → Firmware. A Mate older than v0.3.0 needs one install through the ROM
   bootloader (README).
 - **A new firmware confirms itself, or rolls back:** after an update the new image boots on
   probation and is confirmed once it is healthy: the display drew its first frame, the power
