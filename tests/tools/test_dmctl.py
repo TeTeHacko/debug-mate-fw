@@ -10,6 +10,7 @@ import argparse
 import errno
 import importlib.util
 import io
+import math
 import os
 import re
 import struct
@@ -654,6 +655,123 @@ def leaf_keys(d: dict, prefix: str = "") -> set[str]:
     return out
 
 
+class PowerHistoryTest(unittest.TestCase):
+    @staticmethod
+    def parse_chart(buf: bytes) -> tuple[int, list[tuple[float, float, float]]]:
+        bin_us, n = struct.unpack_from("<II", buf)
+        cols = [struct.unpack_from("<fff", buf, 8 + 12 * i) for i in range(n)]
+        assert len(buf) == 8 + 12 * n
+        return bin_us, cols
+
+    def test_rolling_chart_keeps_bins_fixed_and_leaves_gaps_empty(self) -> None:
+        h = dmctl.PowerHistory()
+        for t, i in ((9900, 1.0), (10100, 3.0), (30000, 4.0), (35000, 8.0)):
+            h.add(t, i, 3.0)
+        bin_us, cols = self.parse_chart(h.chart(0.04, 4))
+        self.assertEqual((bin_us, len(cols)), (10_000, 4))
+        self.assertEqual(cols[0], (1.0, 1.0, 1.0))
+        self.assertEqual(cols[1], (3.0, 3.0, 3.0))
+        self.assertTrue(all(math.isnan(v) for v in cols[2]))
+        self.assertEqual(cols[3][:2], (4.0, 8.0))
+        self.assertAlmostEqual(cols[3][2], 6.0)
+        # the bins stay anchored to device time: a later sample changes columns, not the bin width
+        h.add(39999, 10.0, 3.0)
+        bin_us, cols = self.parse_chart(h.chart(0.04, 4))
+        self.assertEqual(bin_us, 10_000)
+        self.assertAlmostEqual(cols[3][2], (4.0 + 8.0 + 10.0) / 3.0, places=5)
+        h.add(40000, 5.0, 3.0)
+        _, cols = self.parse_chart(h.chart(0.04, 4))
+        self.assertEqual(cols[3], (5.0, 5.0, 5.0))
+        self.assertEqual(cols[0], (3.0, 3.0, 3.0))
+        self.assertTrue(all(math.isnan(v) for v in cols[1]))
+
+    def test_rolling_chart_handles_empty_and_restarted_clock(self) -> None:
+        h = dmctl.PowerHistory()
+        bin_us, cols = self.parse_chart(h.chart(1.0, 8))
+        self.assertEqual((bin_us, len(cols)), (125_000, 8))
+        self.assertTrue(all(math.isnan(v) for col in cols for v in col))
+        h.add(35_000, 0.5, 3.0)
+        h.add(100, 0.25, 3.0)  # device clock restarted (a reboot)
+        _, cols = self.parse_chart(h.chart(1.0, 4))
+        self.assertEqual(cols[-1], (0.25, 0.25, 0.25))
+        self.assertTrue(all(math.isnan(v) for col in cols[:-1] for v in col))
+
+    def test_measure_statistics_integration_stop_start_reset(self) -> None:
+        m = dmctl.PowerMeasurement(running=True)
+        for n in range(1001):
+            m.add(1_000_000 + n * 200, 0.01, 3.3)
+        s = m.stats()
+        self.assertTrue(s["running"] and s["started"])
+        self.assertEqual(s["samples"], 1001)
+        self.assertAlmostEqual(s["t_s"], 0.2, places=6)
+        self.assertAlmostEqual(s["I_avg"], 0.01, places=6)
+        self.assertAlmostEqual(s["I_rms"], 0.01, places=6)
+        self.assertEqual((s["I_min"], s["I_max"]), (0.01, 0.01))
+        self.assertAlmostEqual(s["U_avg"], 3.3, places=5)
+        self.assertAlmostEqual(s["U_rms"], 3.3, places=5)
+        self.assertEqual((s["U_min"], s["U_max"]), (3.3, 3.3))
+        self.assertAlmostEqual(s["P_avg"], 0.033, places=5)
+        self.assertAlmostEqual(s["P_rms"], 0.033, places=5)
+        self.assertAlmostEqual(s["Q_mAh"], 0.01 * 0.2 / 3600 * 1000, places=6)
+        self.assertAlmostEqual(s["E_mWh"], 0.033 * 0.2 / 3600 * 1000, places=6)
+
+        m.stop()
+        m.add(2_000_000, 1.0, 5.0)
+        stopped = m.stats()
+        self.assertFalse(stopped["running"])
+        self.assertEqual(stopped["samples"], 1001)
+        self.assertAlmostEqual(stopped["I_avg"], 0.01, places=6)
+
+        m.start()
+        self.assertFalse(m.stats()["started"])
+        for n in range(1001):
+            m.add(4_000_000 + n * 200, 0.0 if n % 2 == 0 else 0.02, 3.3)
+        alt = m.stats()
+        self.assertEqual(alt["samples"], 1001)
+        self.assertAlmostEqual(alt["I_avg"], 0.01, places=4)
+        self.assertAlmostEqual(alt["I_rms"], 0.014142, places=4)
+        self.assertEqual((alt["I_min"], alt["I_max"]), (0.0, 0.02))
+
+        # a gap over 1 s is not integrated; non-finite samples are ignored
+        m.start()
+        m.add(10_000_000, 0.01, float("nan"))
+        m.add(10_000_200, 0.01, 4.0)
+        m.add(12_000_200, 0.01, 4.0)
+        gap = m.stats()
+        self.assertEqual(gap["samples"], 2)
+        self.assertEqual(gap["Q_mAh"], 0.0)
+        self.assertEqual(gap["E_mWh"], 0.0)
+        self.assertAlmostEqual(gap["U_avg"], 4.0, places=5)
+
+        m.reset()
+        reset = m.stats()
+        self.assertFalse(reset["running"])
+        self.assertFalse(reset["started"])
+        self.assertEqual(reset["samples"], 0)
+
+    def test_web_status_tolerates_missing_optional_features(self) -> None:
+        class Old(FakeMate):
+            def ctrl_transfer(self, *a, **kw):
+                if a[1] not in (
+                    dmctl.GET_STATUS,
+                    dmctl.GET_VERSION,
+                    dmctl.GET_LOG,
+                    dmctl.COREDUMP,
+                    dmctl.PORT,
+                    dmctl.TARGET_INFO,
+                ):
+                    raise usb.core.USBError("STALL")
+                return super().ctrl_transfer(*a, **kw)
+
+        st = dmctl.web_status(Old())
+        self.assertEqual(
+            (st["rate"], st["stats"]["I_max"], st["backlight"]), (0, 0.0, 0)
+        )
+        self.assertEqual(st["caps"], dmctl.empty_caps())
+        self.assertEqual(st["measure"], dmctl.empty_measure())
+        self.assertFalse(st["stream"]["available"])
+
+
 class WebApi(unittest.TestCase):
     def test_status_shows_the_backlight_of_a_45_byte_reply(self) -> None:
         mate = FakeMate()
@@ -844,6 +962,9 @@ class WebApi(unittest.TestCase):
             "board",
             "port",
             "emu_kinds",
+            "caps",
+            "stream",
+            "measure",
         }  # the objects themselves
         self.assertGreater(len(used), 20, "the page parser found the keys")
         self.assertFalse(used - keys, "page reads keys dmctl web does not provide")

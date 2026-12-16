@@ -46,7 +46,8 @@ reference for components/dm_core/src/dm_ina228.c)
   SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 Montserrat glyphs (main/fonts/dm_font_extra.c, rendered by tools/gen_font_extra.py from the
-Montserrat-Medium.ttf shipped with LVGL)
+Montserrat-Medium.ttf shipped with LVGL) and the Montserrat Latin web font
+(tools/web/montserrat.woff2, Google Fonts v31)
   Copyright 2011 The Montserrat Project Authors (https://github.com/JulietaUla/Montserrat)
   Licensed under the SIL Open Font License, Version 1.1 (main/fonts/OFL-Montserrat.txt).
 

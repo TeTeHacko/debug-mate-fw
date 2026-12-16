@@ -3,191 +3,311 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Debug Mate</title>
+<title>TTH Debug Mate</title>
+<link rel="icon" type="image/svg+xml" href="/favicon.svg">
 <style>
-:root{--bg:#0b0d10;--card:#14181d;--line:#262c34;--fg:#e8ecf0;--dim:#8a949f;--uart:#2fe6ac;--power:#2f8ee6;--accent:#ace62f;--warn:#e6542f;--env:#1d5a92}
+/* Montserrat (SIL OFL 1.1), see main/fonts/OFL-Montserrat.txt. */
+@font-face{font-family:Montserrat;src:url("/montserrat.woff2") format("woff2");font-weight:400 700;font-display:swap}
+:root{color-scheme:dark;--bg:#000;--card:#101010;--line:#282828;--grid:#303030;--fg:#fff;--dim:#a8a8a8;--uart:#2fe6ac;--power:#2f8ee6;--accent:#ace62f;--warn:#e6a82f;--red:#f00;--env:#1d5a92}
 *{box-sizing:border-box}
-body{margin:0;background:var(--bg);color:var(--fg);font:14px/1.4 system-ui,-apple-system,"Segoe UI",sans-serif}
-header{display:flex;flex-wrap:wrap;gap:6px 16px;align-items:baseline;padding:12px 16px;border-bottom:1px solid var(--line)}
-header h1{font-size:18px;margin:0;font-weight:600}
-header .meta{color:var(--dim);font-size:13px}
-#conn{margin-left:auto;font-size:13px}
+body{margin:0;background:var(--bg);color:var(--fg);font:14px/1.45 Montserrat,system-ui,sans-serif;font-variant-numeric:tabular-nums}
+header{border-bottom:1px solid var(--line)}
+.bar{display:flex;flex-wrap:wrap;gap:8px 16px;align-items:center;padding:12px 16px;max-width:1500px;margin:auto}
+header h1{font-size:20px;margin:0;font-weight:600}
+header .meta{color:var(--dim)}
+#conn{margin-left:auto}
 #conn.ok{color:var(--uart)}#conn.bad{color:var(--warn)}
-main{display:grid;gap:12px;padding:12px 16px;max-width:1500px;margin:auto;grid-template-columns:1fr;
-  grid-template-areas:"power" "stats" "chart" "uart" "logic" "board" "display" "live" "settings"}
-@media (min-width:760px){main{grid-template-columns:1fr 1fr;grid-template-areas:"power stats" "display settings" "live live" "chart chart" "uart uart" "logic logic" "board board"}}
-@media (min-width:1280px){main{grid-template-columns:1fr 1fr 1fr 326px;grid-template-areas:"power stats settings display" "live live live live" "chart chart chart chart" "uart uart uart uart" "logic logic logic logic" "board board board board"}}
-#s-logic{grid-area:logic}#s-board{grid-area:board}
-#lacv{width:100%;height:160px;display:block;background:#07090b;border:1px solid var(--line);border-radius:8px;cursor:grab}
-@media (min-width:1280px){#s-power .big{grid-template-columns:1fr;gap:4px}#s-power .big div{display:flex;align-items:baseline;gap:12px}#s-power .big span{order:-1;width:60px}}
-#s-power{grid-area:power}#s-stats{grid-area:stats}#s-settings{grid-area:settings}#s-display{grid-area:display}#s-live{grid-area:live}#s-chart{grid-area:chart}#s-uart{grid-area:uart}
-section{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:12px 14px;min-width:0}
-h2{font-size:13px;margin:0 0 8px;text-transform:uppercase;letter-spacing:.06em;color:var(--dim);font-weight:600;display:flex;gap:8px;align-items:center}
+nav{display:flex;flex-wrap:wrap;gap:6px;margin-left:auto}
+nav a{color:var(--dim);text-decoration:none;padding:6px 10px;border:1px solid var(--line);border-radius:8px}
+nav a[aria-current="page"]{color:var(--accent);border-color:var(--accent)}
+nav a[data-wide]{display:none}
+@media (min-width:1000px){nav a[data-wide]{display:inline-block}nav a[data-narrow]{display:none}}
+:focus-visible{outline:2px solid var(--fg);outline-offset:2px}
+main{max-width:1500px;margin:auto;padding:16px}
+.view,.power-pane{display:grid;gap:12px;min-width:0;align-items:start}
+#view-workbench{grid-template-columns:minmax(0,1fr)}
+#view-workbench.only-power #s-uart{display:none!important}
+#view-workbench.only-uart .power-pane{display:none!important}
+#view-workbench.only-uart{grid-template-columns:minmax(0,1fr)}
+@media (min-width:900px){
+  #view-workbench{grid-template-columns:repeat(2,minmax(0,1fr))}
+  #view-display{grid-template-columns:repeat(2,minmax(0,1fr))}
+  #s-uart{position:sticky;top:16px;max-height:calc(100dvh - 32px);overflow:auto}
+}
+@media (max-width:599px){nav{width:100%;margin-left:0}}
+section{background:var(--card);border:1px solid var(--line);border-radius:8px;padding:12px;min-width:0}
+h2{font-size:16px;margin:0 0 8px;color:var(--fg);font-weight:600;display:flex;flex-wrap:wrap;gap:8px;align-items:center;overflow-wrap:anywhere}
+h3{font-size:13px;margin:10px 0 4px;color:var(--dim);font-weight:600;text-transform:uppercase;letter-spacing:.05em}
+.power-pane h2{color:var(--power)}
+#s-uart h2{color:var(--uart)}
+#s-settings h2{color:var(--accent)}
+#s-port h2{color:var(--accent)}
+#s-board h2{color:var(--accent)}
+#lacv{width:100%;height:160px;display:block;background:var(--bg);border:1px solid var(--line);border-radius:8px;cursor:grab}
 h2 .sp{flex:1}
-.big{display:grid;grid-template-columns:repeat(3,1fr);gap:8px}
-.big div{font-variant-numeric:tabular-nums}
-.big b{display:block;font-size:clamp(22px,3vw,34px);font-weight:600;line-height:1.15;white-space:nowrap}
-.big b small{font-size:.55em;font-weight:500;color:var(--dim);margin-left:3px}
-.big span{color:var(--dim);font-size:12px}
+.big{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px}
+.big b{display:flex;align-items:baseline;gap:4px;font-size:32px;font-weight:600;line-height:1.15;white-space:nowrap}
+.big b small{font-size:14px;font-weight:500;color:var(--dim)}
+.big .label{color:var(--dim)}
+@media (max-width:480px){.big b{font-size:20px;flex-wrap:wrap;gap:0 4px}}
 .badges{margin-top:8px;display:flex;gap:6px;flex-wrap:wrap}
 .badge{font-size:12px;padding:1px 8px;border-radius:99px;border:1px solid var(--line);color:var(--dim)}
 .badge.on{color:var(--bg);background:var(--accent);border-color:var(--accent)}
-.badge.warnb{color:var(--bg);background:#e6a82f;border-color:#e6a82f}
-.badge.err{color:#fff;background:var(--warn);border-color:var(--warn)}
+.badge.warnb{color:var(--bg);background:var(--warn);border-color:var(--warn)}
+.badge.err{color:var(--bg);background:var(--red);border-color:var(--red)}
 table{width:100%;border-collapse:collapse;font-variant-numeric:tabular-nums}
-td{padding:3px 0;border-bottom:1px solid var(--line)}
+td,th{padding:3px 0;border-bottom:1px solid var(--line);text-align:right}
+th:first-child,td:first-child{text-align:left;color:var(--dim)}
 td:last-child{text-align:right}
-td:first-child{color:var(--dim)}
-button,select{background:#1d232a;color:var(--fg);border:1px solid var(--line);border-radius:8px;padding:5px 10px;font:inherit;cursor:pointer}
+button,select{background:var(--bg);color:var(--fg);border:1px solid var(--line);border-radius:8px;padding:5px 10px;font:inherit;cursor:pointer}
 button:hover,select:hover{border-color:var(--dim)}
+button:disabled,select:disabled,input:disabled{opacity:.45;cursor:not-allowed}
 button.sel{border-color:var(--power);color:var(--power)}
 button.u.sel{border-color:var(--uart);color:var(--uart)}
 .row{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin:6px 0}
 .row label{color:var(--dim)}
+a.btnlink{color:var(--accent);text-decoration:none;border:1px solid var(--line);border-radius:8px;padding:5px 10px}
+a.btnlink:hover{border-color:var(--accent)}
 #chartwrap{position:relative}
-#chart{width:100%;height:280px;display:block}
-#tip{position:absolute;pointer-events:none;background:#000c;border:1px solid var(--line);border-radius:6px;padding:4px 8px;font-size:12px;display:none;white-space:nowrap}
-.plive{margin:0 0 8px;min-height:2.6em;background:#07090b;border:1px solid var(--line);border-radius:8px;padding:6px 8px;font:13px/1.4 ui-monospace,SFMono-Regular,Menlo,monospace;white-space:pre-wrap}
-#log{height:300px;overflow:auto;background:#07090b;border:1px solid var(--line);border-radius:8px;padding:6px 8px;font:12px/1.35 ui-monospace,SFMono-Regular,Menlo,monospace;white-space:pre-wrap;word-break:break-all}
+#chart{width:100%;height:clamp(230px,36vh,380px);display:block;background:var(--bg);border-radius:8px}
+.chart-key{display:flex;flex-wrap:wrap;gap:4px 16px;margin-top:8px;color:var(--dim)}
+.chart-key i{display:inline-block;width:14px;height:2px;background:var(--fg);vertical-align:middle;margin-right:6px}
+.chart-key .envelope{height:8px;background:var(--env)}
+#tbs{display:flex;flex-wrap:wrap;gap:4px}
+#tip{position:absolute;pointer-events:none;background:#000c;border:1px solid var(--line);border-radius:6px;padding:4px 8px;font-size:12px;display:none;max-width:100%;overflow-wrap:anywhere}
+.plive{margin:0 0 8px;min-height:2.6em;background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:6px 8px;font:13px/1.4 ui-monospace,SFMono-Regular,Menlo,monospace;white-space:pre-wrap}
+#s-uart{display:flex;flex-direction:column}
+#log{height:clamp(250px,48vh,530px);min-height:180px;overflow:auto;background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:6px 8px;font:14px/1.45 ui-monospace,SFMono-Regular,Menlo,monospace;white-space:pre-wrap;overflow-wrap:anywhere}
 #log .ts{color:var(--dim)}
 #log .open{opacity:.6}
 .console{display:flex;gap:8px;margin-top:8px}
-/* the XIAO as it sits in the Mate: USB to the left, D7..D10 and the supply on top, D0..D6 below */
-.xiao{margin-top:10px;display:grid;grid-template-columns:22px repeat(7,minmax(0,1fr));gap:1px 4px;align-items:center;text-align:center;font:12px ui-monospace,monospace;max-width:640px}
-.xiao .usb{grid-column:1;grid-row:4;height:24px;border:2px solid var(--line);border-right:0;border-radius:6px 0 0 6px}
-.xiao .body{grid-column:2/9;grid-row:4;height:46px;border:2px solid var(--line);border-radius:8px;display:flex;align-items:center;justify-content:center;color:var(--dim);font-family:inherit}
-.xiao .nm{color:var(--dim)}.xiao .fn{font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.xiao .lv{font-weight:700}.xiao .H{color:var(--accent)}.xiao .L{color:var(--power)}.xiao .X{color:var(--dim)}
-.xiao .per{color:var(--uart)}.xiao .off{color:var(--dim);font-weight:400}.xiao .pwr{color:var(--dim)}
-.xiao [title]{cursor:help}
-[hidden]{display:none!important}
-.console input{flex:1;min-width:0;background:#07090b;color:var(--fg);border:1px solid var(--line);border-radius:8px;padding:6px 8px;font:13px ui-monospace,SFMono-Regular,Menlo,monospace}
-.console input:focus{outline:none;border-color:var(--uart)}
+.console input{flex:1;min-width:0;background:var(--bg);color:var(--fg);border:1px solid var(--line);border-radius:8px;padding:6px 8px;font:13px ui-monospace,SFMono-Regular,Menlo,monospace}
+.console input:focus{border-color:var(--uart)}
+.console button{border-color:var(--uart);color:var(--uart)}
+input[type=number]{background:var(--bg);color:var(--fg);border:1px solid var(--line);border-radius:8px;padding:5px;font:inherit}
+input[type=range]{accent-color:var(--power);flex:1;min-width:100px}
 .led{display:inline-block;width:9px;height:9px;border-radius:50%;background:#2a3038;margin-right:4px;vertical-align:middle}
 .led.rx{background:var(--uart)}.led.tx{background:var(--accent)}
 #bdv{display:block;width:100%;max-width:960px;margin:0 auto;image-rendering:pixelated;background:#000;border-radius:8px;outline:2px solid transparent}
 #bdv:focus{outline-color:var(--accent)}
 #screen{width:296px;max-width:100%;image-rendering:pixelated;border-radius:8px;background:#000;display:block}
-input[type=range]{accent-color:var(--power);flex:1;min-width:120px}
 .dim{color:var(--dim)}
+/* the XIAO pinout in the Board tab */
+.boardgrid{display:grid;grid-template-columns:minmax(220px,1fr) minmax(0,2fr);gap:12px;align-items:start}
+@media (max-width:899px){.boardgrid{grid-template-columns:minmax(0,1fr)}}
+.pinbox{overflow:hidden;touch-action:none;cursor:grab;border:1px solid var(--line);border-radius:8px;background:var(--bg);position:relative}
+.pinbox.dragging{cursor:grabbing}
+#pinmap{width:100%;height:auto;display:block;user-select:none}
+#pinmap text{font-family:Montserrat,system-ui,sans-serif;fill:var(--fg)}
+#pinmap .board{fill:#101010;stroke:var(--line);stroke-width:3}
+#pinmap .usb{fill:#000;stroke:var(--line);stroke-width:2.5}
+#pinmap .usbslot{fill:#282828}
+#pinmap .boardname{font-size:22px;font-weight:600;fill:var(--dim)}
+#pinmap .boardsub{font-size:14px;fill:var(--dim)}
+#pinmap .pinname{font-size:17px;font-weight:600;text-anchor:middle}
+#pinmap .pinrole{font-size:12px;fill:var(--dim);text-anchor:middle}
+#pinmap .pinrole.per{fill:var(--uart)}
+#pinmap .pinrole.off{fill:#626262}
+#pinmap .pinrole.pwr{fill:#626262}
+#pinmap .pad{stroke:#2a2a2a;stroke-width:1.5}
+#pinmap .pad.H{fill:var(--accent);stroke:var(--accent)}
+#pinmap .pad.L{fill:var(--power);stroke:var(--power)}
+#pinmap .pad.X{fill:#202020;stroke:var(--line)}
+#pinmap .pad.missing{fill:#161616;stroke:#202020;stroke-dasharray:3 2}
+#pinmap .lv{font-size:14px;font-weight:700;text-anchor:middle;fill:#000}
+#pinmap .lv.x{fill:var(--dim)}
+.pinctl{display:flex;flex-wrap:wrap;gap:4px;align-items:center;padding:6px 8px;border-bottom:1px solid var(--line);font-size:11px;cursor:default;background:#000c}
+.pinctl button{padding:2px 7px}
+#pintable{margin-top:10px;font-size:12px}
+.cursorread{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px;color:var(--dim)}
+[hidden]{display:none!important}
 </style>
 </head>
 <body>
 <header>
-  <h1>XIAO Debug Mate</h1>
+  <div class="bar">
+  <h1>TTH Debug Mate</h1>
   <span class="meta" id="ver">…</span>
   <span class="meta" id="up"></span>
   <span id="conn">connecting…</span>
+  <nav aria-label="Dashboard">
+    <a href="#workbench" data-wide>Workbench</a>
+    <a href="#power" data-narrow>Power</a>
+    <a href="#uart" data-narrow>UART</a>
+    <a href="#port">Port</a>
+    <a href="#display">Display</a>
+    <a href="#board">Board</a>
+    <a href="#mate">Mate</a>
+  </nav>
+  </div>
 </header>
 <main>
-  <section id="s-power">
-    <h2>Power</h2>
-    <div class="big">
-      <div><b id="U">–</b><span>voltage</span></div>
-      <div><b id="I">–</b><span>current</span></div>
-      <div><b id="P">–</b><span>power</span></div>
+  <div id="view-workbench" class="view">
+    <div class="power-pane">
+      <section id="s-power">
+        <h2>Power</h2>
+        <div class="big">
+          <div><span class="label">voltage</span><b id="U">–</b></div>
+          <div><span class="label">current</span><b id="I">–</b></div>
+          <div><span class="label">power</span><b id="P">–</b></div>
+        </div>
+        <div class="badges" id="badges"></div>
+      </section>
+      <section id="s-chart">
+        <h2>Current<span class="sp"></span><span id="tbs"></span></h2>
+        <div class="row chartctl">
+          <button id="hold" title="freeze the graph; sampling and statistics keep running">Hold</button>
+          <button id="logbtn" title="logarithmic current axis">Log</button>
+          <button id="lockrange" title="keep the current y range despite a larger or smaller signal">Lock range</button>
+          <button id="manualbtn" title="manual linear current range">Manual range</button>
+          <button id="cursorsbtn" title="two time cursors on the plot">Cursors</button>
+        </div>
+        <div id="manualrow" class="row" hidden>
+          <label for="minma">min mA</label><input type="number" id="minma" value="0" step="any" style="width:7em">
+          <label for="maxma">max mA</label><input type="number" id="maxma" value="100" step="any" style="width:7em">
+          <button id="applyrange">Apply range</button>
+        </div>
+        <div id="chartwrap"><canvas id="chart" role="img" aria-label="Current history on a rolling window with a min-max envelope"></canvas><div id="tip"></div></div>
+        <div class="row" id="cursorrow" hidden>
+          <label for="curA">A</label><input type="range" id="curA" min="0" max="1" step="0.002" value="0.25">
+          <label for="curB">B</label><input type="range" id="curB" min="0" max="1" step="0.002" value="0.75">
+          <span id="curread" class="cursorread"></span>
+        </div>
+        <div class="chart-key"><span><i></i>Mean</span><span><i class="envelope"></i>Min–max</span><span id="chartmode" class="dim"></span></div>
+      </section>
+      <section id="s-stats">
+        <h2>Statistics<span class="sp"></span><span id="statsbadge" class="badge"></span>
+          <button id="mstart" title="start a new host measurement window">Start</button>
+          <button id="mstop" title="stop the host measurement window (the firmware keeps measuring)">Stop</button>
+          <button id="reset" title="reset the firmware session statistics and start a new host window">Reset</button></h2>
+        <p class="dim" id="statsnote"></p>
+        <table id="stats-host"></table>
+        <h3>Firmware session</h3>
+        <table id="stats"></table>
+      </section>
     </div>
-    <div class="badges" id="badges"></div>
-  </section>
-  <section id="s-stats">
-    <h2>Statistics<span class="sp"></span><button id="reset" title="reset the session statistics">Reset</button></h2>
-    <table id="stats"></table>
-  </section>
-  <section id="s-settings">
-    <h2>Settings</h2>
-    <div class="row"><label for="bl">Backlight</label><input type="range" id="bl" min="5" max="100" step="5"><span id="blv"></span></div>
-    <div class="row"><label for="saver">Screen saver</label>
-      <select id="saver" title="dim the backlight after this long without a touch on the Mate (remote requests do not count)"><option value="off">never</option><option>1</option><option>5</option><option>10</option><option>30</option></select><span class="dim">min</span>
-      <span id="dimmed" class="dim" hidden>dimmed</span><button id="wake" title="restart the idle timer and brighten the display">Wake</button></div>
-    <div class="row"><label for="backleds">Back LEDs</label><input type="checkbox" id="backleds" title="the baud scale and the line on the back of the Mate (the set rate, the rate the board sends, UART activity)"></div>
-    <div class="row"><label for="rotation">Rotation</label>
-      <select id="rotation" title="turn the display 180 degrees (in the controller; the screenshot stays as it is)"><option value="0">0°</option><option value="180">180°</option></select></div>
-    <div class="row"><label for="boot">Boot screen</label>
-      <select id="boot" title="the page the Mate shows after a start; last = the page it was on"><option value="menu">Menu</option><option value="power">Power</option><option value="port">Port</option><option value="last">Last</option></select></div>
-    <div class="row"><label for="wheel">Wheel</label>
-      <select id="wheel" title="physical wheel direction on the Mate (Normal = the existing direction; remote wheel commands stay literal)"><option value="normal">Normal</option><option value="inverted">Inverted</option></select></div>
-    <div class="row"><label for="matets">Mate timestamps</label>
-      <select id="matets" title="UART log timestamps on the Mate's own screen (runtime, not saved)"><option value="off">off</option><option value="on">on</option></select></div>
-    <div class="row"><label for="dispfit">Display fit</label>
-      <select id="dispfit" title="display view on the Mate: fill the screen or fit inside the rounded corners (runtime, not saved)"><option value="fill">fill</option><option value="inside">inside</option></select></div>
-    <div class="row"><label for="corner">Corner radius</label><input type="number" id="corner" min="2" max="120" step="2" title="the rounded-corner mask radius in px (saved)"><span class="dim">px</span></div>
-    <div class="row"><label>Current conversion</label>
-      <button data-c="stock">stock compensation</button><button data-c="raw">raw INA228</button></div>
-    <div class="row"><label>Firmware</label><span id="fwv">…</span><button id="fwup" hidden></button><button id="fwcheck" title="ask GitHub for the latest release">Check</button></div>
-    <p class="dim" id="fwst" hidden></p>
-    <p class="dim" id="dev"></p>
-  </section>
-  <section id="s-logic">
-    <h2>Logic analyzer<span class="dim" style="text-transform:none;letter-spacing:0;font-weight:400">&nbsp;· the port's two pins, 4 MS/s</span><span class="sp"></span>
-      <select id="latrig" title="when the capture starts"><option value="edge">any edge</option><option value="start">I2C START</option><option value="now">now</option></select>
-      <select id="lams" title="length"><option value="20">20 ms</option><option value="100">100 ms</option><option value="0" selected>0.5 s</option></select>
-      <label><input type="checkbox" id="lai2c" checked> I2C</label>
-      <label title="capture again and again (like a scope's AUTO: an edge, or after 0.3 s anyway)"><input type="checkbox" id="larun"> run</label>
-      <button id="lago">Capture</button></h2>
-    <canvas id="lacv"></canvas>
-    <p class="dim" id="lainfo"></p>
-  </section>
-  <section id="s-board">
-    <h2>Board in the XIAO socket<span class="sp"></span><button id="probe" title="identify it again over SWD">Probe</button><button id="readpins" title="show / hide its pin state, read over SWD (the target's debug domain wakes for a moment: ~1 mA)">Pins</button><label id="pinwatchl" hidden title="read the pins every 2 s (the target draws ~1 mA more meanwhile)"><input type="checkbox" id="pinwatch"> watch</label></h2>
-    <table id="boardt"></table>
-    <div id="pinsv" class="xiao" hidden></div>
-    <p class="dim" id="pinst" hidden></p>
-  </section>
-  <section id="s-chart">
-    <h2>Current<span class="sp"></span><span id="tbs"></span></h2>
-    <div id="chartwrap"><canvas id="chart"></canvas><div id="tip"></div></div>
-  </section>
-  <section id="s-uart">
-    <h2><span id="ptitle">UART</span><span class="dim" id="board" style="text-transform:none;letter-spacing:0;font-weight:400"></span><span class="sp"></span><span><i class="led" id="ledrx"></i>RX <span id="rx" class="dim"></span></span>
-      <span><i class="led" id="ledtx"></i>TX <span id="tx" class="dim"></span></span></h2>
-    <div class="row">
-      <button class="u" data-t="grove">Grove</button><button class="u" data-t="xiao">XIAO</button>
-      <span class="dim">·</span>
-      <button class="u" data-m="uart">UART</button><button class="u" data-m="i2c" title="I2C (on XIAO it starts as the sniffer)">I2C</button><button class="u" data-m="io">IO</button>
-      <select id="role" title="I2C role — master: the tester (on XIAO: D6 SCL / D7 SDA, the board in the socket as a slave or a 3.3 V sensor with the socket empty); device: a simulated sensor"><option>master</option><option>sniff</option><option>device</option></select>
-      <label id="pulabel" title="XIAO port, I2C / IO: the Mate's internal pull-ups on D6 / D7 (~45 kΩ) for a bus whose own are weak or missing"><input type="checkbox" id="pullups"> pull-ups</label>
-      <select id="emu" title="emulated I2C device (a DS3231 gets this PC's time)"><option>ds3231</option></select>
-      <span id="emuset" hidden><select id="emuat" title="its address"></select> <span id="emuvals"></span><button id="emugo" title="what the emulated device measures">Set</button></span>
-      <select id="iotype" title="IO mode (DHT, ultrasonic, output: Grove only)"><option>levels</option><option>dht</option><option>ultrasonic</option><option>output</option></select>
-      <button class="u" id="outhi" title="IO output: release pin 1 (high)">H</button><button class="u" id="outlo" title="IO output: drive pin 1 low">L</button>
-      <span id="uartctl"><label for="baud">Baud</label>
-      <select id="baud"></select>
-      <button id="auto" title="measure the target's rate (needs traffic)">Auto</button>
-      <span id="abres" class="dim"></span></span>
-      <span class="sp" style="flex:1"></span>
-      <label><input type="checkbox" id="ts" checked> time</label>
-      <label><input type="checkbox" id="follow" checked> follow</label>
-      <button id="clear" title="clear this view (the Mate keeps its scrollback)">Clear</button>
-      <button id="save">Save log</button>
-    </div>
-    <pre id="plive" class="plive"></pre>
-    <div id="log"></div>
-    <form class="console" id="console" autocomplete="off">
-      <input id="cmd" placeholder="send to the target (Enter sends, arrows up / down = history)" spellcheck="false">
-      <select id="eol" title="line ending"><option value="lf">LF</option><option value="cr">CR</option><option value="crlf">CR LF</option><option value="none">none</option></select>
-      <button>Send</button>
-    </form>
-  </section>
-  <section id="s-display">
-    <h2>Display<span class="sp"></span><button id="shot">Snapshot</button></h2>
-    <canvas id="screen" width="296" height="240"></canvas>
-    <p class="dim" id="shotinfo">Snapshot = what the Mate display shows right now (~140 KB).</p>
-  </section>
-  <section id="s-live">
-    <h2>Board display<span class="sp"></span><span class="dim" id="bdinfo"></span>
-      <select id="bdtarget" title="the UART the frames come from"><option value="xiao">XIAO</option><option value="grove">Grove</option></select>
-      <button id="bdtoggle">Start</button></h2>
-    <canvas id="bdv" tabindex="0" width="296" height="240" hidden></canvas>
-    <p class="dim" id="bdhelp">The board's own picture (frames over its UART, docs/DISPLAY.md). Start takes the Mate's CDC port and UART mode; click the picture, then the keys go to the board (arrows, letters, digits, Enter, Esc, Space, Ctrl, Shift, Alt, F1–F12).</p>
-  </section>
+    <section id="s-uart">
+      <h2><span>UART</span><span class="dim" id="board" style="text-transform:none;letter-spacing:0;font-weight:400"></span><span class="sp"></span><span><i class="led" id="ledrx"></i>RX <span id="rx" class="dim"></span></span>
+        <span><i class="led" id="ledtx"></i>TX <span id="tx" class="dim"></span></span></h2>
+      <p class="dim" id="uartsum"></p>
+      <div class="row">
+        <a class="btnlink" href="#port">Port settings</a>
+        <span class="sp" style="flex:1"></span>
+        <label><input type="checkbox" id="ts" checked> time</label>
+        <label><input type="checkbox" id="follow" checked> follow</label>
+        <button id="clear" title="clear this view (the Mate keeps its scrollback)">Clear</button>
+        <button id="save">Save log</button>
+      </div>
+      <div id="log"></div>
+      <form class="console" id="console" autocomplete="off">
+        <input id="cmd" aria-label="Command to send to the target" placeholder="Type a command" title="Enter sends, Up and Down browse command history" spellcheck="false">
+        <select id="eol" title="line ending"><option value="lf">LF</option><option value="cr">CR</option><option value="crlf">CR LF</option><option value="none">none</option></select>
+        <button>Send</button>
+      </form>
+    </section>
+  </div>
+
+  <div id="view-port" class="view" hidden>
+    <section id="s-port">
+      <h2><span id="ptitle">Port</span><span class="dim" id="portsum" style="text-transform:none;letter-spacing:0;font-weight:400"></span><span class="sp"></span><a class="btnlink" href="#uart">UART log</a></h2>
+      <div class="row">
+        <button class="u" data-t="grove">Grove</button><button class="u" data-t="xiao">XIAO</button>
+        <span class="dim">·</span>
+        <button class="u" data-m="uart">UART</button><button class="u" data-m="i2c" title="I2C (on XIAO it starts as the sniffer)">I2C</button><button class="u" data-m="io">IO</button>
+        <select id="role" title="I2C role — master: the tester (on XIAO: D6 SCL / D7 SDA, the board in the socket as a slave or a 3.3 V sensor with the socket empty); device: a simulated sensor"><option>master</option><option>sniff</option><option>device</option></select>
+        <label id="pulabel" title="XIAO port, I2C / IO: the Mate's internal pull-ups on D6 / D7 (~45 kΩ) for a bus whose own are weak or missing"><input type="checkbox" id="pullups"> pull-ups</label>
+        <select id="emu" title="emulated I2C device (a DS3231 gets this PC's time)"><option>ds3231</option></select>
+        <span id="emuset" hidden><select id="emuat" title="its address"></select> <span id="emuvals"></span><button id="emugo" title="what the emulated device measures">Set</button></span>
+        <select id="iotype" title="IO mode (DHT, ultrasonic, output: Grove only)"><option>levels</option><option>dht</option><option>ultrasonic</option><option>output</option></select>
+        <button class="u" id="outhi" title="IO output: release pin 1 (high)">H</button><button class="u" id="outlo" title="IO output: drive pin 1 low">L</button>
+        <span id="uartctl"><label for="baud">Baud</label>
+        <select id="baud"></select>
+        <button id="auto" title="measure the target's rate (needs traffic)">Auto</button>
+        <span id="abres" class="dim"></span></span>
+      </div>
+      <pre id="plive" class="plive"></pre>
+      <p class="dim" id="porthint">The port routing applies to the UART bridge, I2C master/sniffer/simulator and IO modes. Logic analyzer works on the same two pins in any mode.</p>
+    </section>
+    <section id="s-logic">
+      <h2>Logic analyzer<span class="dim" style="text-transform:none;letter-spacing:0;font-weight:400">&nbsp;· the port's two pins, 4 MS/s</span><span class="sp"></span>
+        <select id="latrig" title="when the capture starts"><option value="edge">any edge</option><option value="start">I2C START</option><option value="now">now</option></select>
+        <select id="lams" title="length"><option value="20">20 ms</option><option value="100">100 ms</option><option value="0" selected>0.5 s</option></select>
+        <label><input type="checkbox" id="lai2c" checked> I2C</label>
+        <label title="capture again and again (like a scope's AUTO: an edge, or after 0.3 s anyway)"><input type="checkbox" id="larun"> run</label>
+        <button id="lago">Capture</button></h2>
+      <canvas id="lacv"></canvas>
+      <p class="dim" id="lainfo"></p>
+    </section>
+  </div>
+
+  <div id="view-display" class="view" hidden>
+    <section id="s-live">
+      <h2>Board display<span class="sp"></span><span class="dim" id="bdinfo"></span>
+        <select id="bdtarget" title="the UART the frames come from"><option value="xiao">XIAO</option><option value="grove">Grove</option></select>
+        <button id="bdtoggle">Start</button></h2>
+      <canvas id="bdv" tabindex="0" width="296" height="240" hidden></canvas>
+      <p class="dim" id="bdhelp">The board's own picture (frames over its UART, docs/DISPLAY.md). Start takes the Mate's CDC port and UART mode; click the picture, then the keys go to the board (arrows, letters, digits, Enter, Esc, Space, Ctrl, Shift, Alt, F1–F12).</p>
+    </section>
+    <section id="s-display">
+      <h2>Mate snapshot<span class="sp"></span><button id="shot">Snapshot</button></h2>
+      <canvas id="screen" width="296" height="240"></canvas>
+      <p class="dim" id="shotinfo">Snapshot = what the Mate display shows right now (~140 KB).</p>
+    </section>
+  </div>
+
+  <div id="view-board" class="view" hidden>
+    <section id="s-board">
+      <h2>Board in the XIAO socket<span class="sp"></span><button id="probe" title="identify it again over SWD / UART">Probe</button><button id="readpins" title="read the XIAO pin state over SWD (the target's debug domain wakes for a moment: ~1 mA)">Read pins</button><label id="pinwatchl" title="read the pins every 2 s (the target draws ~1 mA more meanwhile)"><input type="checkbox" id="pinwatch"> watch</label></h2>
+      <div class="boardgrid">
+        <div>
+          <table id="boardt"></table>
+          <p class="dim" id="pinst">XIAO nRF52840 pin states are read over SWD; with another board in the socket the pinout still shows the physical pins.</p>
+        </div>
+        <div class="pinbox" id="pinbox">
+          <div class="pinctl"><button id="pinzin" title="zoom in">+</button><button id="pinzout" title="zoom out">−</button><button id="pinzreset" title="reset zoom">Reset</button><span class="dim">wheel = zoom · drag = move</span></div>
+          <svg id="pinmap" viewBox="0 0 760 380" role="img" aria-label="XIAO pinout of the board in the socket"><title>XIAO pinout</title><g id="pinzoom"></g></svg>
+        </div>
+      </div>
+      <table id="pintable" hidden></table>
+    </section>
+  </div>
+
+  <div id="view-mate" class="view" hidden>
+    <section id="s-settings">
+      <h2>Mate settings</h2>
+      <div class="row"><label for="bl">Backlight</label><input type="range" id="bl" min="5" max="100" step="5"><span id="blv"></span></div>
+      <div class="row"><label for="saver">Screen saver</label>
+        <select id="saver" title="dim the backlight after this long without a touch on the Mate (remote requests do not count)"><option value="off">never</option><option>1</option><option>5</option><option>10</option><option>30</option></select><span class="dim">min</span>
+        <span id="dimmed" class="dim" hidden>dimmed</span><button id="wake" title="restart the idle timer and brighten the display">Wake</button></div>
+      <div class="row"><label for="backleds">Back LEDs</label><input type="checkbox" id="backleds" title="the baud scale and the line on the back of the Mate (the set rate, the rate the board sends, UART activity)"></div>
+      <div class="row"><label for="rotation">Rotation</label>
+        <select id="rotation" title="turn the display 180 degrees (in the controller; the screenshot stays as it is)"><option value="0">0°</option><option value="180">180°</option></select></div>
+      <div class="row"><label for="boot">Boot screen</label>
+        <select id="boot" title="the page the Mate shows after a start; last = the page it was on"><option value="menu">Menu</option><option value="power">Power</option><option value="port">Port</option><option value="last">Last</option></select></div>
+      <div class="row"><label for="wheel">Wheel</label>
+        <select id="wheel" title="physical wheel direction on the Mate (Normal = the existing direction; remote wheel commands stay literal)"><option value="normal">Normal</option><option value="inverted">Inverted</option></select></div>
+      <div class="row"><label for="matets">Mate timestamps</label>
+        <select id="matets" title="UART log timestamps on the Mate's own screen (runtime, not saved)"><option value="off">off</option><option value="on">on</option></select></div>
+      <div class="row"><label for="dispfit">Display fit</label>
+        <select id="dispfit" title="display view on the Mate: fill the screen or fit inside the rounded corners (runtime, not saved)"><option value="fill">fill</option><option value="inside">inside</option></select></div>
+      <div class="row"><label for="corner">Corner radius</label><input type="number" id="corner" min="2" max="120" step="2" title="the rounded-corner mask radius in px (saved)"><span class="dim">px</span></div>
+      <div class="row"><label>Current conversion</label>
+        <button data-c="stock">stock compensation</button><button data-c="raw">raw INA228</button></div>
+      <div class="row"><label>Firmware</label><span id="fwv">…</span><button id="fwup" hidden></button><button id="fwcheck" title="ask GitHub for the latest release">Check</button></div>
+      <p class="dim" id="fwst" hidden></p>
+      <p class="dim" id="dev"></p>
+    </section>
+  </div>
 </main>
 <script>
 "use strict";
 const $ = id => document.getElementById(id);
+const theme = getComputedStyle(document.documentElement);
 const RANGES = ["µA range", "mA range", "A range", "range ?"];
 const BAUDS = [300, 1200, 2400, 4800, 9600, 19200, 38400, 57600, 74880, 115200, 230400, 250000, 460800, 500000, 921600, 1000000, 1500000, 2000000, 3000000, 4000000, 5000000];
-const TBS = [["2.4 s", 0], ["12 s", 1], ["60 s", 2], ["5 min", 3]];
-let st = null, tb = 0, lastSeq = -1, bootMs = 0, failures = 0, lastRx = null, lastTx = null;
+const FIRMWARE_TBS = [["2.4 s", 0], ["12 s", 1], ["60 s", 2], ["5 min", 3]];
+const ROLLING_TBS = [["1 s", 1], ["10 s", 10], ["60 s", 60]];
+let st = null, tb = 0, spanS = 10, lastSeq = -1, bootMs = 0, failures = 0, lastRx = null, lastTx = null;
 const logLines = [];
 
 function si(v, unit, digits = 4) {
@@ -196,7 +316,29 @@ function si(v, unit, digits = 4) {
   const [s, p] = a === 0 ? [1, ""] : a >= 1e3 ? [1e3, "k"] : a >= 0.99995 ? [1, ""] : a >= 0.99995e-3 ? [1e-3, "m"] : a >= 0.99995e-6 ? [1e-6, "µ"] : [1e-9, "n"];
   return (v / s).toPrecision(digits) + " " + p + unit;
 }
+function fmtA(a) {
+  if (a === null || a === undefined || !isFinite(a)) return "—";
+  const x = Math.abs(a);
+  if (x < 1e-6) return (a * 1e9).toFixed(0) + " nA";
+  if (x < 1e-5) return (a * 1e6).toFixed(2) + " µA";
+  if (x < 1e-4) return (a * 1e6).toFixed(1) + " µA";
+  if (x < 1e-3) return (a * 1e6).toFixed(0) + " µA";
+  if (x < 1e-2) return (a * 1e3).toFixed(3) + " mA";
+  if (x < 1e-1) return (a * 1e3).toFixed(2) + " mA";
+  if (x < 1) return (a * 1e3).toFixed(1) + " mA";
+  return a.toFixed(3) + " A";
+}
+function fmtV(v) { return isFinite(v) ? v.toFixed(3) + " V" : "—"; }
+function fmtP(w) {
+  if (!isFinite(w)) return "—";
+  const x = Math.abs(w);
+  if (x < 1e-3) return (w * 1e6).toFixed(1) + " µW";
+  if (x < 1) return (w * 1e3).toFixed(2) + " mW";
+  return w.toFixed(3) + " W";
+}
+function fmtMilli(v, unit) { return isFinite(v) ? v.toFixed(4) + " " + unit : "—"; }
 function dur(s) {
+  s = Math.max(0, Math.floor(s || 0));
   const h = Math.floor(s / 3600), m = Math.floor(s / 60) % 60, x = s % 60;
   return (h ? h + ":" : "") + String(m).padStart(2, "0") + ":" + String(x).padStart(2, "0");
 }
@@ -204,16 +346,16 @@ function dur(s) {
 const POST = {method: "POST", headers: {"X-Dmctl": "1"}};
 async function get(url, type = "json") {
   const c = new AbortController();
-  const t = setTimeout(() => c.abort(), 6000);
+  const t = setTimeout(() => c.abort(), 12000);
   try {
     const r = await fetch(url, {signal: c.signal, cache: "no-store"});
-    if (!r.ok) throw new Error(r.status);
+    if (!r.ok) throw new Error((await r.text()).trim() || r.status);
     return type === "json" ? await r.json() : await r.arrayBuffer();
   } finally { clearTimeout(t); }
 }
 async function post(url) {
   const r = await fetch(url, POST);
-  if (!r.ok) throw new Error(r.status);
+  if (!r.ok) throw new Error((await r.text()).trim() || r.status);
   return r.json();
 }
 async function set(params) {
@@ -222,7 +364,6 @@ async function set(params) {
   pollStatus();
   return text;
 }
-
 
 /* ── logic analyzer: the port's two pins, captured by the Mate (dmctl la) ── */
 let la = null; /* {s: Uint8Array of 2-bit samples, rate, block, trig, names, i2c: [[sample, text]]} */
@@ -256,15 +397,16 @@ function laI2c(s, blockSamples) {
 function laFmt(t) { return t >= 1 ? t.toFixed(3) + " s" : t >= 1e-3 ? (t * 1e3).toFixed(3) + " ms" : (t * 1e6).toFixed(1) + " µs"; }
 function laDraw() {
   const cv = $("lacv"), dpr = window.devicePixelRatio || 1, W = cv.clientWidth, H = cv.clientHeight;
+  if (!W || !H) return;
   cv.width = W * dpr; cv.height = H * dpr;
   const g = cv.getContext("2d"); g.setTransform(dpr, 0, 0, dpr, 0, 0); g.clearRect(0, 0, W, H);
   g.font = "12px ui-monospace,monospace";
-  if (!la) { g.fillStyle = "#8a96a3"; g.fillText("no capture yet — Capture", 10, 20); return; }
+  if (!la) { g.fillStyle = theme.getPropertyValue("--dim"); g.fillText("no capture yet — Capture", 10, 20); return; }
   const n = la.s.length, a = Math.floor(laView[0] * n), b = Math.max(a + 2, Math.ceil(laView[1] * n));
   const lane = [[30, 64], [92, 126]], L = 46;
   for (let k = 0; k < 2; k++) {
-    g.fillStyle = "#8a96a3"; g.fillText(la.names[k], 4, lane[k][0] + 22);
-    g.strokeStyle = k ? "#e6c22f" : "#2fe6ac"; g.beginPath();
+    g.fillStyle = theme.getPropertyValue("--dim"); g.fillText(la.names[k], 4, lane[k][0] + 22);
+    g.strokeStyle = k ? theme.getPropertyValue("--warn") : theme.getPropertyValue("--uart"); g.beginPath();
     let py = null;
     for (let x = 0; x < W - L; x++) {
       const i0 = a + Math.floor((b - a) * x / (W - L)), i1 = Math.max(i0 + 1, a + Math.floor((b - a) * (x + 1) / (W - L)));
@@ -278,17 +420,17 @@ function laDraw() {
   }
   /* the trigger */
   const xOf = i => L + (i - a) / (b - a) * (W - L);
-  if (la.trig >= a && la.trig < b) { g.strokeStyle = "#ace62f"; g.beginPath(); g.moveTo(xOf(la.trig), 20); g.lineTo(xOf(la.trig), 136); g.stroke(); }
+  if (la.trig >= a && la.trig < b) { g.strokeStyle = theme.getPropertyValue("--accent"); g.beginPath(); g.moveTo(xOf(la.trig), 20); g.lineTo(xOf(la.trig), 136); g.stroke(); }
   /* I2C above the lanes where there is room */
   if ($("lai2c").checked) {
-    let lastX = -1e9; g.fillStyle = "#e6e9ee";
+    let lastX = -1e9; g.fillStyle = theme.getPropertyValue("--fg");
     for (const [i, t] of la.i2c) {
       if (i < a || i >= b) continue;
       const x = xOf(i), w = g.measureText(t).width;
       if (x - lastX > 8) { g.fillText(t, x, 14); lastX = x + w; }
     }
   }
-  g.fillStyle = "#8a96a3";
+  g.fillStyle = theme.getPropertyValue("--dim");
   g.fillText(laFmt(a / la.rate), L, H - 4);
   const e = laFmt(b / la.rate); g.fillText(e, W - g.measureText(e).width - 2, H - 4);
   $("lainfo").textContent = `${n} samples, ${laFmt(n / la.rate)} at ${la.rate / 1e6} MS/s · trigger at ${laFmt(la.trig / la.rate)} · ${la.i2c.length} I2C transactions · wheel = zoom, drag = move, double-click = all`;
@@ -302,18 +444,18 @@ async function laCapture() {
   try {
     /* run: short captures (20 ms unless shorter is chosen), an edge or after 0.3 s anyway */
     const ms = run ? Math.min(+$("lams").value || 20, 20) : $("lams").value;
-    let st = await post(`/api/la?arm=${$("latrig").value}&ms=${ms}`);
-    for (let k = 0; k < 120 && st.state !== "done"; k++) {
+    let s = await post(`/api/la?arm=${$("latrig").value}&ms=${ms}`);
+    for (let k = 0; k < 120 && s.state !== "done"; k++) {
       await new Promise(r => setTimeout(r, 100));
-      if (run && k === 3 && st.state === "armed") st = await post(`/api/la?arm=now&ms=${ms}`);
-      else st = await get("/api/la");
+      if (run && k === 3 && s.state === "armed") s = await post(`/api/la?arm=now&ms=${ms}`);
+      else s = await get("/api/la");
     }
-    if (st.state !== "done") { $("lainfo").textContent = "nothing captured (no trigger in 12 s)"; return; }
+    if (s.state !== "done") { $("lainfo").textContent = "nothing captured (no trigger in 12 s)"; return; }
     $("lainfo").textContent = "reading…";
-    const s = laUnpack(await get("/api/la/data", "buf"));
+    const smp = laUnpack(await get("/api/la/data", "buf"));
     const P = st_port();
     const names = P.mode === "i2c" ? ["SCL", "SDA"] : P.port === "grove" ? ["pin 1", "pin 2"] : ["D6", "D7"];
-    la = {s, rate: st.rate, trig: st.trig, names, i2c: laI2c(s, 0)};
+    la = {s: smp, rate: s.rate, trig: s.trig, names, i2c: laI2c(smp, 0)};
     if (!run) laView = [0, 1];
     laDraw();
   } catch (e) { $("lainfo").textContent = "failed: " + e; }
@@ -348,6 +490,10 @@ function st_port() { return (st && st.port) || {mode: "uart", port: "grove"}; }
 })();
 
 /* ── status ─────────────────────────────────────────── */
+function fmtHostRow(k, v) {
+  const tr = document.createElement("tr"), a = document.createElement("td"), b = document.createElement("td");
+  a.textContent = k; b.textContent = v; tr.append(a, b); return tr;
+}
 function renderStatus(s) {
   $("ver").textContent = s.version;
   $("up").textContent = "up " + dur(s.uptime_s);
@@ -358,22 +504,44 @@ function renderStatus(s) {
     el.replaceChildren(num, sm);
   };
   if (s.ina) { big("U", s.U, "V"); big("I", s.I, "A"); big("P", s.P, "W"); }
-  else { $("U").textContent = "–"; $("I").textContent = "INA228 error"; $("P").textContent = "–"; }
+  else for (const id of ["U", "I", "P"]) $(id).textContent = "–";
   const b = [[RANGES[s.range] || "?", ""], [s.rate + " S/s", ""]];
-  if (!s.raw) b.push(["stock compensation", "on"]);
+  b.push(s.raw ? ["Raw INA228", ""] : ["Stock compensation", "on"]);
+  if (!s.ina) b.push(["INA228 error", "err"]);
   /* The HW range stays in mA after > ~7.4 mA; µA readings there are ~±20 µA noisy. */
   if (s.range === 1 && Math.abs(s.I) < 1e-3) b.push(["mA range stuck: µA readings ±20 µA — unplug the target to return to the µA range", "warnb"]);
   if (!s.calib) b.push(["no calibration", "err"]);
   if (s.i2c_errors) b.push([s.i2c_errors + " I²C errors", "err"]);
+  if (s.caps && !s.caps.stream) b.push(["host stream unavailable · firmware chart", "warnb"]);
   $("badges").replaceChildren(...b.map(([t, c]) => Object.assign(document.createElement("span"), {className: "badge " + c, textContent: t})));
   const S = s.stats, rows = [["I avg", si(S.I_avg, "A")], ["I min", si(S.I_min, "A")], ["I max", si(S.I_max, "A")],
     ["P max", si(S.P_max, "W")], ["Charge", si(S.Q_Ah, "Ah")], ["Energy", si(S.E_Wh, "Wh")], ["Time", dur(S.t_s)]];
-  $("stats").replaceChildren(...rows.map(([k, v]) => { const tr = document.createElement("tr"); tr.innerHTML = "<td></td><td></td>"; tr.cells[0].textContent = k; tr.cells[1].textContent = v; return tr; }));
+  $("stats").replaceChildren(...rows.map(([k, v]) => fmtHostRow(k, v)));
+  const M = s.measure, hostOk = !!(s.caps.host_stats && M.available);
+  $("mstart").hidden = !hostOk; $("mstop").hidden = !hostOk;
+  $("mstart").disabled = !hostOk || M.running;
+  $("mstop").disabled = !hostOk || !M.running;
+  $("statsbadge").textContent = hostOk ? (M.running ? "host · measuring" : M.started ? "host · stopped" : "host · idle") : "firmware only";
+  $("statsbadge").className = "badge " + (hostOk && !M.running ? "warnb" : hostOk ? "on" : "");
+  $("statsnote").textContent = hostOk
+    ? "Host window from the sample stream (trapezoid integration; gaps over 1 s skipped). Start / Stop / Reset control this window and Reset also resets the Mate's firmware session."
+    : "Host sample stream unavailable on this firmware, showing the Mate's session statistics only. Reset still uses the firmware's reset-stats.";
+  const hrows = hostOk && M.started ? [
+    ["I min", fmtA(M.I_min)], ["I avg", fmtA(M.I_avg)], ["I RMS", fmtA(M.I_rms)], ["I max", fmtA(M.I_max)],
+    ["U min", fmtV(M.U_min)], ["U avg", fmtV(M.U_avg)], ["U RMS", fmtV(M.U_rms)], ["U max", fmtV(M.U_max)],
+    ["P min", fmtP(M.P_min)], ["P avg", fmtP(M.P_avg)], ["P RMS", fmtP(M.P_rms)], ["P max", fmtP(M.P_max)],
+    ["Charge", fmtMilli(M.Q_mAh, "mAh")], ["Energy", fmtMilli(M.E_mWh, "mWh")], ["Time", dur(M.t_s)], ["Samples", String(M.samples)],
+  ] : hostOk ? [["waiting", "no stream samples yet"]] : [];
+  $("stats-host").replaceChildren(...hrows.map(([k, v]) => fmtHostRow(k, v)));
+  $("stats-host").hidden = hrows.length === 0;
   const u = s.uart;
   document.querySelectorAll("button[data-t]").forEach(e => e.classList.toggle("sel", e.dataset.t === u.target));
   const P = s.port, uartMode = P.mode === "uart";
   document.querySelectorAll("button[data-m]").forEach(e => e.classList.toggle("sel", e.dataset.m === P.mode));
   $("ptitle").textContent = P.mode === "io" ? "IO " + P.io : P.mode === "i2c" ? "I2C " + P.role : P.mode.toUpperCase();
+  $("portsum").textContent = "· " + (P.port === "grove" ? "Grove" : "XIAO") + " · " + (P.mode === "uart" ? u.baud + " Bd" : P.mode === "i2c" ? P.role : "IO " + P.io);
+  $("uartsum").textContent = P.mode === "uart" ? (P.port === "grove" ? "Grove" : "XIAO") + " · " + u.baud + " Bd · " + s.version
+    : "Port is in " + P.mode.toUpperCase() + " mode — open Port settings to return to UART.";
   const role = $("role");
   role.hidden = P.mode !== "i2c";
   if (document.activeElement !== role) role.value = P.role;
@@ -391,13 +559,12 @@ function renderStatus(s) {
     ["bootloader", B.bootloader], ["SWD IDCODE", B.idcode !== "00000000" ? B.idcode : ""],
     ["device id", B.deviceid !== "0000000000000000" ? B.deviceid : ""],
     ["state", B.state + (B.present ? ", draws current" : ", nothing in the socket")]];
-  $("boardt").replaceChildren(...brows.filter(r => r[1]).map(([k, v]) => { const tr = document.createElement("tr"); tr.innerHTML = "<td></td><td></td>"; tr.cells[0].textContent = k; tr.cells[1].textContent = v; return tr; }));
+  $("boardt").replaceChildren(...brows.filter(r => r[1]).map(([k, v]) => fmtHostRow(k, v)));
   const io = $("iotype");
   io.hidden = P.mode !== "io";
   if (document.activeElement !== io) io.value = P.io;
   $("outhi").hidden = $("outlo").hidden = !(P.mode === "io" && P.io === "output");
   $("plive").hidden = uartMode;
-  /* the baud and the console only mean something while the pins are the UART */
   $("uartctl").hidden = $("console").hidden = !uartMode;
   $("plive").textContent = P.live;
   const sel = $("baud");
@@ -411,8 +578,9 @@ function renderStatus(s) {
   $("ledtx").classList.toggle("tx", lastTx !== null && u.tx !== lastTx);
   lastRx = u.rx; lastTx = u.tx;
   $("abres").textContent = u.autobaud === 1 ? "measuring…" : u.autobaud === 2 ? `measured ~${u.autobaud_measured} Bd` : u.autobaud === 3 ? "no rate found (traffic?)" : "";
-  const bl = $("bl");
-  if (document.activeElement !== bl) { bl.value = s.backlight; $("blv").textContent = s.backlight + " %"; }
+  const bl = $("bl"), blKnown = s.backlight >= 5 && s.backlight <= 100;
+  bl.closest(".row").hidden = !blKnown;
+  if (document.activeElement !== bl && blKnown) { bl.value = s.backlight; $("blv").textContent = s.backlight + " %"; }
   for (const id of ["saver", "backleds", "wake", "rotation", "boot"]) $(id).closest(".row").hidden = s.saver === undefined; /* an older firmware */
   if (s.saver !== undefined) {
     if (document.activeElement !== $("saver")) $("saver").value = s.saver ? String(s.saver) : "off";
@@ -430,6 +598,15 @@ function renderStatus(s) {
   if (document.activeElement !== $("corner")) $("corner").value = s.corner_r;
   document.querySelectorAll("button[data-c]").forEach(e => e.classList.toggle("sel", (e.dataset.c === "raw") === s.raw));
   $("dev").textContent = `served over USB by dmctl web · free internal RAM ${Math.round(s.heap_internal / 1024)} KB · last reset: ${s.last_reset}${s.coredump === "ok" || s.coredump === "corrupt" ? " · a crash core dump is stored: dmctl coredump" : ""}`;
+  const rolling = !!(s.caps && s.caps.rolling_chart);
+  if (rolling !== chartRolling) { chartRolling = rolling; buildSpans(rolling); pollChart(); }
+  $("chartmode").textContent = rolling
+    ? `host stream ${Math.round(s.stream.rate)} S/s · rolling ${spanS} s · ${s.stream.lost} lost / ${s.stream.bad} bad`
+    : "firmware chart · host stream unavailable";
+  const bn = $("pinboardname");
+  if (bn) bn.textContent = (B.chip || B.uart_chip || "XIAO").slice(0, 28);
+  const bs = $("pinboardsub");
+  if (bs) bs.textContent = (B.firmware || B.uart_firmware || B.summary || "").slice(0, 48);
 }
 async function pollStatus() {
   try {
@@ -442,73 +619,217 @@ async function pollStatus() {
   }
 }
 
-/* ── chart ──────────────────────────────────────────── */
-let cols = null, binUs = 10000;
-function decadeLabel(d) {
-  const u = ["nA", "nA", "nA", "µA", "µA", "µA", "mA", "mA", "mA", "A", "A", "A"][d + 9];
-  return u ? Math.pow(10, ((d % 3) + 3) % 3) + " " + u : "1e" + d + " A";
+/* ── chart: rolling 1 / 10 / 60 s from the host stream (Android parity) ── */
+class CurrentScale {
+  constructor() { this.range = null; this.log = false; this.manual = null; this.shrinkSince = null; }
+  update(minValue, maxValue, log, locked, manual, nowMs) {
+    const rounded = amperes => {
+      const padded = Math.max(amperes * 1.1, 1e-9);
+      const unit = Math.pow(10, Math.floor(Math.log10(padded)));
+      return unit * (padded <= unit ? 1 : padded <= 2 * unit ? 2 : padded <= 5 * unit ? 5 : 10);
+    };
+    let target;
+    if (manual) target = manual;
+    else if (log) target = {low: Math.floor(minValue), high: Math.max(Math.ceil(maxValue), Math.floor(minValue) + 1)};
+    else target = {
+      low: minValue < 0 ? -rounded(Math.abs(minValue)) : 0,
+      high: maxValue > 0 || minValue >= 0 ? rounded(maxValue) : 0,
+    };
+    const current = this.range;
+    const sameManual = manual === this.manual || (manual && this.manual && manual.low === this.manual.low && manual.high === this.manual.high);
+    let next;
+    if (!current || log !== this.log || !sameManual) next = target;
+    else if (locked || manual) next = current;
+    else if (minValue < current.low || maxValue > current.high) next = {low: Math.min(current.low, target.low), high: Math.max(current.high, target.high)};
+    else if (target.high - target.low <= (current.high - current.low) * 0.7) {
+      if (this.shrinkSince === null) this.shrinkSince = nowMs;
+      if (nowMs - this.shrinkSince >= 2000) next = target; else return current;
+    } else next = current;
+    this.range = next; this.log = log; this.manual = manual; this.shrinkSince = null;
+    return next;
+  }
+}
+let chart = {cols: [], binUs: 10000, n: 0};
+let chartRolling = null, chartRange = null, chartScale = new CurrentScale();
+let hold = false, logScale = false, lockRange = false, showManual = false, manual = null;
+let cursorsOn = false, cursorA = 0.25, cursorB = 0.75;
+function buildSpans(rolling) {
+  const list = rolling ? ROLLING_TBS : FIRMWARE_TBS;
+  $("tbs").replaceChildren(...list.map(([label, val]) => {
+    const b = document.createElement("button");
+    b.textContent = label; b.dataset.span = String(val);
+    b.onclick = () => {
+      if (hold) return;
+      if (rolling) spanS = val; else tb = val;
+      markSpan(); pollChart();
+    };
+    return b;
+  }));
+  markSpan();
+}
+function markSpan() {
+  $("tbs").querySelectorAll("button").forEach(b => {
+    const val = +b.dataset.span;
+    b.classList.toggle("sel", chartRolling ? spanS === val : tb === val);
+  });
+}
+function updateChartControls() {
+  $("hold").textContent = hold ? "Resume" : "Hold";
+  $("hold").classList.toggle("sel", hold);
+  $("logbtn").classList.toggle("sel", logScale);
+  $("lockrange").classList.toggle("sel", lockRange);
+  $("manualbtn").classList.toggle("sel", showManual);
+  $("cursorsbtn").classList.toggle("sel", cursorsOn);
+  $("logbtn").disabled = hold;
+  $("lockrange").disabled = hold || showManual;
+  $("manualbtn").disabled = hold || logScale;
+  $("manualrow").hidden = !showManual;
+  $("cursorrow").hidden = !cursorsOn;
+  $("tbs").querySelectorAll("button").forEach(b => { b.disabled = hold; });
+  const low = parseFloat(String($("minma").value).replace(",", "."));
+  const high = parseFloat(String($("maxma").value).replace(",", "."));
+  const valid = isFinite(low) && isFinite(high) && low < high && high - low >= 1e-6;
+  $("applyrange").disabled = hold || logScale || !valid;
+  $("minma").disabled = $("maxma").disabled = hold || logScale;
 }
 function drawChart() {
   const cv = $("chart"), dpr = window.devicePixelRatio || 1;
   const W = cv.clientWidth, H = cv.clientHeight;
-  cv.width = W * dpr; cv.height = H * dpr;
+  if (!W || !H) return;
+  cv.width = Math.round(W * dpr); cv.height = Math.round(H * dpr);
   const g = cv.getContext("2d");
-  g.scale(dpr, dpr);
+  g.setTransform(dpr, 0, 0, dpr, 0, 0);
   g.clearRect(0, 0, W, H);
-  if (!cols || !cols.length) { g.fillStyle = "#8a949f"; g.fillText("no data", 10, 20); return; }
-  const L = 58, R = 8, T = 8, B = 22, pw = W - L - R, ph = H - T - B, n = 240;
+  const n = chart.cols.length;
+  if (!n) { g.fillStyle = theme.getPropertyValue("--dim"); g.font = "12px Montserrat,system-ui,sans-serif"; g.fillText("waiting for samples", 10, 20); drawChart.geom = null; return; }
+  const L = 62, R = 20, T = cursorsOn ? 42 : 12, B = 22, pw = W - L - R, ph = H - T - B;
+  if (pw <= 10 || ph <= 10) return;
+  const axis = v => logScale ? Math.log10(Math.max(v, 1e-9)) : v;
   let lo = Infinity, hi = -Infinity;
-  for (const c of cols) if (isFinite(c[0])) { lo = Math.min(lo, Math.max(c[0], 1e-7)); hi = Math.max(hi, c[1]); }
-  if (!isFinite(lo)) { lo = 1e-6; hi = 1e-3; }
-  let dlo = Math.floor(Math.log10(Math.max(lo, 1e-7))), dhi = Math.ceil(Math.log10(Math.max(hi, 1e-7)));
-  if (dhi - dlo < 2) dhi = dlo + 2;
-  const y = v => T + ph - (Math.log10(Math.max(v, Math.pow(10, dlo))) - dlo) / (dhi - dlo) * ph;
-  const x = i => L + (i + (n - cols.length)) / n * pw;
-  g.font = "11px system-ui,sans-serif"; g.textBaseline = "middle"; g.textAlign = "right";
-  for (let d = dlo; d <= dhi; d++) {
-    const yy = Math.round(y(Math.pow(10, d))) + .5;
-    g.strokeStyle = "#262c34"; g.beginPath(); g.moveTo(L, yy); g.lineTo(L + pw, yy); g.stroke();
-    g.fillStyle = "#8a949f"; g.fillText(decadeLabel(d), L - 6, yy);
+  for (const c of chart.cols) if (isFinite(c[0])) { lo = Math.min(lo, axis(c[0])); hi = Math.max(hi, axis(c[1])); }
+  if (!isFinite(lo)) { g.fillStyle = theme.getPropertyValue("--dim"); g.font = "12px Montserrat,system-ui,sans-serif"; g.fillText("waiting for samples", 10, 20); drawChart.geom = null; return; }
+  if (!hold) chartRange = chartScale.update(lo, hi, logScale, lockRange, manual, performance.now());
+  const range = chartRange || {low: lo, high: hi === lo ? lo + 1 : hi};
+  const span = range.high - range.low || 1;
+  const y = v => T + ph - (axis(v) - range.low) / span * ph;
+  const x = i => L + (i + 0.5) / n * pw;
+  g.font = "11px Montserrat,system-ui,sans-serif"; g.textBaseline = "middle"; g.textAlign = "right";
+  const GRID = 4;
+  for (let k = 0; k <= GRID; k++) {
+    const v = range.low + span * k / GRID;
+    const amp = logScale ? Math.pow(10, v) : v;
+    const yy = Math.round(T + ph - ph * k / GRID) + .5;
+    g.strokeStyle = theme.getPropertyValue("--grid"); g.beginPath(); g.moveTo(L, yy); g.lineTo(L + pw, yy); g.stroke();
+    g.fillStyle = theme.getPropertyValue("--dim"); g.fillText(fmtA(amp), L - 6, yy);
   }
-  g.textAlign = "center"; g.textBaseline = "top";
-  const span = n * binUs / 1e6;
-  for (let k = 0; k <= 4; k++) {
-    const xx = L + k / 4 * pw;
-    g.fillText(k === 4 ? "now" : "-" + +(span * (1 - k / 4)).toPrecision(3) + " s", xx, T + ph + 6);
+  const gridX = 4;
+  for (let k = 1; k < gridX; k++) {
+    const xx = Math.round(L + pw * k / gridX) + .5;
+    g.strokeStyle = theme.getPropertyValue("--grid"); g.beginPath(); g.moveTo(xx, T); g.lineTo(xx, T + ph); g.stroke();
   }
-  const bw = pw / n + 0.6;
-  g.fillStyle = "#1d5a92";
-  cols.forEach((c, i) => { if (isFinite(c[0])) { const a = y(c[1]), b = y(c[0]); g.fillRect(x(i), a, bw, Math.max(b - a, 1)); } });
-  g.strokeStyle = "#fff"; g.lineWidth = 1.4; g.beginPath();
+  const spanSec = chart.binUs * n / 1e6;
+  g.textBaseline = "top"; g.textAlign = "left";
+  g.fillStyle = theme.getPropertyValue("--dim");
+  g.fillText("-" + +(spanSec).toPrecision(3) + " s", L, T + ph + 6);
+  g.textAlign = "right";
+  g.fillText("now", L + pw, T + ph + 6);
+  g.save();
+  g.beginPath(); g.rect(L, T, pw, ph); g.clip();
+  const dx = pw / n, bw = Math.max(1, dx + 0.6);
+  g.fillStyle = theme.getPropertyValue("--env");
+  for (let i = 0; i < n; i++) {
+    const c = chart.cols[i];
+    if (!isFinite(c[0])) continue;
+    const a = y(c[1]), b = y(c[0]);
+    g.fillRect(L + i * dx, a, bw, Math.max(b - a, 1));
+  }
+  g.strokeStyle = theme.getPropertyValue("--fg"); g.lineWidth = 1.4; g.beginPath();
   let pen = false;
-  cols.forEach((c, i) => { if (isFinite(c[2])) { const xx = x(i) + bw / 2, yy = y(c[2]); pen ? g.lineTo(xx, yy) : g.moveTo(xx, yy); pen = true; } else pen = false; });
+  for (let i = 0; i < n; i++) {
+    const c = chart.cols[i];
+    if (isFinite(c[2])) {
+      const xx = x(i), yy = y(c[2]);
+      if (pen) g.lineTo(xx, yy); else g.moveTo(xx, yy);
+      pen = true;
+    } else pen = false;
+  }
   g.stroke();
-  drawChart.geom = {L, pw, n};
+  g.restore();
+  drawChart.geom = {L, pw, n, T, ph};
+  if (cursorsOn) {
+    const ia = Math.min(n - 1, Math.max(0, Math.round(cursorA * (n - 1))));
+    const ib = Math.min(n - 1, Math.max(0, Math.round(cursorB * (n - 1))));
+    for (const idx of [ia, ib]) {
+      const xx = L + (idx + 0.5) / n * pw;
+      g.strokeStyle = theme.getPropertyValue("--fg"); g.lineWidth = 1; g.beginPath(); g.moveTo(xx, T); g.lineTo(xx, T + ph); g.stroke();
+    }
+    const a = chart.cols[ia], b = chart.cols[ib];
+    const am = a ? a[2] : NaN, bm = b ? b[2] : NaN;
+    const dt = Math.abs(ib - ia) * chart.binUs / 1e6;
+    const di = isFinite(am) && isFinite(bm) ? bm - am : NaN;
+    g.textAlign = "left"; g.textBaseline = "alphabetic";
+    g.fillStyle = theme.getPropertyValue("--fg");
+    g.fillText(`A ${fmtA(am)}   B ${fmtA(bm)}`, 3, 12);
+    g.fillStyle = theme.getPropertyValue("--dim");
+    g.fillText(`Δt ${dt.toFixed(3)} s   ΔI ${fmtA(di)}`, 3, 27);
+    $("curread").textContent = `A ${fmtA(am)} · B ${fmtA(bm)} · Δt ${dt.toFixed(3)} s · ΔI ${fmtA(di)}`;
+  }
 }
 async function pollChart() {
+  if (hold || chartRolling === null) return;
   try {
-    const buf = await get("/api/chart?tb=" + tb, "bin");
-    const dv = new DataView(buf);
-    binUs = dv.getUint32(0, true);
-    const n = dv.getUint32(4, true);
-    cols = [];
-    for (let i = 0; i < n; i++) cols.push([0, 1, 2].map(k => dv.getFloat32(8 + 12 * i + 4 * k, true)));
+    if (chartRolling) {
+      const plotW = Math.max(160, ($("chart").clientWidth || 600) - 62 - 20);
+      const cols = Math.max(16, Math.min(2048, Math.floor(plotW / 2)));
+      const buf = await get(`/api/power/chart?span=${spanS}&cols=${cols}`, "bin");
+      if (hold) return;
+      const dv = new DataView(buf);
+      chart.binUs = dv.getUint32(0, true);
+      const n = dv.getUint32(4, true);
+      chart.cols = [];
+      for (let i = 0; i < n; i++) chart.cols.push([0, 1, 2].map(k => dv.getFloat32(8 + 12 * i + 4 * k, true)));
+      chart.n = n;
+    } else {
+      const buf = await get("/api/chart?tb=" + tb, "bin");
+      if (hold) return;
+      const dv = new DataView(buf);
+      chart.binUs = dv.getUint32(0, true);
+      const n = Math.min(240, dv.getUint32(4, true));
+      const total = 240, arr = Array.from({length: total}, () => [NaN, NaN, NaN]);
+      for (let i = 0; i < n; i++) arr[total - n + i] = [0, 1, 2].map(k => dv.getFloat32(8 + 12 * i + 4 * k, true));
+      chart.cols = arr; chart.n = total;
+    }
     drawChart();
   } catch (e) {}
 }
+$("hold").onclick = () => { hold = !hold; updateChartControls(); if (!hold) pollChart(); else drawChart(); };
+$("logbtn").onclick = () => { if (hold) return; logScale = !logScale; if (logScale) { showManual = false; manual = null; } lockRange = false; updateChartControls(); drawChart(); };
+$("lockrange").onclick = () => { if (hold) return; lockRange = !lockRange; updateChartControls(); drawChart(); };
+$("manualbtn").onclick = () => { if (hold || logScale) return; showManual = !showManual; if (!showManual) manual = null; lockRange = false; updateChartControls(); drawChart(); };
+$("applyrange").onclick = () => {
+  const low = parseFloat(String($("minma").value).replace(",", "."));
+  const high = parseFloat(String($("maxma").value).replace(",", "."));
+  if (!isFinite(low) || !isFinite(high) || low >= high || high - low < 1e-6) return;
+  manual = {low: low / 1000, high: high / 1000};
+  drawChart();
+};
+$("minma").oninput = updateChartControls; $("maxma").oninput = updateChartControls;
+$("cursorsbtn").onclick = () => { cursorsOn = !cursorsOn; updateChartControls(); drawChart(); };
+$("curA").oninput = e => { cursorA = +e.target.value; drawChart(); };
+$("curB").oninput = e => { cursorB = +e.target.value; drawChart(); };
 $("chart").addEventListener("mousemove", ev => {
-  const G = drawChart.geom, tip = $("tip");
-  if (!G || !cols) return;
-  const r = ev.target.getBoundingClientRect(), i = Math.floor((ev.clientX - r.left - G.L) / G.pw * G.n) - (G.n - cols.length);
-  const c = cols[i];
+  const G = drawChart.geom, tip = $("tip"), n = chart.cols.length;
+  if (!G || !n) return;
+  const r = ev.target.getBoundingClientRect(), i = Math.floor((ev.clientX - r.left - G.L) / G.pw * n);
+  const c = chart.cols[i];
   if (!c || !isFinite(c[2])) { tip.style.display = "none"; return; }
-  tip.textContent = `${si(c[2], "A")}  (${si(c[0], "A")} … ${si(c[1], "A")})  -${((cols.length - 1 - i) * binUs / 1e6).toFixed(2)} s`;
+  tip.textContent = `${fmtA(c[2])}  (${fmtA(c[0])} … ${fmtA(c[1])})  -${((n - 1 - i) * chart.binUs / 1e6).toFixed(2)} s`;
   tip.style.display = "block";
-  tip.style.left = Math.min(ev.clientX - r.left + 12, r.width - tip.offsetWidth - 4) + "px";
+  tip.style.left = Math.max(0, Math.min(ev.clientX - r.left + 12, r.width - tip.offsetWidth - 4)) + "px";
   tip.style.top = (ev.clientY - r.top + 12) + "px";
 });
 $("chart").addEventListener("mouseleave", () => $("tip").style.display = "none");
-window.addEventListener("resize", drawChart);
+window.addEventListener("resize", () => { drawChart(); if (!hold && chartRolling) pollChart(); });
 
 /* ── UART log ───────────────────────────────────────── */
 /* Wall-clock time of the Mate's boot, so line timestamps (ms since boot) show as local time.
@@ -715,8 +1036,8 @@ async function bdStop() {
 }
 $("bdtoggle").onclick = () => bdRun ? bdStop() : bdStart();
 /* a display already running (started in another tab or through the API): show it right away */
-get("/api/display/state").then(st => {
-  if (st.running && !bdRun) { bdSeq = -1; bdSize = ""; bdUi(true, "attached"); $("bdv").hidden = false; bdLoop(); }
+get("/api/display/state").then(s => {
+  if (s.running && !bdRun) { bdSeq = -1; bdSize = ""; bdUi(true, "attached"); $("bdv").hidden = false; bdLoop(); }
 }).catch(() => {});
 $("bdv").addEventListener("keydown", e => {
   const u = HIDKEYS[e.code];
@@ -733,6 +1054,127 @@ $("bdv").addEventListener("keyup", e => {
 });
 $("bdv").addEventListener("blur", bdReleaseAll);
 addEventListener("pagehide", () => { if (bdRun) navigator.sendBeacon("/api/display/stop"); }); /* the server releases held keys */
+
+/* ── XIAO pinout SVG (Board tab), data from /api/pins like dmctl pins ── */
+const PIN_TOP = ["5V", "GND", "3V3", "D10", "D9", "D8", "D7"], PIN_BOT = ["D0", "D1", "D2", "D3", "D4", "D5", "D6"];
+const SVGNS = "http://www.w3.org/2000/svg";
+let pinView = {scale: 1, tx: 0, ty: 0}, pinDragging = null, pinTimer = null;
+function svgEl(tag, attrs, text) {
+  const e = document.createElementNS(SVGNS, tag);
+  for (const [k, v] of Object.entries(attrs || {})) e.setAttribute(k, String(v));
+  if (text !== undefined) e.textContent = text;
+  return e;
+}
+function renderPinmap(rows, age) {
+  const zoom = $("pinzoom");
+  if (!zoom) return;
+  const by = Object.fromEntries((rows || []).map(p => [p.pin, p]));
+  const b = st && st.board ? st.board : {};
+  const g = document.createDocumentFragment();
+  /* the XIAO board body, USB connector on the left, like the display's pins view */
+  g.append(svgEl("rect", {x: 170, y: 80, width: 420, height: 220, rx: 28, class: "board"}));
+  g.append(svgEl("rect", {x: 112, y: 160, width: 58, height: 60, rx: 8, class: "usb"}));
+  g.append(svgEl("rect", {x: 120, y: 172, width: 34, height: 36, rx: 4, class: "usbslot"}));
+  g.append(svgEl("text", {x: 380, y: 184, class: "boardname", "text-anchor": "middle", id: "pinboardname"}, (b.chip || b.uart_chip || "XIAO").slice(0, 28)));
+  g.append(svgEl("text", {x: 380, y: 208, class: "boardsub", "text-anchor": "middle", id: "pinboardsub"}, (b.firmware || b.uart_firmware || b.summary || "").slice(0, 48)));
+  g.append(svgEl("text", {x: 380, y: 234, class: "boardsub", "text-anchor": "middle"}, "XIAO pinout · 5V / GND / 3V3 / D0–D10"));
+  const drawPin = (name, i, top) => {
+    const x = 200 + i * 60;
+    const p = by[name];
+    const isPower = !name.startsWith("D");
+    const level = p ? ({"1": "H", "0": "L"}[p.level] || "-") : "?";
+    const padY = top ? 48 : 292;
+    const stemY1 = top ? 68 : 280, stemY2 = top ? 80 : 292;
+    g.append(svgEl("line", {x1: x, y1: stemY1, x2: x, y2: stemY2, stroke: "#282828", "stroke-width": 2}));
+    const padCls = p ? "pad " + (level === "H" || level === "L" ? level : "X") : isPower ? "pad missing" : "pad X";
+    g.append(svgEl("rect", {x: x - 14, y: padY, width: 28, height: 20, rx: 4, class: padCls}));
+    g.append(svgEl("text", {x, y: padY + 14, class: "lv" + (level === "H" || level === "L" ? "" : " x"), "text-anchor": "middle"}, p ? (level === "H" ? "H" : level === "L" ? "L" : "-") : isPower ? "" : "?"));
+    const nameY = top ? 18 : 354, roleY = top ? 36 : 330;
+    g.append(svgEl("text", {x, y: nameY, class: "pinname"}, name));
+    let role = "", cls = "pinrole";
+    if (p) {
+      role = p.role || p.owner || "";
+      if (p.owner && p.owner !== "GPIO") cls += " per";
+      else if (p.role === "off") cls += " off";
+    } else if (isPower) { role = "power"; cls += " pwr"; }
+    g.append(svgEl("text", {x, y: roleY, class: cls}, role));
+    const title = p
+      ? `${p.pin} · ${p.nrf} · ${p.owner} ${p.role} · dir ${p.dir} · pull ${p.pull} · level ${level}`
+      : `${name} · ${isPower ? "power pin" : "not read"}`;
+    const hit = svgEl("rect", {x: x - 25, y: top ? 0 : 270, width: 50, height: top ? 82 : 110, fill: "transparent"});
+    hit.append(svgEl("title", {}, title));
+    g.append(hit);
+  };
+  PIN_TOP.forEach((n, i) => drawPin(n, i, true));
+  PIN_BOT.forEach((n, i) => drawPin(n, i, false));
+  zoom.replaceChildren(g);
+  applyPinZoom();
+  const table = $("pintable"), list = rows || [];
+  if (list.length) {
+    const head = document.createElement("tr");
+    ["pin", "nRF", "owner", "role", "dir", "pull", "level"].forEach(t => { const th = document.createElement("th"); th.textContent = t; head.append(th); });
+    table.replaceChildren(head, ...list.map(p => {
+      const tr = document.createElement("tr");
+      [p.pin, p.nrf, p.owner, p.role, p.dir, p.pull, ({"1": "H", "0": "L"}[p.level] || "-")].forEach(v => { const td = document.createElement("td"); td.textContent = v; tr.append(td); });
+      return tr;
+    }));
+    table.hidden = false;
+  } else {
+    table.replaceChildren(); table.hidden = true;
+  }
+  $("pinst").textContent = list.length
+    ? `read over SWD ${age ?? "?"} ms ago · hover a pin for its peripheral, direction and pull`
+    : `no SWD pin state: needs a XIAO nRF52840 answering on SWD${b.chip || b.uart_chip ? " (board: " + (b.chip || b.uart_chip) + ")" : ""}. The pinout still shows the XIAO socket pins.`;
+}
+function applyPinZoom() {
+  const zoom = $("pinzoom");
+  if (zoom) zoom.setAttribute("transform", `translate(${pinView.tx} ${pinView.ty}) scale(${pinView.scale})`);
+}
+function pinPoint(ev) {
+  const svg = $("pinmap"), pt = svg.createSVGPoint();
+  pt.x = ev.clientX; pt.y = ev.clientY;
+  return pt.matrixTransform(svg.getScreenCTM().inverse());
+}
+function pinZoomAt(p, factor) {
+  const old = pinView.scale, next = Math.min(6, Math.max(0.6, old * factor));
+  if (next === old) return;
+  pinView.tx = p.x - (p.x - pinView.tx) * (next / old);
+  pinView.ty = p.y - (p.y - pinView.ty) * (next / old);
+  pinView.scale = next;
+  applyPinZoom();
+}
+(() => {
+  const svg = $("pinmap"), box = $("pinbox");
+  svg.addEventListener("wheel", ev => { ev.preventDefault(); pinZoomAt(pinPoint(ev), ev.deltaY < 0 ? 1.2 : 1 / 1.2); }, {passive: false});
+  svg.addEventListener("pointerdown", ev => { pinDragging = {pt: pinPoint(ev), tx: pinView.tx, ty: pinView.ty}; box.classList.add("dragging"); svg.setPointerCapture(ev.pointerId); });
+  svg.addEventListener("pointermove", ev => {
+    if (!pinDragging) return;
+    const p = pinPoint(ev);
+    pinView.tx = pinDragging.tx + p.x - pinDragging.pt.x;
+    pinView.ty = pinDragging.ty + p.y - pinDragging.pt.y;
+    applyPinZoom();
+  });
+  const end = ev => { pinDragging = null; box.classList.remove("dragging"); if (ev && svg.hasPointerCapture && svg.hasPointerCapture(ev.pointerId)) svg.releasePointerCapture(ev.pointerId); };
+  svg.addEventListener("pointerup", end); svg.addEventListener("pointercancel", end);
+  $("pinzin").onclick = () => pinZoomAt({x: 380, y: 190}, 1.3);
+  $("pinzout").onclick = () => pinZoomAt({x: 380, y: 190}, 1 / 1.3);
+  $("pinzreset").onclick = () => { pinView = {scale: 1, tx: 0, ty: 0}; applyPinZoom(); };
+})();
+async function readPins(timeout = 2) {
+  $("pinst").textContent = "reading pins over SWD…";
+  try {
+    const r = await get(`/api/pins?timeout=${timeout}`);
+    renderPinmap(r.pins, r.age_ms);
+  } catch (e) {
+    renderPinmap([], null);
+    $("pinst").textContent = "pin read failed: " + e.message;
+  }
+}
+$("readpins").onclick = () => readPins(2);
+$("pinwatch").onchange = e => {
+  clearInterval(pinTimer); pinTimer = null;
+  if (e.target.checked) { readPins(2); pinTimer = setInterval(() => readPins(1), 2000); }
+};
 
 /* ── controls ───────────────────────────────────────── */
 BAUDS.forEach(b => $("baud").add(new Option(b, b)));
@@ -769,69 +1211,23 @@ function emuSet() {
 }
 $("emugo").onclick = emuSet;
 $("probe").onclick = () => set({probe: 1});
-/* ── the board's pins, drawn like the display's pins view ── */
-const PIN_TOP = ["5V", "GND", "3V3", "D10", "D9", "D8", "D7"], PIN_BOT = ["D0", "D1", "D2", "D3", "D4", "D5", "D6"];
-function pinCell(name, p, top) {
-  /* one column: the function, the level, the name (mirrored below the board) */
-  const fn = document.createElement("div"), lv = document.createElement("div"), nm = document.createElement("div");
-  nm.className = "nm"; nm.textContent = name;
-  if (!p) { fn.className = "fn pwr"; fn.textContent = name.startsWith("D") ? "?" : ""; lv.className = "lv X"; lv.textContent = ""; }
-  else {
-    const level = {"1": "H", "0": "L"}[p.level] || "-";
-    fn.className = "fn " + (p.owner !== "GPIO" ? "per" : p.role === "off" ? "off" : "");
-    fn.textContent = p.role;
-    lv.className = "lv " + (level === "-" ? "X" : level);
-    lv.textContent = level;
-    const t = `${p.pin} · ${p.nrf} · ${p.owner} ${p.role} · dir ${p.dir} · pull ${p.pull} · level ${level}`;
-    fn.title = lv.title = nm.title = t;
-  }
-  return top ? [fn, lv, nm] : [nm, lv, fn];
-}
-function drawPins(r) {
-  const v = $("pinsv"), info = $("pinst");
-  info.hidden = false;
-  if (!r.pins.length) { v.hidden = true; info.textContent = "no pin state: needs a XIAO nRF52840 answering on SWD"; return; }
-  const by = Object.fromEntries(r.pins.map(p => [p.pin, p]));
-  const cells = [];
-  /* rows 1-2 + names on row 3's top edge: function, level, name above the body; mirrored below */
-  PIN_TOP.forEach((n, i) => pinCell(n, by[n], true).forEach((e, k) => { e.style.gridColumn = i + 2; e.style.gridRow = k + 1; cells.push(e); }));
-  PIN_BOT.forEach((n, i) => pinCell(n, by[n], false).forEach((e, k) => { e.style.gridColumn = i + 2; e.style.gridRow = k + 5; cells.push(e); }));
-  const usb = Object.assign(document.createElement("div"), {className: "usb", title: "USB"});
-  const body = Object.assign(document.createElement("div"), {className: "body", textContent: "XIAO nRF52840"});
-  v.replaceChildren(usb, body, ...cells);
-  v.hidden = false;
-  info.textContent = `read over SWD ${r.age_ms ?? "?"} ms ago · hover a pin for its peripheral, direction and pull`;
-}
-async function readPins() {
-  if (!$("pinsv").childElementCount) { $("pinst").hidden = false; $("pinst").textContent = "reading…"; }
-  try {
-    const r = await get("/api/pins");
-    if ($("readpins").classList.contains("sel")) drawPins(r); /* not if hidden meanwhile */
-  }
-  catch (e) { $("pinst").hidden = false; $("pinst").textContent = "failed: " + e; }
-}
-let pinTimer = null;
-function showPins(on) {
-  /* the Pins button toggles the view; hiding it also stops watching */
-  $("readpins").classList.toggle("sel", on);
-  $("pinwatchl").hidden = !on;
-  if (on) { readPins(); return; }
-  $("pinsv").hidden = $("pinst").hidden = true;
-  $("pinsv").replaceChildren();
-  $("pinwatch").checked = false;
-  clearInterval(pinTimer); pinTimer = null;
-}
-$("readpins").onclick = () => showPins(!$("readpins").classList.contains("sel"));
-if (location.hash === "#pins") showPins(true); /* a link straight to the pins */
-$("pinwatch").onchange = e => {
-  clearInterval(pinTimer); pinTimer = null;
-  if (e.target.checked) { readPins(); pinTimer = setInterval(readPins, 2000); }
-};
 $("emu").onchange = () => { emuFields(); emuSet(); };
 $("outhi").onclick = () => set({out: 1});
 $("outlo").onclick = () => set({out: 0});
 document.querySelectorAll("button[data-c]").forEach(e => e.onclick = () => set({comp: e.dataset.c}));
-$("reset").onclick = () => set({reset: 1});
+async function measureAction(action) {
+  try {
+    const r = await fetch("/api/measure?action=" + action, POST);
+    if (!r.ok) throw new Error((await r.text()).trim() || r.status);
+    await r.json();
+  } catch (e) {
+    $("statsnote").textContent = "measurement " + action + " failed: " + e.message;
+  }
+  pollStatus();
+}
+$("reset").onclick = () => measureAction("reset");
+$("mstart").onclick = () => measureAction("start");
+$("mstop").onclick = () => measureAction("stop");
 $("bl").oninput = e => $("blv").textContent = e.target.value + " %";
 $("bl").onchange = async e => { /* the Mate's reply is the value it applied (steps of 5) */
   const m = /backlight=(\d+)/.exec(await set({backlight: e.target.value}));
@@ -846,12 +1242,6 @@ $("matets").onchange = e => set({timestamps: e.target.value});
 $("dispfit").onchange = e => set({fit: e.target.value});
 $("corner").onchange = e => set({corner: e.target.value});
 $("wake").onclick = () => set({wake: 1});
-$("tbs").replaceChildren(...TBS.map(([t, k]) => {
-  const b = Object.assign(document.createElement("button"), {textContent: t});
-  b.onclick = () => { tb = k; document.querySelectorAll("#tbs button").forEach((x, j) => x.classList.toggle("sel", j === k)); pollChart(); };
-  b.classList.toggle("sel", k === 0);
-  return b;
-}));
 
 /* ── firmware update over USB from the latest GitHub release (dmctl update) ── */
 let fwTimer = null;
@@ -883,6 +1273,45 @@ $("fwup").onclick = async () => {
 };
 fwPoll();
 
+/* ── navigation: Workbench on wide screens, Power / UART tabs on narrow (Android) ── */
+const HASH_ALIAS = {tools: "board", settings: "mate", pins: "board", la: "port"};
+const VIEWS = ["workbench", "power", "uart", "port", "display", "board", "mate"];
+const MAIN_VIEWS = ["workbench", "power", "uart"];
+const navLinks = [...document.querySelectorAll("nav a")];
+let boardLoaded = false, snapshotOpened = false;
+function isWide() { return matchMedia("(min-width: 1000px)").matches; }
+function currentView() {
+  let v = (location.hash || "").replace(/^#/, "");
+  v = HASH_ALIAS[v] || v;
+  if (!VIEWS.includes(v)) v = isWide() ? "workbench" : "power";
+  if (isWide() && (v === "power" || v === "uart")) v = "workbench";
+  if (!isWide() && v === "workbench") v = "power";
+  return v;
+}
+function showView() {
+  const view = currentView(), isMain = MAIN_VIEWS.includes(view);
+  const main = $("view-workbench");
+  main.hidden = !isMain;
+  main.classList.toggle("only-power", view === "power");
+  main.classList.toggle("only-uart", view === "uart");
+  for (const name of ["port", "display", "board", "mate"]) $("view-" + name).hidden = view !== name;
+  const activeHash = "#" + (view === "workbench" ? "workbench" : view);
+  for (const link of navLinks) {
+    if (link.getAttribute("href") === activeHash) link.setAttribute("aria-current", "page");
+    else link.removeAttribute("aria-current");
+  }
+  if (isMain) {
+    drawChart();
+    if ($("follow").checked) renderLog();
+  }
+  if (view === "port") laDraw();
+  if (view === "display" && !snapshotOpened) { snapshotOpened = true; $("shot").click(); }
+  if (view === "board" && !boardLoaded) { boardLoaded = true; readPins(2); }
+  updateChartControls();
+}
+addEventListener("hashchange", showView);
+matchMedia("(min-width: 1000px)").addEventListener("change", showView);
+
 /* Sequential polling: a slow link never piles up requests. */
 async function loop() {
   for (let k = 0; ; k++) {
@@ -895,8 +1324,10 @@ async function loop() {
     await new Promise(r => setTimeout(r, Math.max(1000 - (Date.now() - t0), 200)));
   }
 }
+renderPinmap([], null);
+updateChartControls();
+showView();
 loop();
-setTimeout(() => $("shot").click(), 1500); /* one snapshot on load */
 </script>
 </body>
 </html>
