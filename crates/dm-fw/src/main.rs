@@ -116,6 +116,7 @@ async fn main(spawner: Spawner) -> ! {
             mos1: Input::new(p.GPIO16, InputConfig::default()),
             mos2: Input::new(p.GPIO15, InputConfig::default()),
         });
+    dispview::init();
     let app_stack = APP_STACK.take();
     let app_stack_lo = app_stack.mem.as_ptr() as usize;
     let sampler_swi = p.FROM_CPU_INTR2;
@@ -137,6 +138,9 @@ async fn main(spawner: Spawner) -> ! {
                 core1.spawn(flash::core1_task().expect("spawned once"));
                 dap::start(core1, swd, dap_ep, usb::serial(), env!("DM_FW_VERSION"));
                 core1.spawn(sniff::task(sampler).expect("spawned once"));
+                // Decoding on core 0 delayed the UI between SPI DMA transfers. Keep it
+                // on core 1's thread executor so the interrupt-driven sampler can preempt it.
+                core1.spawn(dispview::task().expect("spawned once"));
                 // The update's receiver at the same priority: the USB driver holds one packet
                 // per OUT endpoint and takes the next only once this task has read it, so every
                 // 64 bytes waited for it to be polled (~270 KB/s between the other tasks).
@@ -179,8 +183,6 @@ async fn main(spawner: Spawner) -> ! {
         mux: p.GPIO48,
         rmt: p.RMT,
     };
-    dispview::init();
-    spawner.spawn(dispview::task().expect("spawned once"));
     // and RMT channel 6 on its RX pin for the port's DHT / ultrasonic captures
     let io_rmt = bridge::start(spawner, fast, uart, cdc_rx, stored.baud, stored.grove);
     spawner.spawn(settings::task(stored).expect("spawned once"));

@@ -183,6 +183,29 @@ fn menu() {
 }
 
 #[test]
+fn menu_firmware_mark_stays_visible_during_uart_activity() {
+    let top_margin = r(144, 0, 8, 16);
+    let mut m = model();
+    let mut idle = buffer();
+    render(&ui_xiao(), &m, &mut Canvas::screen(&mut idle).unwrap());
+
+    m.baud = 5_000_000;
+    m.rx_active = true;
+    m.tx_active = true;
+    let mut busy = buffer();
+    render(&ui_xiao(), &m, &mut Canvas::screen(&mut busy).unwrap());
+
+    let mut visible = false;
+    for y in top_margin.y..top_margin.y + top_margin.h {
+        let start = y as usize * WIDTH + top_margin.x as usize;
+        let row = start..start + top_margin.w as usize;
+        assert_eq!(idle[row.clone()], busy[row.clone()]);
+        visible |= busy[row].iter().any(|&pixel| pixel != 0);
+    }
+    assert!(visible);
+}
+
+#[test]
 fn all_icons() {
     let mut m = model();
     m.pc = PcBar {

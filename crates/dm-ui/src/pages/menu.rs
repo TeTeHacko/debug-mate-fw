@@ -128,6 +128,18 @@ fn bubble_line(canvas: &mut Canvas, text: &str, parent: Rect, dy: i32, scroll: O
 pub fn draw(ui: &Ui, model: &Model, canvas: &mut Canvas) {
     canvas.fill(COL_BG);
 
+    // The top margin above the tiles keeps the mark clear of both titles.
+    draw_label(
+        canvas,
+        &MONTSERRAT_14,
+        "r",
+        SCREEN,
+        Anchor::TopMid,
+        (0, 0),
+        Align::Center,
+        COL_FG,
+    );
+
     // The port tile: mode name, target, then baud and the RX / TX words (UART) or the mode's
     // own line (I²C / IO).
     let mode = PortMode::name(ui.port_mode);

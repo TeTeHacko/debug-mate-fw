@@ -159,7 +159,7 @@ pub fn feed(data: &[u8]) {
     }
 }
 
-/// Decodes what [`feed`] queued (core 0's thread executor, below the RX task's priority).
+/// Decodes what [`feed`] queued on core 1's thread executor, below the power sampler.
 #[embassy_executor::task]
 pub async fn task() -> ! {
     let mut buf = [0u8; 2048];

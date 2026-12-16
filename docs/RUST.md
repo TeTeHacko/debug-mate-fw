@@ -36,7 +36,7 @@ This feature enables `std`. The firmware's default build has no dependencies in 
 
 | Core 0 | Core 1 |
 |---|---|
-| USB (embassy-usb), UI + display, UART bridge, port (I²C master, IO), OTA writer, settings, the emulated device's start / stop | the power sampler (INA228, async I²C), CMSIS-DAP, the port sampler (LCD_CAM: sniffer, logic analyzer), OTA receiver |
+| USB (embassy-usb), UI + LCD, UART bridge, port (I²C master, IO), OTA writer, settings, the emulated device's start / stop | the power sampler (INA228, async I²C), display-protocol decoder, CMSIS-DAP, the port sampler (LCD_CAM: sniffer, logic analyzer), OTA receiver |
 
 Flash operations stop the port and power samplers between two steps and park core 1 in RAM
 (`flash::with`). The panic handler saves its record in RTC memory. The next boot moves it to
