@@ -147,7 +147,7 @@ class DmTui(App):
 
     def __init__(self, connect: Callable[[], Any], period: float = 1.0) -> None:
         super().__init__()
-        self.link = dmctl.MateLink(connect)
+        self.link = dmctl.MateLink(connect, dmctl.CLIENT_TUI)
         self.period = period
         self.log_state = LogState()
         self.offline = False
@@ -188,6 +188,10 @@ class DmTui(App):
         self.query_one("#cmd", Input).focus()
         self.poll()
         self.set_interval(self.period, self.poll)
+        self.link.start_heartbeat()  # the Mate's PC icon (DM_REQ_CLIENT) while the TUI runs
+
+    def on_unmount(self) -> None:
+        self.link.stop_heartbeat()
 
     # ── device access (in a thread: USB transfers block) ──
 

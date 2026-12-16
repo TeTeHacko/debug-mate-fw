@@ -1230,12 +1230,89 @@ class Helpers(unittest.TestCase):
                 sys.stdout = old
         self.assertEqual(e.exception.code, 0)
 
+    def test_cli_says_hello(self) -> None:
+        # every command tells the Mate a PC dmctl talks to it (DM_REQ_CLIENT kind 2, version 1)
+        fake = FakeMate()
+        sys.argv = ["dmctl", "target", "grove"]
+        with (
+            unittest.mock.patch.object(dmctl, "find", return_value=fake),
+            unittest.mock.patch.object(dmctl, "lock_guard"),
+        ):
+            dmctl.main()
+        self.assertEqual(fake.out[0], (0x32, dmctl.CLIENT_DMCTL, dmctl.CLIENT_VERSION))
+        self.assertEqual(fake.out[1], (dmctl.SET_TARGET, 1, 0))
+
+    def test_hello_on_older_firmware(self) -> None:
+        # an older firmware STALLs the hello: False, and the command goes on
+        class Old(FakeMate):
+            def ctrl_transfer(self, req_type, req, *a, **kw):
+                if req == dmctl.CLIENT:
+                    raise usb.core.USBError("Pipe error", errno.EPIPE)
+                return super().ctrl_transfer(req_type, req, *a, **kw)
+
+        old = Old()
+        self.assertFalse(dmctl.hello(old))
+        self.assertTrue(dmctl.hello(FakeMate(), dmctl.CLIENT_WEB))
+
+    def test_link_heartbeat(self) -> None:
+        # the long-running clients: a hello on connect, then one per beat; none on old firmware,
+        # none for a link without a client kind, and a beat never looks for a missing Mate
+        fake = FakeMate()
+        link = dmctl.MateLink(lambda: fake, dmctl.CLIENT_WEB)
+        link.beat()
+        self.assertEqual(fake.out, [])  # not connected yet: nothing
+        link.call(lambda d: d.ctrl_transfer(dmctl.REQ_IN, dmctl.GET_VIEW, 0, 0, 8))
+        link.beat()
+        link.beat()
+        hellos = [o for o in fake.out if o[0] == dmctl.CLIENT]
+        self.assertEqual(hellos, [(dmctl.CLIENT, dmctl.CLIENT_WEB, 1)] * 3)
+
+        plain = FakeMate()
+        link = dmctl.MateLink(lambda: plain)
+        link.call(lambda d: None)
+        link.beat()
+        self.assertEqual(plain.out, [])
+
+        class Old(FakeMate):
+            calls = 0
+
+            def ctrl_transfer(self, req_type, req, *a, **kw):
+                if req == dmctl.CLIENT:
+                    Old.calls += 1
+                    raise usb.core.USBError("Pipe error", errno.EPIPE)
+                return super().ctrl_transfer(req_type, req, *a, **kw)
+
+        old = Old()
+        link = dmctl.MateLink(lambda: old, dmctl.CLIENT_TUI)
+        link.call(lambda d: None)
+        link.beat()
+        link.beat()
+        self.assertEqual(Old.calls, 1)  # tried once on connect, never again
+        self.assertIsNotNone(link.dev)  # and the link stays up
+
+    def test_heartbeat_thread(self) -> None:
+        fake = FakeMate()
+        link = dmctl.MateLink(lambda: fake, dmctl.CLIENT_WEB)
+        link.call(lambda d: None)
+        link.start_heartbeat(0.01)
+        deadline = time.monotonic() + 5
+        while len(fake.out) < 4 and time.monotonic() < deadline:
+            time.sleep(0.01)
+        link.stop_heartbeat()
+        self.assertGreaterEqual(len(fake.out), 5)
+        self.assertTrue(
+            all(o == (dmctl.CLIENT, dmctl.CLIENT_WEB, 1) for o in fake.out[:-1])
+        )
+        # stopping clears the icon at once
+        self.assertEqual(fake.out[-1], (dmctl.CLIENT, dmctl.CLIENT_NONE, 1))
+
     def test_no_command_is_status(self) -> None:
         # Bare `dmctl` once died on args.json: status's defaults were never parsed.
         sys.argv = ["dmctl"]
         patch = unittest.mock.patch.object
         with (
             patch(dmctl, "find", return_value=object()),
+            patch(dmctl, "hello", return_value=True),
             patch(dmctl, "status", return_value="S\n"),
             patch(dmctl, "sampler", return_value="smp"),
             patch(dmctl, "lock_read_only", return_value=True),

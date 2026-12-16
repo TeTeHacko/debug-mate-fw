@@ -139,6 +139,13 @@ PREFS, PREFS_KEEP = (
 GET_VIEW = (
     0x31  # IN 8 B: applied page/subview/param/flags, options and stored power view
 )
+# DM_REQ_CLIENT (OUT, no data): who talks to the Mate; wValue = kind, wIndex = hello version. The
+# menu's PC status line shows the client's icon while a hello is younger than 6 s; the long-running
+# clients repeat it every CLIENT_HEARTBEAT_S. Older firmware STALLs it (ignored, not repeated).
+CLIENT = 0x32
+CLIENT_NONE, CLIENT_ANDROID, CLIENT_DMCTL, CLIENT_WEB, CLIENT_TUI = range(5)
+CLIENT_VERSION = 1
+CLIENT_HEARTBEAT_S = 2.0
 STATUS_FLAG_LOOPBACK = (
     1 << 4
 )  # GET_STATUS flags: UART loopback on (valid with LOOPBACK_KNOWN)
@@ -343,6 +350,16 @@ def find(serial: str | None) -> usb.core.Device:
         found = ", ".join(d.serial_number or "?" for d in devs) or "none"
         sys.exit(f"ERROR: need exactly one Mate (found: {found}); use --serial")
     return devs[0]
+
+
+def hello(dev: Any, kind: int = CLIENT_DMCTL) -> bool:
+    """Tell the Mate who talks to it (DM_REQ_CLIENT): its menu shows a PC icon while the hello is
+    fresh. False when the firmware does not know the request (it STALLs; nothing else changes)."""
+    try:
+        dev.ctrl_transfer(REQ_OUT, CLIENT, kind, CLIENT_VERSION, None)
+    except usb.core.USBError:
+        return False
+    return True
 
 
 def sampler(dev: usb.core.Device) -> str:
@@ -2985,10 +3002,15 @@ class MateLink:
     again on the next request, so a reflash or a replugged cable does not need a restart.
     call() serializes all device access (the TUI polls and acts from different threads)."""
 
-    def __init__(self, connect: Callable[[], Any]) -> None:
+    def __init__(self, connect: Callable[[], Any], client: int = CLIENT_NONE) -> None:
         self.connect = connect
         self.dev: Any = None
         self.lock = threading.RLock()
+        # the hello's kind (CLIENT_*, CLIENT_NONE sends none); whether the connected firmware took
+        # it (older ones STALL it)
+        self.client = client
+        self.client_ok = False
+        self._heartbeat: threading.Event | None = None
 
     def call(self, fn: Callable[[Any], Any]) -> Any:
         """fn(dev) under the lock; a USB error drops the device (found again next time)."""
@@ -3005,7 +3027,44 @@ class MateLink:
             self.dev = self.connect()
             if self.dev is None:
                 raise MateMissing("Mate not connected")
+            # a fresh connection: say who we are (once, then only if this firmware knows it)
+            self.client_ok = bool(self.client) and hello(self.dev, self.client)
         return self.dev
+
+    def beat(self) -> None:
+        """One heartbeat: the hello again while the Mate is connected and knows it (a missing Mate
+        is not looked for)."""
+        with self.lock:
+            if self.dev is not None and self.client_ok:
+                try:
+                    hello(self.dev, self.client)
+                except LINK_ERRORS:
+                    self._drop()
+
+    def start_heartbeat(self, period: float = CLIENT_HEARTBEAT_S) -> None:
+        """Repeat the hello every period seconds from a daemon thread until stop_heartbeat()."""
+        if not self.client or self._heartbeat is not None:
+            return
+        stop = self._heartbeat = threading.Event()
+
+        def run() -> None:
+            while not stop.wait(period):
+                with self.lock:  # never a beat after stop_heartbeat()'s clear
+                    if not stop.is_set():
+                        self.beat()
+
+        threading.Thread(target=run, name="dm-heartbeat", daemon=True).start()
+
+    def stop_heartbeat(self) -> None:
+        """Stop the heartbeat and clear the Mate's client icon at once (kind 0)."""
+        if self._heartbeat is None:
+            return
+        self._heartbeat.set()
+        self._heartbeat = None
+        with self.lock:
+            if self.dev is not None and self.client_ok:
+                with contextlib.suppress(*LINK_ERRORS):
+                    hello(self.dev, CLIENT_NONE)
 
     def drop(self) -> None:
         with self.lock:
@@ -4219,6 +4278,7 @@ class WebServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
 
     daemon_threads = True
     on_close: Callable[[], None] | None = None
+    link: MateLink | None = None
 
     def server_close(self) -> None:
         if self.on_close is not None:
@@ -4240,11 +4300,12 @@ def make_web_server(
     display: Callable[[MateLink], WebDisplay] | None = None,
     samples: Callable[[MateLink], WebSamples] | None = None,
     uart: Callable[[MateLink], WebUart] | None = None,
+    client: int = CLIENT_NONE,
 ) -> WebServer:
     """The Web UI server: tools/web/index.html (re-read per request) and its API
     (/api/status|chart|log|screen, POST /api/set|uart) for the page's own origin only (Host and Origin checked) mapped to USB vendor requests."""
     page = Path(__file__).resolve().parent / "web/index.html"
-    link = MateLink(connect)
+    link = MateLink(connect, client)
     upd = WebUpdate(link)
     disp = display(link) if display else WebDisplay(link)
     smp = samples(link) if samples else WebSamples(link)
@@ -4630,10 +4691,13 @@ def make_web_server(
     srv = WebServer((bind, port), Handler)
 
     def close_all() -> None:
+        link.stop_heartbeat()
         uartlog.close()
         smp.close()
 
     srv.on_close = close_all
+    srv.link = link
+    link.start_heartbeat()
     return srv
 
 
@@ -4647,7 +4711,7 @@ def web(args: argparse.Namespace) -> int:
     def display(link: MateLink) -> WebDisplay:
         return WebDisplay(link, None, lambda: lock_path(lock_serial(args)), lease)
 
-    srv = make_web_server(connect, args.bind, args.port, display)
+    srv = make_web_server(connect, args.bind, args.port, display, client=CLIENT_WEB)
     print(f"Web UI over USB: http://{args.bind}:{args.port}/  (Ctrl+C to stop)")
 
     def terminate(signum: int, frame: Any) -> None:
@@ -5362,9 +5426,13 @@ def main() -> int:
             sys.exit("ERROR: --via-rom and --only are options of --bootloader")
         return update_bootarea(args)
     dev = find(args.serial)
+    # the menu's PC icon for a few seconds (no effect on older firmware)
+    told = hello(dev)
 
     if cmd == "status":
         while True:
+            if told and args.watch:
+                hello(dev)  # a heartbeat per refresh
             if args.json:
                 print(json.dumps(web_status(dev)), flush=True)
             else:

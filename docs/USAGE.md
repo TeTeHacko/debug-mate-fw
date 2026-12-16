@@ -127,6 +127,19 @@ They show what the PC does with the Mate right now: each one while it lasts (a r
 Nothing at the bottom: no program on the PC talks to the Mate. (The pictures are drawn from the
 firmware's own font by `tools/gen_pcbar_icons.py`.)
 
+Before the pictograms, an icon says **who** talks to the Mate:
+
+| | Client |
+|---|---|
+| <img src="img/pcbar/client-android.png" width="28" alt="android"> | the Android app |
+| <img src="img/pcbar/client-pc.png" width="28" alt="pc"> | `dmctl` on a PC: a command, `dmctl web` or `dmctl tui` |
+
+A client introduces itself when it opens the Mate (vendor request `CLIENT`, `dm_remote.h`) and the
+long-running ones (the app, `dmctl web`, `dmctl tui`) repeat it every 2 s; the icon goes 6 s after
+the last one, so a single `dmctl` command shows it for 6 s. An older client that does not introduce
+itself shows no icon; an older firmware ignores the request. It is informational only: any program
+can claim any kind.
+
 ### Driving it from the PC
 
 From the PC everything works without touching the Mate:

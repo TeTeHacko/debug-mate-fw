@@ -5,6 +5,7 @@
 #include <string.h>
 
 #include "bridge.h"
+#include "dm_client.h"
 #include "dm_pcbar.h"
 #include "dm_remote.h"
 #include "dm_settings.h"
@@ -87,6 +88,14 @@ static dm_pcact_t s_pcact;
 uint32_t remote_activities(void)
 {
     return dm_pcact_recent(&s_pcact, (uint32_t)(esp_timer_get_time() / 1000));
+}
+
+/* The last client hello (DM_REQ_CLIENT, dm_client.h). Written by the TinyUSB task, read by the UI. */
+static dm_client_t s_client;
+
+dm_client_kind_t remote_client(void)
+{
+    return dm_client_current(&s_client, (uint32_t)(esp_timer_get_time() / 1000));
 }
 
 /* TinyUSB calls this for all vendor requests (weak symbol in usbd.c). */
@@ -446,6 +455,12 @@ bool tud_vendor_control_xfer_cb(uint8_t rhport, uint8_t stage, tusb_control_requ
         ui_get_view(v);
         return reply(rhport, req, v, sizeof v);
     }
+    case DM_REQ_CLIENT:
+        if (req->bmRequestType_bit.direction != TUSB_DIR_OUT) {
+            return false; /* STALL */
+        }
+        dm_client_hello(&s_client, req->wValue, req->wIndex, (uint32_t)(esp_timer_get_time() / 1000));
+        return tud_control_status(rhport, req);
     case DM_REQ_GET_VERSION: {
         const char *v = esp_app_get_description()->version;
         return reply(rhport, req, v, strlen(v));

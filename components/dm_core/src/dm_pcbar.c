@@ -58,6 +58,7 @@ dm_pcact_kind_t dm_pcact_classify(uint8_t request, uint16_t w_value)
     case DM_REQ_COREDUMP_READ:
         return DM_PCACT_CRASH;
     case DM_REQ_STREAM:
+    case DM_REQ_CLIENT: /* the client hello: its own icon, a heartbeat is no activity */
         return DM_PCACT_NONE;
     default: /* status, version, sampler, heap, statistics, graph, port view, diagnostics, … */
         return DM_PCACT_POLL;
