@@ -162,6 +162,8 @@ class WebServer(WebBase):
             "comp=maybe",
             "eol=crcr",
             "pullups=2",
+            "leds=maybe",
+            "backlight_off=2",
             "saver=7",
             "saver=0",
             "backleds=2",
@@ -250,6 +252,27 @@ class WebServer(WebBase):
             ),
             (0, False, False, 180, "last", True, True, True, False),
         )
+
+    def test_dark_flags_backlight_and_led_output(self) -> None:
+        mate = FakeMate()
+        self.devices = [mate]
+        st = json.loads(self.get("/api/status")[1])
+        self.assertEqual(
+            (st["dark_known"], st["backlight_off"], st["leds_off"]),
+            (True, False, False),
+        )
+        self.assertEqual(self.get("/api/set?leds=off", data=b"")[0], 200)
+        self.assertEqual(mate.dark, 1)
+        st = json.loads(self.get("/api/status")[1])
+        self.assertEqual((st["leds_off"], st["backlight_off"]), (True, False))
+        self.assertEqual(self.get("/api/set?backlight_off=1", data=b"")[0], 200)
+        self.assertEqual(mate.dark, 3, "the other DARK bit is preserved")
+        st = json.loads(self.get("/api/status")[1])
+        self.assertEqual((st["leds_off"], st["backlight_off"]), (True, True))
+        self.assertEqual(self.get("/api/set?leds=on", data=b"")[0], 200)
+        self.assertEqual(mate.dark, 2)
+        self.assertEqual(self.get("/api/set?backlight_off=0", data=b"")[0], 200)
+        self.assertEqual(mate.dark, 0)
 
     def test_body_too_large(self) -> None:
         import http.client
@@ -479,6 +502,105 @@ class DisplayApi(unittest.TestCase):
             self.assertNotEqual(code, 404, name)
 
 
+class UartApi(unittest.TestCase):
+    """/api/uart/log|raw|clear: the live CDC console, display frames hidden by default."""
+
+    def setUp(self) -> None:
+        self.ports: list[FakeSerial] = []
+        self.opened: list[tuple[str, int]] = []
+
+        def open_serial(port: str, baud: int) -> FakeSerial:
+            self.opened.append((port, baud))
+            self.ports.append(FakeSerial())
+            return self.ports[-1]
+
+        self.mate = SerialMate()
+        self.srv = dmctl.make_web_server(
+            lambda: self.mate,
+            "127.0.0.1",
+            0,
+            display=lambda link: dmctl.WebDisplay(link, open_serial),
+            uart=lambda link: dmctl.WebUart(link, open_serial),
+        )
+        self.base = f"http://127.0.0.1:{self.srv.server_address[1]}"
+        threading.Thread(target=self.srv.serve_forever, daemon=True).start()
+
+    def tearDown(self) -> None:
+        self.srv.shutdown()
+        self.srv.server_close()
+
+    get = WebBase.get
+    request = WebBase.request
+
+    def post(self, path: str) -> tuple[int, bytes]:
+        return self.get(path, b"")
+
+    def wait_for(self, pred: object, timeout: float = 5) -> dict:
+        deadline = time.monotonic() + timeout
+        last: dict = {}
+        while time.monotonic() < deadline:
+            code, body = self.get("/api/uart/log?after=-1&max=200")
+            self.assertEqual(code, 200)
+            last = json.loads(body)
+            if pred(last):  # type: ignore[operator]
+                return last
+            time.sleep(0.02)
+        self.fail(f"condition not reached, last: {last}")
+
+    def test_text_hides_display_frames_and_raw_modes_show_every_byte(self) -> None:
+        code, body = self.get("/api/uart/log?after=-1&max=200")
+        self.assertEqual(code, 200)
+        self.assertEqual(json.loads(body)["lines"], [])
+        self.assertEqual(self.opened, [("0A1B2C3D4E5F", 115200)])
+        port = self.ports[0]
+        frame = board_frame(1)
+        port.feed(b"boot\r\n" + frame + b"after\n")
+        st = self.wait_for(lambda r: len(r["lines"]) >= 2 and r["frames"] >= 1)
+        texts = [line["text"] for line in st["lines"]]
+        self.assertEqual(texts[:2], ["boot", "after"])
+        self.assertNotIn(".", texts[:2], "display frame bytes are hidden in text mode")
+        self.assertEqual(st["frames"], 1)
+        self.assertEqual(st["errors"], 0)
+        self.assertTrue(all("wall_ms" in line for line in st["lines"]))
+
+        raw = b"boot\r\n" + frame + b"after\n"
+        code, ascii_body = self.get("/api/uart/raw?mode=ascii")
+        self.assertEqual(code, 200)
+        self.assertEqual(ascii_body.decode(), dmctl.raw_ascii(raw))
+        code, hex_body = self.get("/api/uart/raw?mode=hex")
+        self.assertEqual(code, 200)
+        self.assertEqual(hex_body.decode(), dmctl.raw_hex(raw, 0))
+        self.assertIn(b"|boot", hex_body)
+        self.assertEqual(self.get("/api/uart/raw?mode=nope")[0], 400)
+
+        # the raw ring keeps the last 8 KiB with the absolute offset in the hex dump
+        big = b"x" * 10000
+        port.feed(big)
+        st = self.wait_for(lambda r: r["rx"] >= len(raw) + len(big))
+        self.assertGreaterEqual(st["rx"], len(raw) + len(big))
+        code, ascii_body = self.get("/api/uart/raw?mode=ascii")
+        self.assertEqual(len(ascii_body), dmctl.UART_RAW_BYTES)
+        base = len(raw) + len(big) - dmctl.UART_RAW_BYTES
+        code, hex_body = self.get("/api/uart/raw?mode=hex")
+        self.assertEqual(hex_body.split(b"\n", 1)[0][:8], f"{base:08x}".encode())
+
+        # Clear empties the console and the raw ring
+        self.assertEqual(self.post("/api/uart/clear")[0], 200)
+        code, body = self.get("/api/uart/log?after=-1&max=200")
+        self.assertEqual(json.loads(body)["lines"], [])
+        self.assertEqual(self.get("/api/uart/raw?mode=ascii")[1], b"")
+
+    def test_display_start_pauses_the_uart_monitor(self) -> None:
+        # a single reader of the CDC port: starting the display closes the UART port
+        self.assertEqual(self.get("/api/uart/log")[0], 200)
+        port = self.ports[0]
+        self.assertFalse(port.closed)
+        code, body = self.post("/api/display/start")
+        self.assertEqual(code, 200, body)
+        self.assertTrue(port.closed, "the UART monitor released the port")
+        self.post("/api/display/stop")
+
+
 class DisplayLease(unittest.TestCase):
     def test_held_by_someone_else_refuses_and_a_free_mate_is_taken_then_released(
         self,
@@ -688,6 +810,7 @@ class WebOrigin(WebBase):
             "/api/la?arm=now",
             "/api/display/start",
             "/api/measure?action=stop",
+            "/api/uart/clear",
             "/api/nope",
         ):
             h = {"Origin": "http://evil.example", "X-Dmctl": "1"}
@@ -864,6 +987,18 @@ class HostPowerApi(unittest.TestCase):
         self.assertEqual(self.post("/api/measure")[0], 400)
         self.assertEqual(self.post("/api/measure?action=bad")[0], 400)
 
+    def test_power_readings_use_the_mates_smoothed_display_values(self) -> None:
+        # the stream's samples are smoothed like the Mate; GET_STATUS's unsmoothed 200 ms
+        # window (5.01 V / 7.2 mA in FakeMate) is not what the page shows
+        samples = [(1_000_000 + i * 2000, 0.001, 3.3) for i in range(301)]
+        for frame in stream_frames(samples):
+            self.stream.feed(frame)
+        st = self.wait_samples(301)
+        self.assertAlmostEqual(st["U"], 3.3, places=3)
+        self.assertAlmostEqual(st["I"], 0.001, places=5)
+        self.assertAlmostEqual(st["P"], 0.0033, places=6)
+        self.assertNotAlmostEqual(st["U"], 5.01, places=2)
+
     def test_no_stream_falls_back_by_capability(self) -> None:
         self.stream.close()
         # a fresh server with the default USB opener against FakeMate (no stream endpoints)
@@ -938,12 +1073,12 @@ assertEq(s.update(-3.7, -2.1, true, false, null, 3400), {low: -4, high: -2}, "lo
             "#workbench",
             "#power",
             "#uart",
-            "#port",
             "#display",
-            "#board",
+            "#port",
             "#mate",
         ):
             self.assertIn(f'href="{href}"', page)
+        self.assertNotIn('href="#board"', page, "the pin map lives on the Port tab")
         for control in (
             'id="hold"',
             'id="logbtn"',
@@ -957,6 +1092,16 @@ assertEq(s.update(-3.7, -2.1, true, false, null, 3400), {low: -4, high: -2}, "lo
             'id="pinzoom"',
             'id="pinzin"',
             'id="pinzout"',
+            'id="rawtoggle"',
+            'id="rawmode"',
+            'id="lacursors"',
+            'id="lavcd"',
+            'id="lapng"',
+            'id="lazout"',
+            'id="lazin"',
+            'id="lazreset"',
+            'id="blon"',
+            'id="ledout"',
         ):
             self.assertIn(control, page)
         for span in ("1 s", "10 s", "60 s"):
@@ -967,6 +1112,79 @@ assertEq(s.update(-3.7, -2.1, true, false, null, 3400), {low: -4, high: -2}, "lo
         self.assertIn("minma", page)
         self.assertIn("mAh", page)
         self.assertIn("mWh", page)
+        # names and placement follow the parity table / Android
+        self.assertIn("UART timestamps", page)
+        self.assertIn("Mate screenshot", page)
+        self.assertIn("Display fit", page)
+        self.assertIn("Back LEDs", page)
+        self.assertIn("Show raw", page)
+        self.assertIn("Follow output", page)
+        port_view = page[page.index('id="view-port"') : page.index('id="view-mate"')]
+        self.assertIn('id="s-board"', port_view, "board pin map is lower on Port")
+        self.assertLess(port_view.index('id="s-port"'), port_view.index('id="s-board"'))
+        self.assertLess(
+            port_view.index('id="s-logic"'), port_view.index('id="s-board"')
+        )
+        power_view = page[page.index('id="s-power"') : page.index('id="s-uart"')]
+        self.assertIn("Current conversion", power_view)
+        mate_view = page[page.index('id="view-mate"') :]
+        self.assertNotIn("Current conversion", mate_view)
+        # single scroll: the UART card does not scroll, only #log does
+        self.assertIn("#s-uart{position:sticky;top:16px;overflow:hidden", page)
+        self.assertNotIn("#s-uart{position:sticky;top:16px;max-height:", page)
+        # hold freezes the whole page
+        self.assertIn("holdStatus", page)
+        self.assertIn("Power · held", page)
+        self.assertIn("Current · held", page)
+        self.assertIn("freezes values, statistics and graph", page)
+
+    def test_page_logic_analyzer_vcd_and_follow_helpers_match_android(self) -> None:
+        node = shutil.which("node")
+        if node is None:
+            self.skipTest("node is not installed")
+        page = (ROOT / "tools/web/index.html").read_text()
+
+        def fn(name: str) -> str:
+            m = re.search(
+                rf"^function {name}\([^\n]*\{{[^\n]*\}}$", page, re.MULTILINE
+            ) or re.search(
+                rf"^function {name}\(.*?^\}}", page, re.DOTALL | re.MULTILINE
+            )
+            self.assertIsNotNone(m, f"{name} in the page")
+            return m.group(0)  # type: ignore[union-attr]
+
+        script = (
+            fn("laVcd")
+            + "\n"
+            + fn("laCursorIndex")
+            + "\n"
+            + fn("laCursorDelta")
+            + "\n"
+            + fn("laLevelChar")
+            + "\n"
+            + fn("laFmt")
+            + "\n"
+            + fn("followAfterUserScroll")
+            + r"""
+const samples = [3, 3, 1, 0, 2, 2];
+const vcd = laVcd(samples, 4000000, ["SCL", "SDA"]);
+if (laCursorIndex(0, 0) !== 0 || laCursorIndex(1, 4) !== 3) throw new Error("cursor index");
+if (Math.abs(laCursorDelta(0, 1, 4, 1000000) - 3e-6) > 1e-12) throw new Error("cursor dt");
+if (laLevelChar(samples, 0, 0) !== "H" || laLevelChar(samples, 3, 0) !== "L" || laLevelChar(samples, 0, 1) !== "H" || laLevelChar(samples, 2, 1) !== "L") throw new Error("levels");
+if (laFmt(1.5e-3) !== "1.500 ms" || laFmt(250e-6) !== "250.0 µs" || laFmt(2) !== "2.000 s") throw new Error("fmt");
+if (!followAfterUserScroll(400, 500, 100) || !followAfterUserScroll(370, 500, 100) || followAfterUserScroll(200, 500, 100) || !followAfterUserScroll(0, 50, 100)) throw new Error("follow");
+process.stdout.write(vcd);
+"""
+        )
+        result = subprocess.run(
+            [node, "-e", script], check=False, capture_output=True, text=True
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(
+            result.stdout,
+            dmctl.la_vcd([3, 3, 1, 0, 2, 2], 4_000_000, ("SCL", "SDA")),
+            "web VCD matches dmctl la -o and the Android decoder",
+        )
 
 
 if __name__ == "__main__":

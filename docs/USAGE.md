@@ -133,7 +133,7 @@ From the PC everything works without touching the Mate:
 
 | | |
 |---|---|
-| `dmctl web` | the Web UI on http://localhost:8080/: power, graph, UART log + console, port modes, the simulated sensors, the logic analyzer, the board and its pins, a display snapshot, the board's own picture, settings, firmware update |
+| `dmctl web` | the Web UI on http://localhost:8080/: power, graph, UART log + console (clean text with hidden display frames, Show raw ASCII/Hex), port modes, the simulated sensors, the logic analyzer (cursors, PNG/VCD export), the board and its pins, a Mate screenshot, the board's own picture, settings, firmware update |
 | `dmctl tui` | a full-screen terminal UI: power, a current sparkline, the UART log and a console (Mate commands start with `/`, `/help`; `/wheel normal\|inverted`, `/loopback on\|off` or `/loopback` to read) |
 | `dmctl status [--json]` | one line of everything; `--json` is what the Web UI gets |
 | `dmctl press cw\|ccw\|click\|long`, `view [which] [timebase]`, `screenshot F.png` | the wheel (literal), the pages (no value prints the active page/subview, runtime UI options and stored Power view) and the screen remotely |
@@ -143,17 +143,29 @@ From the PC everything works without touching the Mate:
 
 The Web UI has the Android app's tabs. On wide screens **Workbench** shows Power (readings, the
 rolling 1 / 10 / 60 s graph and statistics) beside the UART log and console; on narrow screens they
-are separate **Power** and **UART** tabs. **Port** holds the port routing, the I2C simulator, IO
-modes and the logic analyzer. **Display** has the board's own frames and the Mate snapshot,
-**Board** the board in the XIAO socket with the XIAO pinout SVG (pin states, labels, zoom) and
-**Mate** the device preferences, current conversion and firmware update.
+are separate **Power** and **UART** tabs. **Display** has the board's own frames and the Mate
+screenshot, **Port** holds the port routing, the I2C simulator, IO modes, the logic analyzer and
+(lower) the board in the XIAO socket with the XIAO pinout SVG (pin states, labels, zoom), and
+**Mate** the device preferences and firmware update.
 
-The Power graph supports **Hold** (freeze the display while the stream keeps arriving), **Log**,
-**Lock range**, a manual linear range and two time cursors. The Statistics card adds a host
-measurement window from the sample stream (Start / Stop / Reset; min, max, average and RMS of
-current, voltage and power, charge mAh, energy mWh, duration); Reset also calls the firmware's
-`reset-stats`. On a firmware without the host sample stream the page falls back to the firmware
-chart and firmware-only statistics.
+The Power readings show the Mate's smoothed display values (200 ms means with the same display
+filter) when the host sample stream is available. The Power graph supports **Hold** (freezes the
+whole Power page — values, statistics and graph — while sampling, the stream and the measurement
+keep running; the live stream line stays visible), **Log**, **Lock range**, a manual linear range
+and two time cursors. The Statistics card adds a host measurement window from the sample stream
+(Start / Stop / Reset; min, max, average and RMS of current, voltage and power, charge mAh, energy
+mWh, duration); Reset also calls the firmware's `reset-stats`. Current conversion (Stock / Raw) is
+here too. On a firmware without the host sample stream the page falls back to the firmware chart
+and firmware-only statistics.
+
+The UART log reads the Mate's live CDC stream: display protocol frames (Doom) are hidden by default
+and counted in a hint; **Show raw** shows every byte including display frames as **ASCII** (like the
+Mate scrollback) or **Hex** (8 bytes per line, offsets, ASCII column, last 8 KiB). The console has
+one scroll area with **Follow output** that pauses on a manual scroll and resumes at the bottom.
+
+The Mate settings are grouped as **Display** (Backlight transient switch, Brightness slider, screen
+saver) and **Mate UI preferences** (Back LEDs, Rotation, boot page, Wheel, UART timestamps, Display
+fit, Corner radius); under **Advanced** is the transient **LED output** switch (`dmctl leds`).
 
 The Web UI server only answers requests whose `Host` is its own address and port, and only accepts changes (every
 POST) that carry its own `Origin` and an `X-Dmctl` header, so another web page open in your browser (also by DNS
@@ -218,7 +230,8 @@ protocol (see the view `display`).
   [display protocol](DISPLAY.md), the port's view switches to **display**; when its frames stop and
   text comes again, back to the view it had. A view or rate picked by hand afterwards stays.
 - **Scrollback:** the Mate keeps the last 20 000 lines with timestamps, whether or not the PC listens:
-  the display (wheel = history), `dmctl log -n 50 --ts [-f]`, the Web UI.
+  the display (wheel = history), `dmctl log -n 50 --ts [-f]`. The Web UI's UART console reads the
+  live CDC stream instead (display frames hidden; Show raw for every byte).
 - **Sending** without opening the serial port: `dmctl send "help"`, the Web UI's or TUI's console.
 - A firmware can name itself for the Mate with a line `FW-ID: <name> <version>`; ESP boards are
   recognized from their boot log (see the BOARD page).
@@ -392,8 +405,10 @@ sensor at a time; it stretches SCL briefly at each address byte (most masters wa
 The port's two pins at 4 MS/s in any mode (nothing is driven for it): up to 0.5 s, triggered at
 once, on any edge or on an I2C START, with 16 ms before the trigger.
 
-- Web UI: the Logic analyzer card — both traces with the I2C decoded above them (wheel = zoom, drag
-  = move; `http://localhost:8080/#la` captures at once).
+- Web UI: the Logic analyzer card — both traces with the I2C decoded above them, trigger line, time
+  axis, zoom buttons and readout, two **Cursors** A/B (times, levels, Δt), **Save VCD** / **Save
+  PNG** (wheel = zoom, drag = move, double-click = all; `http://localhost:8080/#la` captures at
+  once).
 - `dmctl la --trigger start --ms 50 -o cap.vcd --i2c` — a VCD for PulseView / GTKWave and the
   decoded transactions.
 - On the device: the port's View → logic; the TUI: `/la`.
@@ -407,7 +422,8 @@ their UART boot log (bridge or sniffer on the XIAO port while they boot).
 
 For a XIAO nRF52840 also the **pin state** of D0–D10 — which peripheral owns each pin (UARTE, TWIM,
 SPIM, PWM, SAADC, GPIOTE, GPIO), direction, pull and level: the pins view, `dmctl pins [--watch]
-[--json]`, the Web UI's **Board** tab (pinout SVG with pin states, labels, zoom and a table).
+[--json]`, the Web UI's **Port** tab (Board in the XIAO socket: pinout SVG with pin states, labels,
+zoom and a table).
 
 The **pins view** on the Mate draws the XIAO as it sits in the socket with all eleven pins and the power pins
 (5V, GND, 3V3) at once; the values not read yet show a "-", and the first SWD read only fills them in, nothing

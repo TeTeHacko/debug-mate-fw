@@ -2796,6 +2796,14 @@ def web_status(dev: usb.core.Device, samples: Any = None) -> dict:
 
     raw = bytes(dev.ctrl_transfer(REQ_IN, GET_STATUS, 0, 0, 64))
     _v, target, rng, flags, baud, u, i, p, ah, wh, el, rx, tx, up = status_fields(raw)
+    # The Mate shows smoothed display values; the host stream can compute the same ones.
+    smoothed = samples.display() if samples is not None else None
+    if smoothed:
+        u, i, p = smoothed["U"], smoothed["I"], smoothed["P"]
+    dark_flags = opt(
+        lambda: int(bytes(dev.ctrl_transfer(REQ_IN, DARK, DARK_QUERY, 0, 1))[0]),
+        None,
+    )
 
     def sampler_fields() -> tuple[int, int, float, float]:
         sm = bytes(dev.ctrl_transfer(REQ_IN, GET_SAMPLER, 0, 0, 64))
@@ -2905,6 +2913,11 @@ def web_status(dev: usb.core.Device, samples: Any = None) -> dict:
         "last_reset": "" if diag is None else RESET_REASONS.get(diag[0], str(diag[0])),
         "coredump": coredump_info(dev).get("state", ""),
         "backlight": backlight,
+        "dark_known": dark_flags is not None,
+        "backlight_off": bool(dark_flags & DARK_BACKLIGHT)
+        if dark_flags is not None
+        else False,
+        "leds_off": bool(dark_flags & DARK_LEDS) if dark_flags is not None else False,
         **prefs_status(dev),
         "corner_r": corner_r,
         "heap_internal": heap[0],
@@ -3162,6 +3175,83 @@ class PowerMeasurement:
         }
 
 
+DISP_ALPHA = 0.2  # main/power.c: display smoothing at 5 Hz
+DISP_JUMP_REL = 0.10
+
+
+def display_filter(
+    prev: float, x: float, alpha: float, jump_rel: float, jump_abs: float, init: bool
+) -> tuple[float, bool]:
+    """The Mate's display filter (dm_display_filter): EMA, but a jump larger than jump_abs and
+    jump_rel·|prev| is taken over at once. Returns (value, initialized)."""
+    if init:
+        d = abs(x - prev)
+        if d > jump_abs and d > jump_rel * abs(prev):
+            return x, True
+    if not init:
+        return x, True
+    return prev + alpha * (x - prev), True
+
+
+class DisplaySmoother:
+    """The Power page's smoothed U / I / P as the Mate shows them: means of 200 ms windows
+    followed by the display filter (5 Hz, α 0.2, jumps over 10 % taken over). The Mate keeps
+    these in its UI; the host stream carries every sample, so the Web UI computes the same."""
+
+    WINDOW_US = 200_000
+
+    def __init__(self) -> None:
+        self.reset()
+
+    def reset(self) -> None:
+        self._init_v = self._init_i = self._init_p = False
+        self._dv = self._di = self._dp = 0.0
+        self._start: int | None = None
+        self._last: int | None = None
+        self._sum_i = self._sum_v = 0.0
+        self._n = 0
+
+    def add(self, t_us: int, current: float, voltage: float) -> None:
+        if not (math.isfinite(current) and math.isfinite(voltage)):
+            return
+        t_us = int(t_us)
+        if self._last is not None and t_us + 1_000_000 < self._last:
+            self.reset()  # the device clock restarted (a reboot)
+        self._last = t_us
+        if self._start is None:
+            self._start = t_us
+        self._sum_i += current
+        self._sum_v += voltage
+        self._n += 1
+        if t_us - self._start >= self.WINDOW_US:
+            mean_i = self._sum_i / self._n
+            if mean_i <= 0.000001:
+                mean_i = 0.0
+            mean_v = self._sum_v / self._n
+            self._dv, self._init_v = display_filter(
+                self._dv, mean_v, DISP_ALPHA, DISP_JUMP_REL, 1e-3, self._init_v
+            )
+            self._di, self._init_i = display_filter(
+                self._di, mean_i, DISP_ALPHA, DISP_JUMP_REL, 2e-6, self._init_i
+            )
+            self._dp, self._init_p = display_filter(
+                self._dp,
+                mean_v * mean_i,
+                DISP_ALPHA,
+                DISP_JUMP_REL,
+                1e-5,
+                self._init_p,
+            )
+            self._sum_i = self._sum_v = 0.0
+            self._n = 0
+            self._start = t_us
+
+    def values(self) -> dict[str, float] | None:
+        if not self._init_v:
+            return None
+        return {"U": self._dv, "I": self._di, "P": self._dp}
+
+
 class PowerHistory:
     """The newest samples of the host stream (device time) for the rolling 1 / 10 / 60 s chart
     and the measurement window. Columns are anchored to device uptime, as the Android app."""
@@ -3315,6 +3405,7 @@ class WebSamples:
         self.opener = opener or UsbSampleStream
         self.lock = threading.RLock()
         self.history = PowerHistory()
+        self.smoother = DisplaySmoother()
         self.stream: Any = None
         self.thread: threading.Thread | None = None
         self.stop_flag = threading.Event()
@@ -3358,6 +3449,11 @@ class WebSamples:
 
     def chart(self, span_s: float, cols: int) -> bytes:
         return self.history.chart(span_s, cols)
+
+    def display(self) -> dict[str, float] | None:
+        """The smoothed U / I / P the Mate shows, once the first 200 ms window is complete."""
+        with self.lock:
+            return self.smoother.values() if self.available else None
 
     def measure(self, action: str) -> dict[str, Any]:
         with self.lock:
@@ -3411,6 +3507,7 @@ class WebSamples:
             self.error = ""
             self.available = True
             self.active = True
+            self.smoother.reset()
             self.history.reset()
             with self.history.lock:
                 self.history.measure.start()
@@ -3455,6 +3552,8 @@ class WebSamples:
                         self.rate = self._rate_count / (now - self._rate_t)
                         self._rate_t = now
                         self._rate_count = 0
+                    for t, _rng, _flags, cur, volt in batch:
+                        self.smoother.add(t, cur, volt)
                 for t, _rng, _flags, cur, volt in batch:
                     self.history.add(t, cur, volt)
         finally:
@@ -3559,6 +3658,365 @@ class WebUpdate:
             job.update(state="done", message=f"updated to {now} (confirmed)")
         except Exception as e:  # noqa: BLE001 — reported to the page
             job.update(state="error", message=str(e))
+
+
+WIRE_MAX = 8192 + 8192 // 254 + 3  # DM_DISP_WIRE_MAX(DM_DISP_MAX_PACKET)
+UART_RAW_BYTES = (
+    8192  # the raw view keeps the last 8 KiB of CDC bytes (as the Android app)
+)
+
+
+def raw_ascii(data: bytes) -> str:
+    """Raw CDC bytes as text, the same sanitising as the Mate's scrollback: CR is skipped, LF
+    ends a line, TAB becomes a space, other non-printable bytes become '.'."""
+    out: list[str] = []
+    for b in data:
+        if b == 13:
+            continue
+        if b == 10:
+            out.append("\n")
+        elif b == 9:
+            out.append(" ")
+        elif 0x20 <= b <= 0x7E:
+            out.append(chr(b))
+        else:
+            out.append(".")
+    return "".join(out)
+
+
+def raw_hex(data: bytes, base: int) -> str:
+    """A hex dump (8 bytes per line) with the absolute byte offset and the ASCII column."""
+    out: list[str] = []
+    i = 0
+    while i < len(data):
+        part = data[i : i + 8]
+        cells = "".join(
+            f"{b:02x} " if j < len(part) else "   " for j, b in enumerate(part[:8])
+        )
+        ascii_col = "".join(
+            chr(b) if 0x20 <= b <= 0x7E else "." for b in part
+        ) + " " * (8 - len(part))
+        out.append(f"{base + i:08x}  {cells} |{ascii_col}|\n")
+        i += 8
+    return "".join(out)
+
+
+def console_text(raw: bytes) -> str | None:
+    """UTF-8 text without control characters other than CR, LF and TAB; None for binary/data."""
+    try:
+        s = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return None
+    if all(ch.isprintable() or ch in "\r\n\t" for ch in s):
+        return s
+    return None
+
+
+class UartSplitter:
+    """Separates the board's console text from the display protocol packets in CDC bytes, like
+    the Android app's DisplayReceiver: valid packets (COBS + CRC) are counted (display frames)
+    and never become text, junk binary runs are counted as errors, printable runs are text."""
+
+    def __init__(self) -> None:
+        self.dm = dmdisplay_module()
+        self.pending = bytearray()
+        self.overflow = False
+        self.after_delimiter = False
+        self.screen = self.dm.Screen()
+        self.frames = 0
+        self.packets = 0
+        self.errors = 0
+
+    def _buffered_text(self) -> str:
+        if self.overflow or (self.after_delimiter and len(self.pending) < 2):
+            return ""
+        raw = bytes(self.pending)
+        try:
+            s = raw.decode("utf-8")
+        except UnicodeDecodeError as e:
+            if e.reason != "unexpected end of data":
+                return ""
+            s = raw[: e.start].decode("utf-8")
+        if not s or not all(ch.isprintable() or ch in "\r\n\t" for ch in s):
+            return ""
+        del self.pending[: len(s.encode("utf-8"))]
+        self.after_delimiter = False
+        return s
+
+    def flush_text(self) -> str:
+        """An unterminated console prompt after CDC goes idle."""
+        return self._buffered_text()
+
+    def _finish_run(self) -> str:
+        raw = bytes(self.pending)
+        overflow, self.overflow = self.overflow, False
+        self.pending.clear()
+        self.after_delimiter = True
+        if not raw:
+            return ""
+        if overflow:
+            self.errors += 1
+            return ""
+        body = self.dm.cobs_decode(raw)
+        if (
+            body is not None
+            and len(body) >= 3
+            and self.dm.crc16(body[:-2]) == struct.unpack("<H", body[-2:])[0]
+        ):
+            kind, payload = body[0], body[1:-2]
+            self.packets += 1
+            if kind == self.dm.T_FRAME:
+                self.frames += 1
+            with contextlib.suppress(ValueError, zlib.error):
+                self.screen.apply(kind, payload)
+            return ""
+        if not overflow:
+            txt = console_text(raw)
+            if txt is not None:
+                return txt
+        self.errors += 1
+        return ""
+
+    def clear(self) -> None:
+        """Forget the pending run (Clear in the console): counters and frame state stay."""
+        self.pending.clear()
+        self.overflow = False
+        self.after_delimiter = False
+
+    def feed(self, data: bytes) -> str:
+        out: list[str] = []
+        for b in data:
+            if b == 0:
+                txt = self._finish_run()
+                if txt:
+                    out.append(txt)
+            elif not self.overflow:
+                self.pending.append(b)
+                if len(self.pending) > WIRE_MAX:
+                    txt = self._buffered_text()
+                    if txt:
+                        out.append(txt)
+                    self.overflow = len(self.pending) > WIRE_MAX
+        return "".join(out)
+
+
+class UartTextLog:
+    """Console text lines with wall-clock timestamps and sequence numbers, last N kept."""
+
+    MAX_LINES = 2000
+    MAX_LINE_CHARS = 4096
+
+    def __init__(self) -> None:
+        self.lines: list[dict[str, Any]] = []
+        self.seq = -1
+        self._cur: list[str] = []
+        self._cur_wall = 0
+        self._after_cr = False
+
+    def clear(self) -> None:
+        self.lines.clear()
+        self._cur.clear()
+        self.seq = -1
+
+    def _new_line(self, wall_ms: int) -> dict[str, Any]:
+        self.seq += 1
+        line = {"seq": self.seq, "wall_ms": wall_ms, "text": "", "open": True}
+        self.lines.append(line)
+        if len(self.lines) > self.MAX_LINES:
+            del self.lines[: len(self.lines) - self.MAX_LINES]
+        return line
+
+    def append(self, text: str, wall_ms: int) -> None:
+        for c in text:
+            if c == "\n" and self._after_cr:
+                self._after_cr = False
+                continue
+            self._after_cr = c == "\r"
+            ch = "\n" if c == "\r" else c
+            if ch == "\n":
+                if not self._cur:
+                    self._new_line(wall_ms)
+                if self.lines:
+                    self.lines[-1]["text"] = "".join(self._cur)
+                    self.lines[-1]["open"] = False
+                self._cur.clear()
+                continue
+            if not self._cur:
+                self._cur_wall = wall_ms
+                self._new_line(wall_ms)
+            self._cur.append(ch)
+            if self.lines:
+                self.lines[-1]["text"] = "".join(self._cur)
+
+    def select(self, after: int, max_n: int) -> list[dict[str, Any]]:
+        chosen: list[dict[str, Any]] = []
+        for line in reversed(self.lines):
+            if line["seq"] <= after or len(chosen) >= max_n:
+                break
+            chosen.append(dict(line))
+        chosen.reverse()
+        return chosen
+
+
+class WebUart:
+    """The Web UI's live UART console: the Mate's CDC bytes (never written to) split into clean
+    text and display frames, plus an 8 KiB raw ring for the ASCII / Hex raw view. Opened on the
+    first request; the display panel pauses it while it owns the CDC port."""
+
+    RETRY_S = 2.0
+
+    def __init__(
+        self,
+        link: MateLink,
+        open_serial: Callable[[str, int], Any] | None = None,
+    ) -> None:
+        self.link = link
+        self.open_serial = open_serial
+        self.lock = threading.RLock()
+        self.ser: Any = None
+        self.port = ""
+        self.thread: threading.Thread | None = None
+        self.stop_flag = threading.Event()
+        self.raw = bytearray()
+        self.raw_total = 0
+        self.splitter: UartSplitter | None = None
+        self.textlog = UartTextLog()
+        self.error = ""
+        self.rx = 0
+        self._last_try = -1e9
+        self._dev_ref: Any = None
+
+    @property
+    def running(self) -> bool:
+        return self.thread is not None and self.thread.is_alive()
+
+    def _ensure_splitter(self) -> UartSplitter:
+        if self.splitter is None:
+            self.splitter = UartSplitter()
+        return self.splitter
+
+    def ensure(self) -> None:
+        if self.running and self._dev_ref is self.link.dev:
+            return
+        now = time.monotonic()
+        with self.lock:
+            if (
+                self._last_try >= 0
+                and now - self._last_try < self.RETRY_S
+                and self.error
+            ):
+                return
+            self._last_try = now
+        try:
+            serial = self.link.call(lambda d: d.serial_number or "")
+            rate = self.link.call(status_baud)
+            dm = dmdisplay_module()
+            port = serial if self.open_serial else dm.mate_port(serial)
+            try:
+                ser = (self.open_serial or dm.open_port)(port, rate)
+            except OSError as e:
+                raise RuntimeError(f"cannot open {port}: {e}") from None
+            with contextlib.suppress(Exception):
+                time.sleep(0.05)
+                ser.reset_input_buffer()
+        except (
+            SystemExit
+        ) as e:  # mate_port's message when there is no / more than one port
+            with self.lock:
+                self.error = str(e).removeprefix("ERROR: ")
+            return
+        except (RuntimeError, usb.core.USBError, ValueError, OSError) as e:
+            with self.lock:
+                self.error = str(e) or type(e).__name__
+            return
+        with self.lock:
+            self.ser = ser
+            self.port = port
+            self.error = ""
+            self._dev_ref = self.link.dev
+            self._ensure_splitter()
+            self.stop_flag = threading.Event()
+            self.thread = threading.Thread(
+                target=self._read_loop, args=(ser, self.stop_flag), daemon=True
+            )
+            self.thread.start()
+
+    def _read_loop(self, ser: Any, stop: threading.Event) -> None:
+        fileno = getattr(ser, "fileno", None)
+        while not stop.is_set():
+            if fileno is not None:
+                select.select([fileno()], [], [], 0.05)
+            try:
+                data = ser.read(max(1, getattr(ser, "in_waiting", 0)))
+            except (OSError, AttributeError) as e:
+                if not stop.is_set():
+                    with self.lock:
+                        self.error = f"serial port: {e}"
+                break
+            with self.lock:
+                if data:
+                    self.raw += data
+                    self.raw_total += len(data)
+                    if len(self.raw) > UART_RAW_BYTES:
+                        del self.raw[: len(self.raw) - UART_RAW_BYTES]
+                    self.rx += len(data)
+                    txt = self._ensure_splitter().feed(data)
+                    if txt:
+                        self.textlog.append(txt, int(time.time() * 1000))
+                else:
+                    if fileno is None:
+                        time.sleep(0.01)
+                    txt = self._ensure_splitter().flush_text()
+                    if txt:
+                        self.textlog.append(txt, int(time.time() * 1000))
+
+    def close(self) -> None:
+        with self.lock:
+            stop, self.stop_flag = self.stop_flag, threading.Event()
+            th, self.thread = self.thread, None
+            stop.set()
+        if th is not None and th is not threading.current_thread():
+            th.join(1.5)
+        with self.lock:
+            ser, self.ser = self.ser, None
+        if ser is not None:
+            with contextlib.suppress(Exception):
+                ser.close()
+
+    def clear(self) -> None:
+        with self.lock:
+            self.textlog.clear()
+            self.raw.clear()
+            self.raw_total = 0
+            if self.splitter is not None:
+                self.splitter.clear()
+
+    def _status(self) -> dict[str, Any]:
+        return {
+            "frames": self.splitter.frames if self.splitter is not None else 0,
+            "errors": self.splitter.errors if self.splitter is not None else 0,
+            "rx": self.rx,
+            "error": self.error,
+        }
+
+    def log(self, after: int, max_n: int) -> dict[str, Any]:
+        self.ensure()
+        with self.lock:
+            return {
+                "lines": self.textlog.select(after, max_n),
+                **self._status(),
+            }
+
+    def raw_text(self, mode: str) -> str:
+        self.ensure()
+        with self.lock:
+            base = self.raw_total - len(self.raw)
+            data = bytes(self.raw)
+        return raw_ascii(data) if mode == "ascii" else raw_hex(data, base)
+
+    def state(self) -> dict[str, Any]:
+        with self.lock:
+            return {"running": self.running, **self._status()}
 
 
 DISPLAY_HEAD = "<IHHBBI"  # frame header: seq, w, h, aspect n, d, frames lost; then 768 B palette + w*h
@@ -3781,6 +4239,7 @@ def make_web_server(
     port: int = 8080,
     display: Callable[[MateLink], WebDisplay] | None = None,
     samples: Callable[[MateLink], WebSamples] | None = None,
+    uart: Callable[[MateLink], WebUart] | None = None,
 ) -> WebServer:
     """The Web UI server: tools/web/index.html (re-read per request) and its API
     (/api/status|chart|log|screen, POST /api/set|uart) for the page's own origin only (Host and Origin checked) mapped to USB vendor requests."""
@@ -3789,6 +4248,7 @@ def make_web_server(
     upd = WebUpdate(link)
     disp = display(link) if display else WebDisplay(link)
     smp = samples(link) if samples else WebSamples(link)
+    uartlog = uart(link) if uart else WebUart(link)
 
     class Handler(http.server.BaseHTTPRequestHandler):
         def log_message(self, fmt: str, *a: object) -> None:  # quiet
@@ -3918,7 +4378,22 @@ def make_web_server(
                 self.reply(json.dumps(smp.stats()).encode(), "application/json")
                 return
             dev = link.get()
-            if path == "/api/status":
+            if path == "/api/uart/log":
+                self.reply(
+                    json.dumps(
+                        uartlog.log(
+                            int(q.get("after", -1)), min(int(q.get("max", 200)), 500)
+                        )
+                    ).encode(),
+                    "application/json",
+                )
+            elif path == "/api/uart/raw":
+                mode = choice(q, "mode", ("ascii", "hex")) or "ascii"
+                self.reply(
+                    uartlog.raw_text(mode).encode(),
+                    "text/plain; charset=utf-8",
+                )
+            elif path == "/api/status":
                 smp.ensure()
                 self.reply(
                     json.dumps(web_status(dev, smp)).encode(), "application/json"
@@ -3962,6 +4437,8 @@ def make_web_server(
             if path == "/api/display/start":
                 target = choice(q, "target", ("xiao", "grove")) or "xiao"
                 baud = int_param(q, "baud", 0, 0, 5_000_000) if "baud" in q else 0
+                if not disp.running:
+                    uartlog.close()  # one reader of the CDC port at a time
                 st = disp.start(target, baud or None)
             elif path == "/api/display/stop":
                 st = disp.stop()
@@ -3986,6 +4463,10 @@ def make_web_server(
             body = self.rfile.read(n) if n else b""
             if path == "/api/update":
                 upd.start()
+                self.reply(b"OK\n", "text/plain")
+                return
+            if path == "/api/uart/clear":
+                uartlog.clear()
                 self.reply(b"OK\n", "text/plain")
                 return
             if path.startswith("/api/display/"):
@@ -4035,6 +4516,8 @@ def make_web_server(
             )
             choice(q, "out", ("0", "1"))
             choice(q, "pullups", ("0", "1"))
+            choice(q, "leds", ("on", "off"))
+            choice(q, "backlight_off", ("0", "1"))
             choice(q, "comp", ("raw", "stock"))
             choice(q, "saver", ("off", *(str(m) for m in SAVER_MINUTES if m)))
             choice(q, "backleds", ("0", "1"))
@@ -4082,6 +4565,24 @@ def make_web_server(
                     dev.ctrl_transfer(REQ_OUT, IO_OUT, int(q["out"]), 0)
                 if "pullups" in q:
                     pullups(dev, q["pullups"] == "1")
+                if "leds" in q or "backlight_off" in q:
+                    try:
+                        flags_now = int(
+                            bytes(dev.ctrl_transfer(REQ_IN, DARK, DARK_QUERY, 0, 1))[0]
+                        )
+                    except usb.core.USBError:
+                        raise RuntimeError(
+                            "this firmware cannot switch the LEDs or the backlight off"
+                        ) from None
+                    if "leds" in q:
+                        flags_now = (flags_now & ~DARK_LEDS) | (
+                            DARK_LEDS if q["leds"] == "off" else 0
+                        )
+                    if "backlight_off" in q:
+                        flags_now = (flags_now & ~DARK_BACKLIGHT) | (
+                            DARK_BACKLIGHT if q["backlight_off"] == "1" else 0
+                        )
+                    dev.ctrl_transfer(REQ_IN, DARK, flags_now, 0, 1)
                 if q.get("baud") == "auto":
                     dev.ctrl_transfer(REQ_IN, AUTOBAUD, 1, 0, 5)
                 elif baud is not None:
@@ -4127,7 +4628,12 @@ def make_web_server(
             )
 
     srv = WebServer((bind, port), Handler)
-    srv.on_close = smp.close
+
+    def close_all() -> None:
+        uartlog.close()
+        smp.close()
+
+    srv.on_close = close_all
     return srv
 
 
