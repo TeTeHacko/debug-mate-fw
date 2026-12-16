@@ -141,6 +141,11 @@ From the PC everything works without touching the Mate:
 | `dmctl saver [off\|1\|5\|10\|30]`, `dmctl leds back [on\|off]`, `dmctl rotate [0\|180]`, `dmctl boot [menu\|power\|port\|last]`, `dmctl wheel [normal\|inverted]`, `dmctl wake` | the screen saver's idle minutes, the back LEDs, the display rotation, the boot screen and the physical wheel direction (all saved; no value = print), and a remote wake (restarts the idle timer, brightens the display) |
 | `dmctl timestamps [on\|off]`, `dmctl fit [fill\|inside]`, `dmctl loopback [on\|off]` | the runtime UART timestamps and display-fit UI options (no value = print; not saved) and the UART loopback self-test (no value = print the actual state on newer firmware) |
 
+The Web UI opens in **Workbench**. Power readings, the current graph and statistics sit alongside
+the UART log and console on wide screens. On narrow screens the UART panel follows the Power panels.
+Use **Display** for board frames and the Mate snapshot, **Tools** for the logic analyzer and board
+inspection, and **Settings** for device preferences and firmware updates.
+
 The Web UI server only answers requests whose `Host` is its own address and port, and only accepts changes (every
 POST) that carry its own `Origin` and an `X-Dmctl` header, so another web page open in your browser (also by DNS
 rebinding) can neither read nor change the Mate; it never sends CORS headers. Scripts use the `dmctl` CLI, not the
@@ -247,7 +252,7 @@ true colour. It takes the Mate's lease itself while it runs (none to type when t
 Ctrl+C quits and releases every key. The frames pass through the Mate's scrollback as
 binary lines, so `dmctl log` shows noise meanwhile.
 
-**In the Web UI** (`dmctl web`): the **Board display** card draws the frames at full resolution in a
+**In the Web UI** (`dmctl web`): open **Display**. The **Board display** card draws the frames at full resolution in a
 canvas (the aspect from the board's HELLO, fps and lost frames shown). **Start** switches the Mate to
 UART mode on the chosen port (XIAO / Grove), opens its CDC port at the Mate's current UART rate and
 takes the Mate's lease for as long as the panel runs (the session's, if `dmctl web` got `--lock` /

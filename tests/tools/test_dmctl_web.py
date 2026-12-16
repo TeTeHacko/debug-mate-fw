@@ -90,12 +90,29 @@ class WebServer(WebBase):
     def test_page_and_api(self) -> None:
         code, body = self.get("/")
         self.assertEqual(code, 200)
-        self.assertIn(b"XIAO Debug Mate", body)
+        self.assertIn(b"<title>TTH Debug Mate</title>", body)
+        self.assertIn(b"<h1>TTH Debug Mate</h1>", body)
         code, body = self.get("/api/status")
         self.assertEqual(code, 200)
         self.assertEqual(json.loads(body)["uart"]["baud"], 115200)
         self.assertEqual(self.get("/nope")[0], 404)
         self.assertEqual(self.get("/api/nope")[0], 404)
+
+    def test_dashboard_font_is_local(self) -> None:
+        self.assertIn(b"/montserrat.woff2", self.get("/")[1])
+        code, body, headers = self.request("/montserrat.woff2")
+        self.assertEqual(code, 200)
+        self.assertEqual(headers["Content-Type"], "font/woff2")
+        self.assertEqual(body[:4], b"wOF2")
+        self.assertEqual(self.connects, 0)
+
+    def test_dashboard_favicon_is_local(self) -> None:
+        self.assertIn(b'href="/favicon.svg"', self.get("/")[1])
+        code, body, headers = self.request("/favicon.svg")
+        self.assertEqual(code, 200)
+        self.assertEqual(headers["Content-Type"], "image/svg+xml")
+        self.assertTrue(body.startswith(b"<svg "))
+        self.assertEqual(self.connects, 0)
 
     def test_la_arming_is_a_post(self) -> None:
         mate = LaMate()

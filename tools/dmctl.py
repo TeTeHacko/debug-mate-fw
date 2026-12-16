@@ -3335,6 +3335,14 @@ def make_web_server(
             if path == "/":
                 self.reply(page.read_bytes(), "text/html; charset=utf-8")
                 return
+            if path == "/favicon.svg":
+                self.reply(page.with_name("favicon.svg").read_bytes(), "image/svg+xml")
+                return
+            if path == "/montserrat.woff2":
+                self.reply(
+                    page.with_name("montserrat.woff2").read_bytes(), "font/woff2"
+                )
+                return
             if not path.startswith("/api/"):
                 self.reply(b"not found\n", "text/plain", 404)
                 return
