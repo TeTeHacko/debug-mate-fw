@@ -14,9 +14,9 @@ API; the table names the API fields it consumes.
 | I²C role (master / sniff / device) | Role row | `dmctl port --role` / `i2c`, Web select, `/role` | `PORT` wIndex high byte (XIAO explicit second step) | `PORT` |
 | I²C simulated device | Device row | `dmctl i2c device …`, Web device panel, `/emu` | `EMU` 0x27, read via `PORT_LIVE` | `EMU` / `PORT_LIVE` |
 | Live view (main / log / logic / display) | View row | `dmctl view step`, Web own panels | `SET_VIEW` 0x0E, `GET_VIEW` 0x31 | `SET_VIEW` / `GET_VIEW` |
-| UART log timestamps (`Timestamps` row) | Timestamps row (runtime) | `dmctl timestamps [on\|off]`, Web Mate timestamps | `PREFS` 0x30 wIndex bits 4..5, reply byte 6; read `GET_VIEW` options bit 0 | `PREFS` / `GET_VIEW` (new extension; old FW = unknown) |
+| UART log timestamps (`Timestamps` row) | Timestamps row (runtime) | `dmctl timestamps [on\|off]`, Web UART timestamps | `PREFS` 0x30 wIndex bits 4..5, reply byte 6; read `GET_VIEW` options bit 0 | `PREFS` / `GET_VIEW` (new extension; old FW = unknown) |
 | Display fit (`Fit` row) | Fit row (runtime) | `dmctl fit [fill\|inside]`, Web Display fit | `PREFS` wIndex bits 6..7, reply byte 7; read `GET_VIEW` options bit 1 | `PREFS` / `GET_VIEW` (new extension; old FW = unknown) |
-| Backlight (5..100 %) | Backlight row | `dmctl backlight`, Web slider, `/backlight` | `BACKLIGHT` 0x1B; `GET_STATUS` byte 44 | `BACKLIGHT`, `GET_STATUS` |
+| Backlight (5..100 %) | Backlight row | `dmctl backlight`, Web Brightness slider, `/backlight` | `BACKLIGHT` 0x1B; `GET_STATUS` byte 44 | `BACKLIGHT`, `GET_STATUS` |
 | Screen saver (off / 1 / 5 / 10 / 30 min) | Screen saver row | `dmctl saver`, Web select | `PREFS` wValue low byte, reply byte 0 | `PREFS` |
 | Back LEDs | Back LEDs row | `dmctl leds back`, Web checkbox | `PREFS` wValue high byte, reply byte 1 | `PREFS` |
 | Display rotation (0° / 180°) | Rotation row | `dmctl rotate`, Web select | `PREFS` wIndex bits 8..9, reply byte 3 | `PREFS` |
@@ -26,7 +26,7 @@ API; the table names the API fields it consumes.
 | Power page view / graph time base | Power page wheel/click | `dmctl view`, `/tb` (TUI sparkline) | `SET_VIEW` / `GET_VIEW`; stored `power_view` in `GET_VIEW` byte 6 on every page | `GET_VIEW` (new byte 6; old FW = unknown) |
 | UART loopback self-test | — | `dmctl loopback [on\|off]`, TUI `/loopback [on\|off]` | set `LOOPBACK` 0x16 OUT; read `GET_STATUS.flags` bit 4 with valid bit 7 | `GET_STATUS` (new flags; old FW = unknown) |
 | Current conversion (stock / raw) | — | `dmctl comp`, Web conversion, `/comp` | `COMP` 0x17; `GET_STATUS.flags` bit 3 | `COMP` / `GET_STATUS` |
-| Dark (LEDs / backlight off) | local input clears | `dmctl leds on\|off`, `backlight 0`, Web dark | `DARK` 0x2F | `DARK` |
+| Dark (LEDs / backlight off) | local input clears | `dmctl leds on\|off`, `backlight 0`, Web Backlight switch / Advanced LED output | `DARK` 0x2F | `DARK` |
 | Wake | local input | `dmctl wake`, Web Wake | `PREFS` wIndex bit 0 | `PREFS` |
 
 Diagnostics, OTA, calibration pattern preview and exports remain separate functions (they are not

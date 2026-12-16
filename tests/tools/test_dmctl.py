@@ -813,6 +813,103 @@ class PowerHistoryTest(unittest.TestCase):
         self.assertFalse(st["stream"]["available"])
 
 
+class DisplaySmoothingTest(unittest.TestCase):
+    def test_display_filter_matches_the_mates_ema_and_jump_rule(self) -> None:
+        v, init = dmctl.display_filter(0.00742 / 1e3, 0.00742, 0.2, 0.1, 1e-6, False)
+        self.assertAlmostEqual(v, 0.00742, places=9, msg="first sample")
+        maxdev = 0.0
+        for k in range(500):
+            x = 0.00742 + (5e-5 if k % 2 else -5e-5)
+            v, init = dmctl.display_filter(v, x, 0.2, 0.1, 1e-6, init)
+            if k > 30:
+                maxdev = max(maxdev, abs(v - 0.00742))
+        self.assertLess(maxdev, 2e-5, "steady noise is filtered")
+        v, _ = dmctl.display_filter(v, 0.040, 0.2, 0.1, 1e-6, init)
+        self.assertEqual(v, 0.040, "a step > 10 % is taken over at once")
+        v, _ = dmctl.display_filter(v, 0.00742, 0.2, 0.1, 1e-6, True)
+        self.assertEqual(v, 0.00742, "and back")
+        v, init = dmctl.display_filter(0.0, 0.0, 0.2, 0.1, 1e-6, False)
+        v, _ = dmctl.display_filter(v, 5e-7, 0.2, 0.1, 1e-6, init)
+        self.assertTrue(0.0 < v < 5e-7, "below jump_abs it filters")
+
+    def test_display_smoother_averages_200ms_windows(self) -> None:
+        sm = dmctl.DisplaySmoother()
+        self.assertIsNone(sm.values())
+        # 200 ms window of 1 mA at 3.3 V, then a steady second window
+        for i in range(21):
+            sm.add(1_000_000 + i * 10_000, 0.001, 3.3)
+        v1 = sm.values()
+        self.assertIsNotNone(v1)
+        assert v1 is not None
+        self.assertAlmostEqual(v1["U"], 3.3, places=6)
+        self.assertAlmostEqual(v1["I"], 0.001, places=6)
+        self.assertAlmostEqual(v1["P"], 0.0033, places=6)
+        # a positive step > 10 % jumps immediately at the next window end
+        for i in range(21):
+            sm.add(1_500_000 + i * 10_000, 0.01, 3.3)
+        v2 = sm.values()
+        assert v2 is not None
+        self.assertAlmostEqual(v2["I"], 0.01, places=6)
+        # <= 1 µA is displayed as 0 like stock
+        sm.reset()
+        for i in range(41):
+            sm.add(2_000_000 + i * 5_000, 5e-7, 3.3)
+        v3 = sm.values()
+        assert v3 is not None
+        self.assertEqual(v3["I"], 0.0)
+
+
+class UartConsoleTest(unittest.TestCase):
+    def test_raw_ascii_and_hex_match_the_android_formatting(self) -> None:
+        self.assertEqual(
+            dmctl.raw_ascii(bytes([ord("h"), ord("i"), 9, 1, 13, 10, 126])), "hi .\n~"
+        )
+        hex_dump = dmctl.raw_hex(bytes([0xDE, 0xAD, 0xBE, 0xEF]), 0x10)
+        self.assertTrue(hex_dump.startswith("00000010  de ad be ef "))
+        self.assertIn("|....", hex_dump)
+        self.assertTrue(hex_dump.endswith("|\n"))
+
+    def test_splitter_hides_display_packets_and_flushes_console_text(self) -> None:
+        dd = dmctl.dmdisplay_module()
+        sp = dmctl.UartSplitter()
+        self.assertEqual(sp.feed(b"prompt> "), "")
+        self.assertEqual(
+            sp.flush_text(), "prompt> ", "an unterminated prompt after idle"
+        )
+        self.assertEqual(sp.flush_text(), "")
+        frame = (
+            dd.hello(4, 2, (4, 3))
+            + dd.palette(bytes([0, 0, 0, 10, 20, 30]) + bytes([1, 2, 3]) * 253)
+            + dd.pixels(0, bytes([0, 1, 2, 3]))
+            + dd.frame(1)
+        )
+        self.assertEqual(sp.feed(frame), "", "display frames are not text")
+        self.assertEqual((sp.frames, sp.packets, sp.errors), (1, 4, 0))
+        self.assertEqual(sp.feed(b"ok\r\n"), "")
+        self.assertEqual(sp.flush_text(), "ok\r\n")
+        # damaged binary junk is counted and never becomes text
+        self.assertEqual(sp.feed(b"\0\x01\x02\x03\1\0"), "")
+        self.assertEqual(sp.errors, 1)
+        self.assertEqual(sp.feed(b"still text"), "")
+        self.assertEqual(sp.flush_text(), "still text")
+
+    def test_text_log_lines_have_timestamps_and_sequence_numbers(self) -> None:
+        log = dmctl.UartTextLog()
+        log.append("a\r\nb", 1000)
+        lines = log.select(-1, 200)
+        self.assertEqual(
+            [(x["seq"], x["wall_ms"], x["text"], x["open"]) for x in lines],
+            [(0, 1000, "a", False), (1, 1000, "b", True)],
+        )
+        log.append("c\n", 2000)
+        lines = log.select(-1, 200)
+        self.assertEqual(lines[-1]["text"], "bc")
+        self.assertFalse(lines[-1]["open"])
+        self.assertEqual([x["seq"] for x in log.select(0, 200)], [1])
+        log.clear()
+        self.assertEqual(log.select(-1, 200), [])
+
+
 class WebApi(unittest.TestCase):
     def test_status_shows_the_backlight_of_a_45_byte_reply(self) -> None:
         mate = FakeMate()
