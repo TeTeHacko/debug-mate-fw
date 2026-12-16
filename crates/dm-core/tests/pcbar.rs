@@ -48,6 +48,7 @@ fn what_each_request_is_about() {
         (req::COREDUMP, 2, Some(Crash)),
         (req::COREDUMP_READ, 0, Some(Crash)),
         (req::STREAM, 1, None),
+        (req::CLIENT, 1, None), // the client hello: its own icon, no activity
         (0xEE, 0, Some(Poll)),
     ];
     for &(r, w, want) in cases {

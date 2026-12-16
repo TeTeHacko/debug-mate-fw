@@ -68,7 +68,20 @@ enum {
     DM_REQ_STATS = 0x1D,       /* IN: session extremes "<ffff" I avg, I min, I max [A], P max [W] (0 before the first sample) */
     DM_REQ_STREAM = 0x0D,      /* IN: wValue 1 = start a new stream session, 0 = stop; returns u8 session (dm_stream.h) */
     DM_REQ_GET_VIEW = 0x31,    /* IN: dm_view_state_t (8 B): the page/subview the UI task has applied; read-only. An older firmware STALLs 0x31 (the unambiguous unsupported signal) */
+    DM_REQ_CLIENT = 0x32,      /* OUT, no data: client hello / heartbeat; wValue = dm_client_kind_t (0 = clear), wIndex low byte = the client's hello version (DM_CLIENT_VERSION), high byte = flags (0). Shown on the menu's PC status line until DM_CLIENT_TIMEOUT_MS without a heartbeat (dm_client.h). An older firmware STALLs 0x32: the client ignores it and stops sending */
 };
+
+/* DM_REQ_CLIENT's wValue: who talks to the Mate. Informational only (any host can claim any kind). A
+ * kind the firmware does not know is shown as no client. */
+typedef enum {
+    DM_CLIENT_NONE = 0,    /* unknown / clear: no icon */
+    DM_CLIENT_ANDROID = 1, /* the Android app */
+    DM_CLIENT_DMCTL = 2,   /* dmctl on a PC (a command line call) */
+    DM_CLIENT_WEB = 3,     /* dmctl web */
+    DM_CLIENT_TUI = 4,     /* dmctl tui */
+    DM_CLIENT_KINDS,
+} dm_client_kind_t;
+#define DM_CLIENT_VERSION 1 /* wIndex low byte of this protocol revision */
 
 /* DIAG's reason when the USB stall watch restarted the Mate (dm_usbwatch.h); esp_reset_reason_t ends far below. */
 #define DM_RESET_USB_STALL 100u

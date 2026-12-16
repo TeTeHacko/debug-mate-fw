@@ -756,6 +756,7 @@ impl Runner {
             swd: dap::CONNECTED.load(Ordering::Relaxed),
             swd_bps: self.swd_rate.step(t, dap::BYTES.load(Ordering::Relaxed)),
         };
+        m.client = dm_core::client::Icon::of(usb::remote_client());
         let t = target::get();
         fill_board(m, &t);
         m.target = t;

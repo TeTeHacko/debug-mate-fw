@@ -225,6 +225,87 @@ fn all_icons() {
     assert!(lit(104, 120) && lit(176, 192) && !lit(96, 103) && !lit(193, 200));
 }
 
+/// The client's icon (`dm_client`) leads the PC status line, alone or before the pictograms, and
+/// touches nothing but the line: the tiles, the board bubble and the top mark stay as they are.
+#[test]
+fn menu_client_icon() {
+    use dm_core::client::{ICON_SIZE, Icon};
+    let base = model();
+    let mut plain = buffer();
+    render(&ui_xiao(), &base, &mut Canvas::screen(&mut plain).unwrap());
+    for (icon, ink, name) in [
+        (Icon::Android, dm_ui::draw::COL_ACCENT, "android"),
+        (Icon::Pc, dm_ui::draw::COL_POWER, "pc"),
+    ] {
+        for with_acts in [false, true] {
+            let mut m = base.clone();
+            m.client = Some(icon);
+            if !with_acts {
+                m.pc = PcBar::default();
+            }
+            let mut px = buffer();
+            let mut c = Canvas::screen(&mut px).unwrap();
+            render(&ui_xiao(), &m, &mut c);
+            if with_acts {
+                common::write_png(
+                    &out_dir().join(format!("menu-client-{name}.png")),
+                    c.pixels(),
+                    WIDTH,
+                    HEIGHT,
+                );
+            }
+            // where the icon's colour is: one 14 x 14 box on the status line
+            let (mut x0, mut y0, mut x1, mut y1) = (i32::MAX, i32::MAX, 0, 0);
+            for y in 0..HEIGHT as i32 {
+                for x in 0..WIDTH as i32 {
+                    if y >= 222 && c.get(x, y) == Some(ink) {
+                        (x0, y0, x1, y1) = (x0.min(x), y0.min(y), x1.max(x), y1.max(y));
+                    }
+                }
+            }
+            assert_eq!(
+                (x1 - x0 + 1, y1 - y0 + 1),
+                (
+                    ICON_SIZE as i32,
+                    ICON_SIZE as i32 - 2 * i32::from(icon == Icon::Pc)
+                ),
+                "{name} box"
+            );
+            assert!(y1 < HEIGHT as i32 - 1, "{name} above the bottom edge");
+            // the exact picture
+            let rows = icon.rows();
+            let top = y0 - i32::from(rows[0].bytes().all(|b| b == b'.'));
+            for (dy, row) in rows.iter().enumerate() {
+                for (dx, b) in row.bytes().enumerate() {
+                    let p = c.get(x0 + dx as i32, top + dy as i32);
+                    assert_eq!(p == Some(ink), b == b'#', "{name} ({dx}, {dy})");
+                }
+            }
+            // alone it is centred; before the pictograms it is the first thing on the line
+            if with_acts {
+                let first_other =
+                    (0..x0).any(|x| (222..HEIGHT as i32).any(|y| c.get(x, y) != Some(0)));
+                assert!(!first_other, "{name} leads the line");
+                assert!(
+                    (x1 + 1..WIDTH as i32)
+                        .any(|x| (222..HEIGHT as i32).any(|y| { c.get(x, y) != Some(0) })),
+                    "{name}: the pictograms follow"
+                );
+            } else {
+                assert!(
+                    (i32::midpoint(x0, x1) - WIDTH as i32 / 2).abs() <= 1,
+                    "{name} centred"
+                );
+            }
+            // nothing above the status line changed (tiles, bubble, the "r" mark)
+            let above = 220 * WIDTH;
+            if with_acts {
+                assert_eq!(plain[..above], px[..above], "{name}: above the line");
+            }
+        }
+    }
+}
+
 #[test]
 fn power_views() {
     let m = model();

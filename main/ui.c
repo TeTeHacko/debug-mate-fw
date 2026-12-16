@@ -17,6 +17,7 @@
 #include "dm_leds.h"
 #include "dm_i2cemu.h"
 #include "dm_la.h"
+#include "dm_client.h"
 #include "dm_pcbar.h"
 #include "dm_rxsense.h"
 #include "dm_ui.h"
@@ -285,6 +286,8 @@ static struct {
     lv_obj_t *set_title, *set_hint, *set_version, *set_row[DM_SET_ROWS_MAX], *set_label[DM_SET_ROWS_MAX], *set_value[DM_SET_ROWS_MAX];
     /* menu */
     lv_obj_t *menu_icons; /* who uses the Mate from the PC (update_menu_icons) */
+    lv_obj_t *menu_pcbar;  /* the PC status line: the client icon and menu_icons in a centred row */
+    lv_obj_t *menu_client; /* the client's icon (dm_client.h), a 14 x 14 canvas */
     lv_obj_t *tile_uart, *tile_port_title, *tile_power, *menu_uart_info, *menu_power_info, *board_box, *menu_board, *menu_fw, *menu_mem;
     readout_t tile_power_vals[TILE_ROWS]; /* U / I / P in the POWER tile */
     /* uart */
@@ -305,6 +308,7 @@ static struct {
 } s_w;
 
 static uint16_t *s_graph_buf; /* RGB565 GRAPH_W × GRAPH_H */
+static uint16_t s_client_buf[DM_CLIENT_ICON_SIZE * DM_CLIENT_ICON_SIZE]; /* the client icon, RGB565 */
 static uint16_t *s_la_buf;    /* RGB565 LA_W × LA_H (PSRAM) */
 static uint16_t *s_disp_buf;  /* RGB565 DISP_HRES × DISP_VRES (PSRAM): the board's picture */
 
@@ -469,9 +473,21 @@ static void build_menu(void)
     s_w.menu_board = make_label(b, &s_font20, COL_FG, "");
     lv_obj_align(s_w.menu_board, LV_ALIGN_TOP_MID, 0, 0);
     /* PC clients under the board bubble (only the active ones are shown) */
-    s_w.menu_icons = make_label(s_w.menu, &s_font14, COL_DIM, "");
+    /* the client's icon first, then the pictograms, two spaces apart, the whole row centred */
+    lv_obj_t *bar = s_w.menu_pcbar = lv_obj_create(s_w.menu);
+    lv_obj_remove_style_all(bar);
+    lv_obj_set_size(bar, LV_SIZE_CONTENT, LV_SIZE_CONTENT);
+    lv_obj_set_flex_flow(bar, LV_FLEX_FLOW_ROW);
+    lv_obj_set_flex_align(bar, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+    lv_obj_set_style_pad_column(bar, 2 * lv_font_get_glyph_width(&s_font14, ' ', ' '), 0);
+    lv_obj_align(bar, LV_ALIGN_BOTTOM_MID, 0, -2);
+    s_w.menu_client = lv_canvas_create(bar);
+    lv_canvas_set_buffer(s_w.menu_client, s_client_buf, DM_CLIENT_ICON_SIZE, DM_CLIENT_ICON_SIZE,
+                         LV_COLOR_FORMAT_RGB565);
+    lv_obj_set_hidden(s_w.menu_client, true);
+    s_w.menu_icons = make_label(bar, &s_font14, COL_DIM, "");
     lv_label_set_recolor(s_w.menu_icons, true);
-    lv_obj_align(s_w.menu_icons, LV_ALIGN_BOTTOM_MID, 0, -2);
+    lv_obj_set_hidden(s_w.menu_icons, true);
     lv_obj_t **lines[2] = {&s_w.menu_fw, &s_w.menu_mem};
     for (int i = 0; i < 2; i++) {
         lv_obj_t *l = *lines[i] = make_label(b, &s_font14, COL_DIM, "");
@@ -1716,6 +1732,26 @@ static void update_menu_icons(void)
     dm_pcbar_text(&s, &style, buf, sizeof buf);
     if (strcmp(buf, lv_label_get_text(s_w.menu_icons)) != 0) {
         lv_label_set_text(s_w.menu_icons, buf);
+        lv_obj_set_hidden(s_w.menu_icons, !buf[0]); /* hidden: no gap after the client's icon */
+    }
+    /* who the client is (dm_client.h): its icon before the pictograms while its heartbeat is fresh */
+    static dm_client_icon_t shown = DM_CLIENT_ICON_NONE;
+    dm_client_icon_t icon = dm_client_icon(remote_client());
+    if (icon != shown) {
+        shown = icon;
+        const char *const *rows = dm_client_icon_rows(icon);
+        if (rows) {
+            lv_color_t ink = lv_color_hex(icon == DM_CLIENT_ICON_ANDROID ? COL_ACCENT : COL_POWER);
+            lv_canvas_fill_bg(s_w.menu_client, lv_color_hex(COL_BG), LV_OPA_COVER);
+            for (int y = 0; y < DM_CLIENT_ICON_SIZE; y++) {
+                for (int x = 0; x < DM_CLIENT_ICON_SIZE; x++) {
+                    if (rows[y][x] == '#') {
+                        lv_canvas_set_px(s_w.menu_client, x, y, ink, LV_OPA_COVER);
+                    }
+                }
+            }
+        }
+        lv_obj_set_hidden(s_w.menu_client, !rows);
     }
 }
 

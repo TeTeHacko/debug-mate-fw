@@ -11,6 +11,7 @@ use crate::fonts::{MONTSERRAT_14, MONTSERRAT_20, MONTSERRAT_20_TABULAR, MONTSERR
 use crate::model::{Model, si_cols};
 use crate::text::{Align, draw_text};
 use core::fmt::Write;
+use dm_core::client::Icon;
 use dm_core::pcbar::{PIECES, PcAct, Symbol};
 use dm_core::target::FixedStr;
 use dm_core::ui::{MenuItem, PortMode, Ui};
@@ -265,12 +266,13 @@ pub fn draw(ui: &Ui, model: &Model, canvas: &mut Canvas) {
     draw_pcbar(model, canvas);
 }
 
-/// The PC status line (`update_menu_icons`, `dm_pcbar`): a pictogram (an LVGL symbol of
-/// Montserrat 14) per thing the PC does, with its number where it has one, two spaces apart,
-/// centered at the bottom of the screen; nothing when the PC does nothing.
+/// The PC status line (`update_menu_icons`, `dm_pcbar`): the client's icon (`dm_client`, 14 x 14)
+/// while its hello is fresh, then a pictogram (an LVGL symbol of Montserrat 14) per thing the PC
+/// does, with its number where it has one, two spaces apart, centered at the bottom of the screen;
+/// nothing when the PC does nothing.
 fn draw_pcbar(model: &Model, canvas: &mut Canvas) {
     let (pieces, n) = model.pc.pieces();
-    if n == 0 {
+    if n == 0 && model.client.is_none() {
         return;
     }
     let font = &MONTSERRAT_14;
@@ -282,21 +284,49 @@ fn draw_pcbar(model: &Model, canvas: &mut Canvas) {
         }
     }
     let gap = font.text_width("  ");
+    let icon_w = if model.client.is_some() {
+        ICON as i32
+    } else {
+        0
+    };
+    // the pieces and the icon, `gap` between each two of them (as the C row's column padding)
+    let items = n as i32 + i32::from(model.client.is_some());
     let total = texts[..n]
         .iter()
         .map(|t| font.text_width(t.as_str()))
         .sum::<i32>()
-        + gap * (n as i32 - 1);
-    let (mut x, y) = place(
-        SCREEN,
-        Anchor::BottomMid,
-        total,
-        label_size(font, "").1,
-        0,
-        -2,
-    );
+        + icon_w
+        + gap * (items - 1);
+    // the row is as high as its tallest item, the icon centred on the text line (C's flex row)
+    let line_h = if n == 0 {
+        ICON as i32
+    } else {
+        label_size(font, "").1
+    };
+    let (mut x, y) = place(SCREEN, Anchor::BottomMid, total, line_h, 0, -2);
+    if let Some(icon) = model.client {
+        draw_client(canvas, icon, x, y + (line_h - ICON as i32) / 2);
+        x += icon_w + gap;
+    }
     for (t, p) in texts[..n].iter().zip(&pieces[..n]) {
         x += draw_text(canvas, font, t.as_str(), x, y, color(p.symbol)) + gap;
+    }
+}
+
+const ICON: usize = dm_core::client::ICON_SIZE;
+
+/// The client's one-bit icon at (x, y): Android green (the accent), the PC blue.
+fn draw_client(canvas: &mut Canvas, icon: Icon, x: i32, y: i32) {
+    let ink = match icon {
+        Icon::Android => COL_ACCENT,
+        Icon::Pc => COL_POWER,
+    };
+    for (dy, row) in icon.rows().iter().enumerate() {
+        for (dx, c) in row.bytes().enumerate() {
+            if c == b'#' {
+                canvas.fill_rect(Rect::new(x + dx as i32, y + dy as i32, 1, 1), ink);
+            }
+        }
     }
 }
 

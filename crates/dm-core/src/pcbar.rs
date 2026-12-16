@@ -87,7 +87,8 @@ pub fn classify(request: u8, w_value: u16) -> Option<PcAct> {
         req::TARGET | req::PINS => PcAct::Board,
         req::OTA => PcAct::Ota,
         req::COREDUMP | req::COREDUMP_READ => PcAct::Crash,
-        req::STREAM => return None,
+        // the client hello has its own icon: a heartbeat is no activity
+        req::STREAM | req::CLIENT => return None,
         // status, version, sampler, heap, statistics, graph, port view, diagnostics, and the
         // reads of port / pull-ups / backlight / autobaud
         _ => PcAct::Poll,

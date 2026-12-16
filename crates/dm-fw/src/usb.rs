@@ -312,6 +312,29 @@ pub fn remote_activities() -> u32 {
     PC_ACT.lock(|a| a.get().recent(now))
 }
 
+/// The last client hello (`CLIENT`, `dm_core::client`). Written by the USB task, read by the UI.
+static CLIENT: embassy_sync::blocking_mutex::Mutex<
+    embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex,
+    core::cell::Cell<dm_core::client::Client>,
+> = embassy_sync::blocking_mutex::Mutex::new(core::cell::Cell::new(dm_core::client::Client::new()));
+
+/// The client whose hello is fresh (C `remote_client`).
+pub fn remote_client() -> dm_core::remote::ClientKind {
+    let now = embassy_time::Instant::now().as_millis() as u32;
+    CLIENT.lock(|c| c.get().current(now))
+}
+
+/// A `CLIENT` hello / heartbeat (C `dm_client_hello`); always accepted.
+fn client_hello(r: &Request) -> bool {
+    let now = embassy_time::Instant::now().as_millis() as u32;
+    CLIENT.lock(|c| {
+        let mut v = c.get();
+        v.hello(r.value, r.index, now);
+        c.set(v);
+    });
+    true
+}
+
 fn note_request(r: &Request) {
     crate::usbwatch::REQUESTS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
     if let Some(act) = dm_core::pcbar::classify(r.request, r.value) {
@@ -689,6 +712,7 @@ impl Handler for Remote {
                 ui::request_view(r.value, r.index);
                 true
             }
+            req::CLIENT => client_hello(&r),
             req::PATTERN => {
                 ui::request_pattern(r.value, r.index);
                 true

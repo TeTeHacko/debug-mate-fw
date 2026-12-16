@@ -112,6 +112,9 @@ pub struct Model {
     pub board_fw_scroll: i32,
     /// What the PC does with the Mate: the menu's status line (`dm_pcbar`).
     pub pc: dm_core::pcbar::PcBar,
+    /// Who talks to the Mate (`dm_client`): its icon before the status line's pictograms, `None`
+    /// without a fresh hello.
+    pub client: Option<dm_core::client::Icon>,
 
     // ── board page ──
     /// The board in the XIAO socket: probe state, SWD result and what the UART said; the
@@ -209,6 +212,7 @@ impl Model {
                 swd: false,
                 swd_bps: 0,
             },
+            client: None,
             target: targetprobe::Info::new(),
             pins: None,
             rx_bytes: 0,

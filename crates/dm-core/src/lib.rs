@@ -14,6 +14,7 @@ pub mod bootarea;
 pub mod bridge;
 pub mod bytering;
 pub mod chart;
+pub mod client;
 pub mod coredump;
 pub mod current;
 pub mod dark;

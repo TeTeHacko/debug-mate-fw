@@ -11,6 +11,8 @@ Drawn from the same glyphs the firmware draws: LVGL's built-in Montserrat font s
 managed_components (the menu line uses the 14 px one; the table's pictograms come from the 28 px
 one, the same symbols twice the size), in the colours of main/ui.c's update_menu_icons(), on the
 display's black. `line.png` is the whole line as the menu shows it with everything on (14 px, ×2).
+The client icons (`client-android.png`, `client-pc.png`) are the one-bit pictures of
+components/dm_core/src/dm_client.c, doubled.
 """
 
 from __future__ import annotations
@@ -49,7 +51,21 @@ ICONS = [
     ("stream", 0xF093, COL_POWER),  # UPLOAD
     ("swd", 0xF013, COL_ACCENT),  # SETTINGS
 ]
-NUMBERS = {"ota": "47 %", "swd": "140 KiB/s"}  # line.png: what the numbers look like
+NUMBERS = {"ota": "47 %", "swd": "140 KiB/s"}
+# the client icons (dm_client.c): its array name, the PNG's name, the colour of main/ui.c
+CLIENTS = [
+    ("s_android", "client-android", COL_ACCENT),
+    ("s_pc", "client-pc", COL_POWER),
+]
+
+
+def client_rows(name: str) -> list[str]:
+    """The rows of a client icon from dm_client.c ('#' = ink)."""
+    src = (ROOT / "components/dm_core/src/dm_client.c").read_text()
+    m = re.search(name + r"\[DM_CLIENT_ICON_SIZE\] = \{(.*?)\};", src, re.DOTALL)
+    if not m:
+        raise ValueError(f"dm_client.c: no {name}")
+    return re.findall(r'"([#.]+)"', m[1])  # line.png: what the numbers look like
 
 
 class Font:
@@ -162,10 +178,23 @@ def main() -> int:
                         colors[r][c] = col
             x += step
     line = tint(alpha, colors)
+    for name, png_name, col in CLIENTS:
+        rows = client_rows(name)
+        pad = (size - 2 * len(rows)) // 2
+        pic = [[0] * size for _ in range(size)]
+        for y, row in enumerate(rows):
+            for x, ch in enumerate(row):
+                if ch == "#":
+                    for dy in (0, 1):
+                        for dx in (0, 1):
+                            pic[pad + 2 * y + dy][pad + 2 * x + dx] = col
+        png(OUT / f"{png_name}.png", pic)
     png(
         OUT / "line.png", [[p for p in r for _ in (0, 1)] for r in line for _ in (0, 1)]
     )
-    print(f"OK: {len(ICONS)} pictograms + line.png in {OUT.relative_to(ROOT)}")
+    print(
+        f"OK: {len(ICONS)} pictograms, {len(CLIENTS)} client icons + line.png in {OUT.relative_to(ROOT)}"
+    )
     return 0
 
 

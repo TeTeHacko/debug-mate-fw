@@ -188,6 +188,7 @@ fn request_numbers_match_c_header() {
         ("STATS", req::STATS),
         ("STREAM", req::STREAM),
         ("GET_VIEW", req::GET_VIEW),
+        ("CLIENT", req::CLIENT),
     ];
     // PREFS: compared with the C header (it has been there since the screen saver settings)
     if header.contains("DM_REQ_PREFS") {
@@ -284,4 +285,59 @@ fn loopback_flags() {
     assert_eq!(s.loopback(), Some(true));
     s.flags = remote::STATUS_FLAG_LOOPBACK;
     assert_eq!(s.loopback(), None, "the validity bit guards the state");
+}
+
+#[test]
+fn client_hello() {
+    use dm_proto::remote::{CLIENT_TIMEOUT_MS, CLIENT_VERSION, ClientKind, Command};
+    let header = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../components/dm_core/include/dm_remote.h"
+    ))
+    .unwrap();
+    // the kinds, the version and the timeout as the C header / dm_client.h have them
+    for (name, kind) in [
+        ("DM_CLIENT_NONE = 0", ClientKind::None),
+        ("DM_CLIENT_ANDROID = 1", ClientKind::Android),
+        ("DM_CLIENT_DMCTL = 2", ClientKind::Dmctl),
+        ("DM_CLIENT_WEB = 3", ClientKind::Web),
+        ("DM_CLIENT_TUI = 4", ClientKind::Tui),
+    ] {
+        assert!(header.contains(name), "{name}");
+        let wire = name.rsplit(' ').next().unwrap().parse::<u16>().unwrap();
+        assert_eq!(kind as u16, wire);
+        assert_eq!(ClientKind::from_wire(wire), kind);
+    }
+    assert!(header.contains(&format!("#define DM_CLIENT_VERSION {CLIENT_VERSION} ")));
+    let client_h = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../components/dm_core/include/dm_client.h"
+    ))
+    .unwrap();
+    assert!(client_h.contains(&format!("DM_CLIENT_TIMEOUT_MS {CLIENT_TIMEOUT_MS}u")));
+    assert_eq!(ClientKind::from_wire(5), ClientKind::None, "a future kind");
+    assert_eq!(ClientKind::from_wire(0xFFFF), ClientKind::None);
+
+    let s = Command::Client {
+        kind: ClientKind::Android,
+    }
+    .spec()
+    .unwrap();
+    assert_eq!(
+        (
+            s.request_type,
+            s.request,
+            s.value,
+            s.index,
+            s.length,
+            s.data
+        ),
+        (0x40, req::CLIENT, 1, 1, 0, &[][..])
+    );
+    let s = Command::Client {
+        kind: ClientKind::None,
+    }
+    .spec()
+    .unwrap();
+    assert_eq!((s.request, s.value), (req::CLIENT, 0));
 }

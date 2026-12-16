@@ -131,7 +131,50 @@ pub mod req {
     /// IN: [`ViewInfo`] (8 B): the page / subview the UI task has applied; read-only. Older firmware
     /// STALLs 0x31 (no reply): that is the unambiguous unsupported signal.
     pub const GET_VIEW: u8 = 0x31;
+    /// OUT, no data: client hello / heartbeat; wValue = [`ClientKind`](super::ClientKind) (0 =
+    /// clear), wIndex low byte = the hello version ([`CLIENT_VERSION`](super::CLIENT_VERSION)),
+    /// high byte = flags (0). Older firmware STALLs 0x32: a client ignores it and stops sending.
+    pub const CLIENT: u8 = 0x32;
 }
+
+/// Who talks to the Mate (`CLIENT` wValue, `dm_client_kind_t`). Informational only: any host can
+/// claim any kind.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Enum))]
+pub enum ClientKind {
+    /// Unknown / clear: no icon (`DM_CLIENT_NONE`).
+    None = 0,
+    /// The Android app (`DM_CLIENT_ANDROID`).
+    Android = 1,
+    /// `dmctl` on a PC, a command line call (`DM_CLIENT_DMCTL`).
+    Dmctl = 2,
+    /// `dmctl web` (`DM_CLIENT_WEB`).
+    Web = 3,
+    /// `dmctl tui` (`DM_CLIENT_TUI`).
+    Tui = 4,
+}
+
+impl ClientKind {
+    /// The kind of a `CLIENT` wValue; a kind this side does not know is [`ClientKind::None`] (no
+    /// icon, as the firmware shows it).
+    #[must_use]
+    pub const fn from_wire(w_value: u16) -> Self {
+        match w_value {
+            1 => Self::Android,
+            2 => Self::Dmctl,
+            3 => Self::Web,
+            4 => Self::Tui,
+            _ => Self::None,
+        }
+    }
+}
+
+/// The hello version in `CLIENT`'s wIndex low byte (`DM_CLIENT_VERSION`).
+pub const CLIENT_VERSION: u8 = 1;
+/// How often a client repeats its hello, ms (`DM_CLIENT_HEARTBEAT_MS`).
+pub const CLIENT_HEARTBEAT_MS: u32 = 2000;
+/// The Mate forgets a client this long after its last hello, ms (`DM_CLIENT_TIMEOUT_MS`).
+pub const CLIENT_TIMEOUT_MS: u32 = 6000;
 
 /// Status flag: INA228 answers (`DM_STATUS_FLAG_INA_OK`).
 pub const STATUS_FLAG_INA_OK: u8 = 1 << 0;
@@ -1046,6 +1089,12 @@ pub enum Command<'a> {
         /// Start (true) or ask.
         start: bool,
     },
+    /// `CLIENT`: the client hello / heartbeat (repeat it every [`CLIENT_HEARTBEAT_MS`]). Older
+    /// firmware STALLs it: ignore that and stop sending.
+    Client {
+        /// Who is talking ([`ClientKind::None`] clears the icon).
+        kind: ClientKind,
+    },
     /// `UART_TX`: bytes to the target's UART (≤ [`UART_TX_MAX`]).
     UartTx {
         /// The bytes.
@@ -1167,6 +1216,7 @@ impl Command<'_> {
             },
             Self::Port { mode } => inp(req::PORT, mode.map_or(0xFFFF, |m| m as u16), 5),
             Self::Autobaud { start } => inp(req::AUTOBAUD, u16::from(start), AUTOBAUD_SIZE as u16),
+            Self::Client { kind } => out(req::CLIENT, kind as u16, u16::from(CLIENT_VERSION)),
             Self::UartTx { data } => {
                 if data.len() > UART_TX_MAX {
                     return Err(CommandError::OutOfRange("uart tx"));
