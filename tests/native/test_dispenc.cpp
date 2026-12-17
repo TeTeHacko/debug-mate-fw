@@ -34,10 +34,24 @@ static void test_packets()
     size_t want = dm_disp_hello(64, 48, 4, 3, a, sizeof a);
     uint32_t got = dispenc_packet(DM_DISP_HELLO, h, sizeof h, 0, 0, b);
     CHECK(want == got && memcmp(a, b, got) == 0, "hello");
+    got = dispenc_hello_pkt(64, 48, 4, 3, b);
+    CHECK(want == got && memcmp(a, b, got) == 0, "hello_pkt");
     want = dm_disp_frame(0x100, a, sizeof a);
     uint8_t f[2] = {0, 1};
     got = dispenc_packet(DM_DISP_FRAME, f, 2, 0, 0, b);
     CHECK(want == got && memcmp(a, b, got) == 0, "frame");
+    got = dispenc_frame_pkt(0x100, b);
+    CHECK(want == got && memcmp(a, b, got) == 0, "frame_pkt");
+    uint8_t first = 0, pal[30];
+    for (int i = 0; i < 30; i++) pal[i] = (uint8_t)(i * 7 + 1);
+    want = dm_disp_packet(DM_DISP_PALETTE, &first, 1, pal, sizeof pal, a, sizeof a);
+    got = dispenc_palette_pkt(0, pal, sizeof pal, b);
+    CHECK(want == got && memcmp(a, b, got) == 0, "palette_pkt");
+    uint8_t px[130];
+    for (int i = 0; i < 130; i++) px[i] = (i % 5) ? (uint8_t)(i + 1) : 0;
+    want = dm_disp_pixels(130, px, sizeof px, a, sizeof a);
+    got = dispenc_pixels_pkt(130, px, sizeof px, b);
+    CHECK(want == got && memcmp(a, b, got) == 0, "pixels_pkt");
 }
 
 static void test_picture()

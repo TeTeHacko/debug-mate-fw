@@ -1998,7 +1998,7 @@ static void ui_task(void *arg)
                     (s_ui.port_view == DM_VIEW_LOGIC || s_ui.port_view == DM_VIEW_DISPLAY);
         uint32_t tick = fast ? 10 : UI_TICK_MS;
         dispview_set_active(display_view()); /* decode only while it is shown */
-        dispview_tick();                     /* the wheel's held key goes up when it stops (or the view closes) */
+        dispview_tick();                     /* release the display button keys */
         if (xQueueReceive(q, &ev, pdMS_TO_TICKS(tick)) == pdTRUE) {
             if (!handle_calibration(ev)) {
                 dm_ui_act_t act = dm_ui_handle(&s_ui, ev);

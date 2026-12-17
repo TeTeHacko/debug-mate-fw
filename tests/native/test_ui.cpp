@@ -120,26 +120,17 @@ static void test_button()
     }
 }
 
-// A wheel: move(count delta, A/B state) = one poll of 5 ms; rest(ms) = polls with nothing changing.
+// A wheel fed pin state by pin state (what the edge interrupts see), starting in the detent (A/B = 3).
 struct Wheel {
     dm_encoder_t e;
-    uint32_t t = 1000;
-    unsigned ab = 0;
     int steps = 0;
     Wheel() { dm_encoder_init(&e); }
-    void move(int delta, unsigned new_ab)
+    void to(std::initializer_list<unsigned> states)
     {
-        ab = new_ab;
-        steps += dm_encoder_update(&e, delta, ab, t);
-        t += 5;
+        for (unsigned ab : states) steps += dm_encoder_feed(&e, ab);
     }
-    void rest(int ms = 30)
-    {
-        for (int i = 0; i < ms / 5; i++) {
-            steps += dm_encoder_update(&e, 0, ab, t);
-            t += 5;
-        }
-    }
+    void cw() { to({2, 0, 1, 3}); }  // the counter's positive direction
+    void ccw() { to({1, 0, 2, 3}); }
 };
 
 static void test_encoder_map()
@@ -154,79 +145,68 @@ static void test_encoder_map()
 static void test_encoder()
 {
     {
-        Wheel w; // clean detents: 4 counts then rest
-        for (int i = 0; i < 3; i++) {
-            w.move(1, 1), w.move(1, 3), w.move(1, 2), w.move(1, 0);
-            w.rest();
-        }
-        CHECK(w.steps == 3 && w.e.accum == 0, "clean detents: %d", w.steps);
+        Wheel w; // clean detents, both directions
+        w.cw(), w.cw(), w.cw();
+        CHECK(w.steps == 3, "clean cw: %d", w.steps);
+        w.ccw(), w.ccw();
+        CHECK(w.steps == 1, "clean ccw: %d", w.steps);
     }
     {
-        Wheel w; // bounce at a detent: +1 -1 +1 -1 and rest -> nothing
-        w.move(1, 1), w.move(-1, 0), w.move(1, 1), w.move(-1, 0);
-        w.rest();
-        CHECK(w.steps == 0 && w.e.accum == 0, "bounce: %d", w.steps);
+        Wheel w; // bounce around the detent state: nothing
+        w.to({2, 3, 2, 3, 1, 3, 1, 3});
+        CHECK(w.steps == 0 && w.e.state == 0, "bounce: %d", w.steps);
     }
     {
-        Wheel w; // a detent of 3 counts (a missed edge) is still one step, and nothing is left behind
-        w.move(1, 1), w.move(1, 3), w.move(1, 2);
-        w.rest();
-        CHECK(w.steps == 1 && w.e.accum == 0, "3-count detent: %d", w.steps);
-        w.move(1, 0), w.move(1, 1), w.move(1, 3), w.move(1, 2);
-        w.rest();
-        CHECK(w.steps == 2 && w.e.accum == 0, "the next one is not early: %d", w.steps);
+        Wheel w; // bounce inside a cycle (contacts chatter on an edge) still ends in one step
+        w.to({2, 3, 2, 0, 2, 0, 1, 0, 1, 3});
+        CHECK(w.steps == 1, "chatter inside a cycle: %d", w.steps);
     }
     {
-        Wheel w; // a half detent (1 count) and back is nothing; 2 counts count as a step
-        w.move(1, 1);
-        w.rest();
-        CHECK(w.steps == 0 && w.e.accum == 0, "1 count: %d", w.steps);
-        w.move(-1, 0), w.move(-1, 2);
-        w.rest();
-        CHECK(w.steps == -1, "2 counts back: %d", w.steps);
+        Wheel w; // a detent not turned all the way (falls back): no step, and nothing is left behind
+        w.to({2, 0, 2, 3});
+        CHECK(w.steps == 0 && w.e.state == 0, "half detent falls back: %d", w.steps);
+        w.to({2, 0, 1, 0, 2, 3});
+        CHECK(w.steps == 0, "three quarters and back: %d", w.steps);
+        w.cw();
+        CHECK(w.steps == 1, "the next one is exact: %d", w.steps);
     }
     {
-        Wheel w; // 2 + 2 split across a rest: each half is a step by itself (2 counts each) -> 2 steps
-        w.move(1, 1), w.move(1, 3);
-        w.rest();
-        w.move(1, 2), w.move(1, 0);
-        w.rest();
-        CHECK(w.steps == 2 && w.e.accum == 0, "2+2 split: %d", w.steps);
+        Wheel w; // a skipped (illegal) transition drops that detent only, the wheel resyncs at the next detent
+        w.to({2, 1, 3}); // 2 -> 1 is two edges at once
+        CHECK(w.steps == 0, "skipped state: %d", w.steps);
+        w.cw();
+        CHECK(w.steps == 1, "resynced: %d", w.steps);
     }
     {
-        Wheel w; // fast spinning: states change every poll, steps come per 4 counts, the rest settles the rest
-        for (int i = 0; i < 41; i++) {
-            w.move(1, (unsigned)(i & 3));
-        }
-        CHECK(w.steps == 10 && w.e.accum == 1, "spinning: %d acc %d", w.steps, w.e.accum);
-        w.rest();
-        CHECK(w.steps == 10 && w.e.accum == 0, "1 leftover is dropped: %d", w.steps);
+        Wheel w; // direction reversal inside a cycle: back to the detent = nothing; a full detent back = a step
+        w.to({2, 0, 2, 3});
+        w.ccw();
+        CHECK(w.steps == -1, "reversal then a detent back: %d", w.steps);
     }
     {
-        Wheel w; // direction reversal: 3 forward, 3 back within one movement -> 0; then a full back detent
-        w.move(1, 1), w.move(1, 3), w.move(1, 2);
-        w.move(-1, 3), w.move(-1, 1), w.move(-1, 0);
-        w.rest();
-        CHECK(w.steps == 0 && w.e.accum == 0, "reversal: %d", w.steps);
-        w.move(-1, 2), w.move(-1, 3), w.move(-1, 1), w.move(-1, 0);
-        w.rest();
-        CHECK(w.steps == -1, "back detent: %d", w.steps);
+        Wheel w; // the jumpy wheel: slow turns pause 200 ms mid-detent; time does not exist for the decoder
+        for (int i = 0; i < 5; i++) w.ccw();
+        CHECK(w.steps == -5, "5 slow detents: %d", w.steps);
     }
     {
-        Wheel w; // a rest is handled once: holding still emits nothing more
-        w.move(1, 1), w.move(1, 3), w.move(1, 2);
-        w.rest(30);
-        int s = w.steps;
-        w.rest(200);
-        CHECK(s == 1 && w.steps == 1, "once: %d", w.steps);
+        // a recorded slow counter-clockwise run of the unit (2026-12-17): the pin states, in order
+        const unsigned rec[] = {1, 0, 2, 3, 1, 0, 2, 3, 1, 0, 2, 3, 1, 0, 2, 3};
+        Wheel w;
+        for (unsigned ab : rec) w.steps += dm_encoder_feed(&w.e, ab);
+        CHECK(w.steps == -4, "recorded slow run: %d", w.steps);
+        // and its start with the wheel hesitating at 0: repeated identical states are no edges
+        Wheel v;
+        v.to({1, 1, 0, 0, 0, 2, 2, 3, 3});
+        CHECK(v.steps == -1, "repeated states: %d", v.steps);
     }
     {
-        Wheel w; // a short pause (< 20 ms) between the edges of one detent does not rest early
-        w.move(1, 1), w.move(1, 3);
-        w.rest(10);
-        w.move(1, 2), w.move(1, 0);
-        w.rest();
-        CHECK(w.steps == 1 && w.e.accum == 0, "short pause: %d", w.steps);
+        Wheel w; // 20 slow + 20 fast in each direction: one step per detent, exactly
+        for (int i = 0; i < 20; i++) w.cw();
+        CHECK(w.steps == 20, "20 slow cw: %d", w.steps);
+        for (int i = 0; i < 20; i++) w.ccw();
+        CHECK(w.steps == 0, "20 fast ccw: %d", w.steps);
+        for (int i = 0; i < 20; i++) w.to({2, 0, 1, 3});
+        CHECK(w.steps == 20, "20 fast cw, back to back: %d", w.steps);
     }
 }
 

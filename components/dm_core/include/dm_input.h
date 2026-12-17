@@ -1,6 +1,6 @@
 /*
  * dm_input — pure input logic: the BOOT button (debounce, short / long press)
- * and conversion of PCNT quadrature counters into encoder steps.
+ * and the encoder wheel's quadrature decoder.
  *
  * Compared to stock: a long press is reported right after 1000 ms of holding (stock: only on release),
  * a short press on release within 500 ms, 500–1000 ms is ignored (like stock).
@@ -17,7 +17,6 @@ extern "C" {
 #define DM_BTN_DEBOUNCE_MS 50
 #define DM_BTN_SHORT_MAX_MS 500
 #define DM_BTN_LONG_MS 1000
-#define DM_ENC_COUNTS_PER_DETENT 4
 
 typedef enum {
     DM_BTN_NONE = 0,
@@ -38,26 +37,22 @@ void dm_button_init(dm_button_t *b);
 /* Call periodically (e.g. every 5 ms) with the raw state and the time in ms. */
 dm_btn_action_t dm_button_update(dm_button_t *b, bool pressed, uint32_t now_ms);
 
-/* Rest time of the A/B pins after which the wheel counts as resting in a detent. */
-#define DM_ENC_REST_MS 20
-
+/*
+ * The wheel: a full-step quadrature state machine (7 states x 4 pin states, derived from the Gray code walk). A/B
+ * are the raw pins (bit 0 = A, bit 1 = B); the detent sits at A/B = 3. A step is emitted only when a whole
+ * cycle has been walked in one direction and the pins are back in the detent state: bounce, a half-turned
+ * detent that falls back, a skipped (illegal) transition — all return to the start without a step. No timing,
+ * no counters. +1 = the direction that goes 3 -> 2 -> 0 -> 1 -> 3 (the PCNT's positive direction of this
+ * unit), -1 = the other one.
+ */
 typedef struct {
-    int32_t accum;  /* counts not yet turned into a step */
-    uint8_t ab;     /* last raw A/B state (bit 0 = A, bit 1 = B) */
-    uint32_t since; /* when it last changed */
-    bool rested;    /* the current state has already been handled as a rest */
+    uint8_t state; /* 0 = start (resting in the detent), 1..6 = inside a cycle */
 } dm_encoder_t;
 
 void dm_encoder_init(dm_encoder_t *e);
 
-/*
- * Call every poll with the PCNT count delta (x4 quadrature), the raw A/B pin state and the time in ms; returns
- * the steps to emit (+ = CW). While moving a step is a full DM_ENC_COUNTS_PER_DETENT counts. When the pins have
- * rested for DM_ENC_REST_MS (whichever state, so no detent position is assumed) a leftover of 2 or more counts
- * gives one more step and the remainder is cleared: every detent ends on a step boundary, so bounce, a missed
- * edge or a detent off a multiple of 4 never leaves an error behind.
- */
-int dm_encoder_update(dm_encoder_t *e, int32_t delta_counts, unsigned ab, uint32_t now_ms);
+/* Feed the A/B state after every edge (or at any rate that sees every state); returns 0, +1 or -1. */
+int dm_encoder_feed(dm_encoder_t *e, unsigned ab);
 
 /*
  * Maps the decoder's steps to UI steps for the physical wheel: the unit's wiring direction

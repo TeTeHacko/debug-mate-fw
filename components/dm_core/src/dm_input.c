@@ -30,34 +30,47 @@ dm_btn_action_t dm_button_update(dm_button_t *b, bool pressed, uint32_t now_ms)
     return DM_BTN_NONE;
 }
 
+/* The quadrature code is a Gray code: from the detent (A/B = 3) one direction walks 3 -> 2 -> 0 -> 1 -> 3, the other
+ * 3 -> 1 -> 0 -> 2 -> 3, one pin changing per edge. The decoder follows that walk: S_P1..S_P3 = 1..3 edges done in
+ * the positive direction (standing in pin state 2, 0, 1), S_N1..S_N3 the same in the negative one (1, 0, 2). Per
+ * state, next[pin state]:
+ *   - the pin state it is standing in: nothing happened (repeated sample, contact chatter);
+ *   - the next state of the walk: progress;
+ *   - the previous one: the wheel went back one edge;
+ *   - the detent (3) before the end: the detent was not turned through, forget it, no step;
+ *   - any other state: an edge was skipped, the walk cannot be trusted, forget it, no step.
+ * Only S_P3 / S_N3 reaching the detent is a step. A bounce around the detent, a half-turned detent that falls back
+ * and a lost edge therefore never leave anything behind, and no time is involved. */
+enum { S_REST, S_P1, S_P2, S_P3, S_N1, S_N2, S_N3 };
+
+static const uint8_t k_next[7][4] = {
+    /* pin state:      0     1     2     3 */
+    /* S_REST */ {S_REST, S_N1, S_P1, S_REST},   /* 2: first edge positive, 1: first edge negative */
+    /* S_P1   */ {S_P2, S_REST, S_P1, S_REST},   /* at 2: 0 = on, 3 = back to the detent, 1 = skipped */
+    /* S_P2   */ {S_P2, S_P3, S_P1, S_REST},     /* at 0: 1 = on, 2 = back one edge, 3 = skipped */
+    /* S_P3   */ {S_P2, S_P3, S_REST, S_REST},   /* at 1: 3 = the step, 0 = back one edge, 2 = skipped */
+    /* S_N1   */ {S_N2, S_N1, S_REST, S_REST},   /* at 1: 0 = on, 3 = back to the detent, 2 = skipped */
+    /* S_N2   */ {S_N2, S_N1, S_N3, S_REST},     /* at 0: 2 = on, 1 = back one edge, 3 = skipped */
+    /* S_N3   */ {S_N2, S_REST, S_N3, S_REST},   /* at 2: 3 = the step, 0 = back one edge, 1 = skipped */
+};
+
 void dm_encoder_init(dm_encoder_t *e)
 {
-    e->accum = 0;
-    e->ab = 0;
-    e->since = 0;
-    e->rested = true;
+    e->state = S_REST;
 }
 
-int dm_encoder_update(dm_encoder_t *e, int32_t delta_counts, unsigned ab, uint32_t now_ms)
+int dm_encoder_feed(dm_encoder_t *e, unsigned ab)
 {
-    e->accum += delta_counts;
-    int steps = e->accum / DM_ENC_COUNTS_PER_DETENT; /* truncation toward zero: the remainder keeps the sign */
-    e->accum -= steps * DM_ENC_COUNTS_PER_DETENT;
-
-    if ((ab & 3u) != e->ab || delta_counts != 0) {
-        e->ab = (uint8_t)(ab & 3u);
-        e->since = now_ms;
-        e->rested = false;
-    } else if (!e->rested && (uint32_t)(now_ms - e->since) >= DM_ENC_REST_MS) {
-        e->rested = true;
-        if (e->accum >= 2) {
-            steps++;
-        } else if (e->accum <= -2) {
-            steps--;
-        }
-        e->accum = 0;
+    unsigned pin = ab & 3u;
+    uint8_t from = e->state < 7 ? e->state : (uint8_t)S_REST;
+    e->state = k_next[from][pin];
+    if (pin == 3u && from == S_P3) {
+        return 1;
     }
-    return steps;
+    if (pin == 3u && from == S_N3) {
+        return -1;
+    }
+    return 0;
 }
 
 int dm_encoder_map(int steps, bool wiring_invert, bool wheel_invert)

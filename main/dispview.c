@@ -1,5 +1,6 @@
 #include "dispview.h"
 
+#include <stdatomic.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -22,7 +23,10 @@ static const char *TAG = "dispview";
 static dm_disp_rx_t *s_rx;
 static dm_disp_screen_t s_scr;
 static SemaphoreHandle_t s_lock; /* `shown` / `shown_pal`: the UI scales them, the bridge copies into them */
-static volatile bool s_active, s_new, s_reset;
+static atomic_bool s_active;
+static volatile bool s_new, s_reset;
+static StaticSemaphore_t s_key_lock_mem;
+static SemaphoreHandle_t s_key_lock;
 static StreamBufferHandle_t s_q; /* the bridge task only copies into it: reading the UART never waits */
 static uint32_t s_dropped;       /* bytes the decoder could not take in time */
 static uint32_t s_fps_frames;
@@ -49,6 +53,7 @@ void dispview_init(void)
     uint8_t *build = heap_caps_malloc(CAP, MALLOC_CAP_SPIRAM);
     uint8_t *shown = heap_caps_malloc(CAP, MALLOC_CAP_SPIRAM);
     s_lock = xSemaphoreCreateMutex();
+    s_key_lock = xSemaphoreCreateMutexStatic(&s_key_lock_mem);
     if (!s_rx || !build || !shown || !s_lock) {
         ESP_LOGE(TAG, "no memory: the display view is off");
         s_rx = NULL;
@@ -221,8 +226,10 @@ static uint32_t now_ms(void)
 
 void dispview_wheel(uint8_t usage)
 {
+    xSemaphoreTake(s_key_lock, portMAX_DELAY);
     uint8_t ev[2][2];
     send_events(ev, dm_disp_wheel_turn(&s_wheel, usage, now_ms(), ev));
+    xSemaphoreGive(s_key_lock);
 }
 
 /* The button: Enter + Ctrl down, up after CLICK_MS (a game reads keys once a tic: a tap of zero
@@ -242,10 +249,18 @@ void dispview_click(void)
     s_click_up_ms = now_ms() + CLICK_MS;
 }
 
-void dispview_tick(void)
+void dispview_wheel_tick(void)
 {
+    if (!s_key_lock || xSemaphoreTake(s_key_lock, 0) != pdTRUE) {
+        return;
+    }
     uint8_t ev[1][2];
     send_events(ev, dm_disp_wheel_tick(&s_wheel, now_ms(), !s_active, ev));
+    xSemaphoreGive(s_key_lock);
+}
+
+void dispview_tick(void)
+{
     if (s_click_down && (!s_active || (int32_t)(now_ms() - s_click_up_ms) >= 0)) {
         static const uint8_t up[2][2] = {{0x28, 0}, {0xE0, 0}};
         send_events(up, 2);

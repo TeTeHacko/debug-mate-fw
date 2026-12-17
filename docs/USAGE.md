@@ -24,7 +24,7 @@ One grammar on every page:
 
 | Input | Meaning |
 |---|---|
-| wheel | browse at the current level: pages, views, history, rows, values (right = next / down / higher) — never leaves the page; every detent is one step, the decoder re-synchronises when the wheel rests |
+| wheel | browse at the current level: pages, views, history, rows, values (right = next / down / higher) — never leaves the page; every detent is one step (a full-step quadrature state machine: a step only after a whole cycle ends in the detent state, bounce and a half-turned detent give nothing) |
 | click | act on what is shown or go one level deeper: enter, change, confirm, probe again |
 | long press | one level up: back / cancel (in the menu: opens **Settings**) |
 
