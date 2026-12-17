@@ -1,5 +1,5 @@
-//! Pure input logic: the BOOT button (debounce, short / long press) and conversion of PCNT
-//! quadrature counters into encoder steps — port of `dm_input.c`.
+//! Pure input logic: the BOOT button (debounce, short / long press) and the encoder wheel's
+//! full-step quadrature decoder — port of `dm_input.c`.
 //!
 //! Compared to stock: a long press is reported right after 1000 ms of holding (stock: only on
 //! release), a short press on release within 500 ms, 500–1000 ms is ignored (like stock).
@@ -10,10 +10,6 @@ pub const BTN_DEBOUNCE_MS: u32 = 50;
 pub const BTN_SHORT_MAX_MS: u32 = 500;
 /// Holding this long reports a long press, ms.
 pub const BTN_LONG_MS: u32 = 1000;
-/// Quadrature counts per encoder detent.
-pub const ENC_COUNTS_PER_DETENT: i32 = 4;
-/// The A/B pins unchanged for this long mean the wheel rests (at a detent), ms.
-pub const ENC_REST_MS: u32 = 20;
 
 /// Result of [`Button::update`] (`dm_btn_action_t`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -78,62 +74,63 @@ impl Button {
     }
 }
 
-/// Port of `dm_encoder_steps()`: adds the counter delta (×4 quadrature) and returns whole steps
-/// (+ = CW), leaving the remainder in `accum`.
-pub fn encoder_steps(accum: &mut i32, delta_counts: i32) -> i32 {
-    *accum = accum.wrapping_add(delta_counts);
-    // Truncation toward zero: the remainder keeps the sign.
-    let steps = *accum / ENC_COUNTS_PER_DETENT;
-    *accum -= steps * ENC_COUNTS_PER_DETENT;
-    steps
-}
+// The quadrature code is a Gray code: from the detent (A/B = 3) one direction walks 3 → 2 → 0 → 1 → 3, the
+// other 3 → 1 → 0 → 2 → 3, one pin changing per edge. The decoder follows that walk: P1..P3 = 1..3 edges done
+// in the positive direction (standing in pin state 2, 0, 1), N1..N3 the same in the negative one (1, 0, 2).
+// Per state, NEXT[state][pin state]:
+//   - the pin state it is standing in: nothing happened (repeated sample, contact chatter);
+//   - the next state of the walk: progress;
+//   - the previous one: the wheel went back one edge;
+//   - the detent (3) before the end: the detent was not turned through, forget it, no step;
+//   - any other state: an edge was skipped, the walk cannot be trusted, forget it, no step.
+// Only P3 / N3 reaching the detent is a step. Same table as `dm_input.c`.
+const REST: u8 = 0;
+const P1: u8 = 1;
+const P2: u8 = 2;
+const P3: u8 = 3;
+const N1: u8 = 4;
+const N2: u8 = 5;
+const N3: u8 = 6;
 
-/// Wheel decoder that re-synchronises at every detent (the PCNT keeps counting; the A/B pin
-/// levels tell when the wheel rests). With [`encoder_steps`] alone a bounce, a missed edge or a
-/// detent that is not at a multiple of 4 counts leaves a remainder that never goes away, and
-/// later detents fire early, late, twice or not at all.
+#[rustfmt::skip]
+const NEXT: [[u8; 4]; 7] = [
+    // pin state:  0     1     2     3
+    /* REST */ [REST, N1,   P1,   REST], // 2: first edge positive, 1: first edge negative
+    /* P1   */ [P2,   REST, P1,   REST], // at 2: 0 = on, 3 = back to the detent, 1 = skipped
+    /* P2   */ [P2,   P3,   P1,   REST], // at 0: 1 = on, 2 = back one edge, 3 = skipped
+    /* P3   */ [P2,   P3,   REST, REST], // at 1: 3 = the step, 0 = back one edge, 2 = skipped
+    /* N1   */ [N2,   N1,   REST, REST], // at 1: 0 = on, 3 = back to the detent, 2 = skipped
+    /* N2   */ [N2,   N1,   N3,   REST], // at 0: 2 = on, 1 = back one edge, 3 = skipped
+    /* N3   */ [N2,   REST, N3,   REST], // at 2: 3 = the step, 0 = back one edge, 1 = skipped
+];
+
+/// The wheel: a full-step quadrature state machine. A step is emitted only when a whole cycle has
+/// been walked in one direction and the pins are back in the detent state (A/B = 3): bounce, a
+/// half-turned detent that falls back and a skipped (illegal) transition all return to the start
+/// without a step. No timing, no counters.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Encoder {
-    accum: i32,
-    pins: u8,
-    since: u32,
-    rested: bool,
+    state: u8,
 }
 
 impl Encoder {
-    /// A decoder with nothing counted.
+    /// A decoder resting in the detent.
     #[must_use]
     pub const fn new() -> Self {
-        Self {
-            accum: 0,
-            pins: 0,
-            since: 0,
-            rested: false,
-        }
+        Self { state: REST }
     }
 
-    /// Call periodically (every 5 ms) with the counter delta since the last call, the raw levels
-    /// of A / B (bit 0 / bit 1) and the time in ms; returns the steps (+ = the counter's
-    /// positive direction). While the wheel moves a step is a full 4 counts; when the pins have
-    /// been stable for [`ENC_REST_MS`] (a rest state: which one it is does not matter, it is
-    /// learned) a leftover of 2 or more counts is one more step and the leftover is dropped, so
-    /// every detent ends on a step boundary and a wobble that returns to its detent emits nothing.
-    pub fn update(&mut self, delta_counts: i32, pins: u8, now_ms: u32) -> i32 {
-        // any movement (a pin change or counted edges) restarts the rest timer
-        if pins != self.pins || delta_counts != 0 {
-            self.pins = pins;
-            self.since = now_ms;
-            self.rested = false;
+    /// Feeds the A/B state (bit 0 = A, bit 1 = B) after every edge; returns 0, +1 or -1. +1 is the
+    /// direction 3 → 2 → 0 → 1 → 3 (the PCNT's positive direction of this unit).
+    pub fn feed(&mut self, pins: u8) -> i32 {
+        let pin = pins & 3;
+        let from = self.state;
+        self.state = NEXT[usize::from(from).min(6)][usize::from(pin)];
+        match (from, pin) {
+            (P3, 3) => 1,
+            (N3, 3) => -1,
+            _ => 0,
         }
-        let mut steps = encoder_steps(&mut self.accum, delta_counts);
-        if !self.rested && now_ms.wrapping_sub(self.since) >= ENC_REST_MS {
-            self.rested = true;
-            if self.accum.abs() >= ENC_COUNTS_PER_DETENT / 2 {
-                steps += self.accum.signum();
-            }
-            self.accum = 0;
-        }
-        steps
     }
 }
 

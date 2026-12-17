@@ -2,7 +2,7 @@
 //! Rust twin of `tests/native/test_dispenc.cpp`: the same packets byte for byte, and the picture
 //! it sends decodes into the frame the bench expects.
 use dm_proto::display::{
-    self, FRAME, HELLO, PIXELS, Rx, RxEvent, Screen, WIRE_MAX_PACKET, dispenc,
+    self, FRAME, HELLO, PALETTE, PIXELS, Rx, RxEvent, Screen, WIRE_MAX_PACKET, dispenc,
 };
 
 #[test]
@@ -40,9 +40,23 @@ fn packets() {
     let want = display::hello(64, 48, 4, 3, &mut a).unwrap();
     let got = dispenc::packet(HELLO, &h, &[], &mut b);
     assert!(want == got && a[..got] == b[..got], "hello");
+    let got = dispenc::hello_pkt(64, 48, 4, 3, &mut b);
+    assert!(want == got && a[..got] == b[..got], "hello_pkt");
     let want = display::frame(0x100, &mut a).unwrap();
     let got = dispenc::packet(FRAME, &[0, 1], &[], &mut b);
     assert!(want == got && a[..got] == b[..got], "frame");
+    let got = dispenc::frame_pkt(0x100, &mut b);
+    assert!(want == got && a[..got] == b[..got], "frame_pkt");
+    let pal: Vec<u8> = (0..30u32).map(|i| (i * 7 + 1) as u8).collect();
+    let want = display::packet(PALETTE, &[0], &pal, &mut a).unwrap();
+    let got = dispenc::palette_pkt(0, &pal, &mut b);
+    assert!(want == got && a[..got] == b[..got], "palette_pkt");
+    let px: Vec<u8> = (0..130u32)
+        .map(|i| if i % 5 != 0 { (i + 1) as u8 } else { 0 })
+        .collect();
+    let want = display::pixels(130, &px, &mut a).unwrap();
+    let got = dispenc::pixels_pkt(130, &px, &mut b);
+    assert!(want == got && a[..got] == b[..got], "pixels_pkt");
 }
 
 #[test]

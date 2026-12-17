@@ -515,7 +515,7 @@ pub fn start(
     // and everything else of core 0's thread executor, so the ring is drained every ~1 ms whatever
     // they do (between their awaits it waited up to 45 ms and overran at 5 Mbaud).
     fast.spawn(rx_task(RxHw(rx, ring)).expect("spawned once"));
-    spawner.spawn(tx_task(tx.uart_tx).expect("spawned once"));
+    fast.spawn(tx_task(TxHw(tx.uart_tx)).expect("spawned once"));
     spawner.spawn(host_task(cdc).expect("spawned once"));
 
     let rmt = Rmt::new(hw.rmt, Rate::from_mhz(80))
@@ -992,9 +992,14 @@ fn start_rx(
     }
 }
 
-/// Host → target: the TX pipe into the UART.
+struct TxHw(UartTx<'static, Async>);
+// SAFETY: the TX half stays on core 0, where it was initialized. Only this task owns it.
+unsafe impl Send for TxHw {}
+
+/// Host → target: drain the TX pipe at the same priority as RX so a display draw cannot delay keys.
 #[embassy_executor::task]
-async fn tx_task(mut uart: UartTx<'static, Async>) -> ! {
+async fn tx_task(hw: TxHw) -> ! {
+    let TxHw(mut uart) = hw;
     let mut buf = [0u8; 256];
     loop {
         let n = TX.read(&mut buf).await;

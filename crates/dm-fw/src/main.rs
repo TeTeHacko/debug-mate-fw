@@ -117,6 +117,7 @@ async fn main(spawner: Spawner) -> ! {
             mos2: Input::new(p.GPIO15, InputConfig::default()),
         });
     dispview::init();
+    let sniff_buffers = sniff::buffers();
     let app_stack = APP_STACK.take();
     let app_stack_lo = app_stack.mem.as_ptr() as usize;
     let sampler_swi = p.FROM_CPU_INTR2;
@@ -137,7 +138,7 @@ async fn main(spawner: Spawner) -> ! {
             .run(|core1| {
                 core1.spawn(flash::core1_task().expect("spawned once"));
                 dap::start(core1, swd, dap_ep, usb::serial(), env!("DM_FW_VERSION"));
-                core1.spawn(sniff::task(sampler).expect("spawned once"));
+                core1.spawn(sniff::task(sampler, sniff_buffers).expect("spawned once"));
                 // Decoding on core 0 delayed the UI between SPI DMA transfers. Keep it
                 // on core 1's thread executor so the interrupt-driven sampler can preempt it.
                 core1.spawn(dispview::task().expect("spawned once"));
@@ -204,13 +205,15 @@ async fn main(spawner: Spawner) -> ! {
         }
         Err(e) => ui::failed(1, e),
     }
-    // PCNT: unit 0 the encoder, units 1 / 2 the port's edge counters.
+    // PCNT: units 1 / 2 the port's edge counters.
     let pcnt = esp_hal::pcnt::Pcnt::new(p.PCNT);
-    let inputs = input::Hw::new(pcnt.unit0, p.GPIO18, p.GPIO17, p.GPIO0);
+    let inputs = input::Hw::new(p.GPIO18, p.GPIO17, p.GPIO0);
     spawner.spawn(
         port::task(port::Counters::new(pcnt.unit1, pcnt.unit2), io_rmt).expect("spawned once"),
     );
-    spawner.spawn(input::task(inputs).expect("spawned once"));
+    // A display draw can occupy the thread executor for several wheel samples.
+    // Sample on the same core's interrupt executor, alongside the UART tasks.
+    fast.spawn(input::task(inputs).expect("spawned once"));
     target::start(spawner);
     spawner.spawn(emu::task(p.I2C0).expect("spawned once"));
 

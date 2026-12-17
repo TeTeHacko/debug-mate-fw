@@ -509,8 +509,8 @@ impl Runner {
     /// wheel from a keyboard's arrows), the button = Enter + Ctrl.
     async fn act_async(act: Act) {
         match act {
-            Act::DispLeft => crate::dispview::wheel(0x5C).await,
-            Act::DispRight => crate::dispview::wheel(0x5E).await,
+            Act::DispLeft => crate::dispview::wheel_now(0x5C),
+            Act::DispRight => crate::dispview::wheel_now(0x5E),
             Act::DispClick => crate::dispview::click().await,
             _ => {}
         }
@@ -903,13 +903,18 @@ impl Runner {
             return;
         };
         let mut mask = false;
+        let mut picture = false;
         if let Some(mut c) = Canvas::screen(frame.pixels_mut()) {
-            dm_ui::render(&self.ui, self.model, &mut c);
-            mask = self.model.pattern.is_none()
+            picture = self.model.pattern.is_none()
+                && self.model.splash.is_none()
                 && dm_ui::pages::port::display_view(&self.ui)
                 && crate::dispview::draw(&mut c, if self.ui.disp_inside { corner() } else { 0 })
-                    .await
-                && self.model.corner_r > 0;
+                    .await;
+            if picture {
+                mask = self.model.corner_r > 0;
+            } else {
+                dm_ui::render(&self.ui, self.model, &mut c);
+            }
         }
         // the screenshot without the corner mask, as C's (`dmctl screenshot`: the whole picture;
         // the masked corners clipped the bench's frame counter)
@@ -936,17 +941,36 @@ impl Runner {
             }
             _ => 1,
         };
+        let was_sent = self.sent_ok;
         self.sent_ok = true;
         for &(y0, y1) in &bands[..n] {
-            let r = y0 * WIDTH..y1 * WIDTH;
-            if let Some(prev) = self.sent.as_deref_mut() {
-                prev[r.clone()].copy_from_slice(&frame.pixels()[r.clone()]);
+            let rows = y0 * WIDTH..y1 * WIDTH;
+            let cols = match self.sent.as_deref() {
+                Some(prev) if was_sent && picture => dm_ui::fb::changed_columns(
+                    &prev[rows.clone()],
+                    &frame.pixels()[rows.clone()],
+                    WIDTH,
+                ),
+                _ => 0..WIDTH,
+            };
+            if cols.len() == WIDTH {
+                if let Some(prev) = self.sent.as_deref_mut() {
+                    prev[rows.clone()].copy_from_slice(&frame.pixels()[rows.clone()]);
+                }
+                to_wire_order(&mut frame.pixels_mut()[rows]);
+            } else {
+                for y in y0..y1 {
+                    let r = y * WIDTH + cols.start..y * WIDTH + cols.end;
+                    if let Some(prev) = self.sent.as_deref_mut() {
+                        prev[r.clone()].copy_from_slice(&frame.pixels()[r.clone()]);
+                    }
+                    to_wire_order(&mut frame.pixels_mut()[r]);
+                }
             }
-            to_wire_order(&mut frame.pixels_mut()[r]);
             let rect = Rect {
-                x: 0,
+                x: cols.start as u16,
                 y: y0 as u16,
-                w: WIDTH as u16,
+                w: cols.len() as u16,
                 h: (y1 - y0) as u16,
             };
             FLUSHES.fetch_add(1, Ordering::Relaxed);

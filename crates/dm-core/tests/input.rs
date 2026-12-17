@@ -1,5 +1,5 @@
 //! Port of `test_button()` / `test_encoder()` in `tests/native/test_ui.cpp`.
-use dm_core::input::{BtnAction, Button, Encoder, encoder_steps, map_steps};
+use dm_core::input::{BtnAction, Button, Encoder, map_steps};
 
 /// Simulates holding the button, sampling every 5 ms.
 #[derive(Default)]
@@ -72,108 +72,115 @@ fn button() {
     assert_eq!(longs, 1, "wrap");
 }
 
-#[test]
-fn encoder() {
-    let mut acc = 0;
-    assert_eq!((encoder_steps(&mut acc, 3), acc), (0, 3), "incomplete step");
-    assert_eq!((encoder_steps(&mut acc, 1), acc), (1, 0), "completed step");
-    assert_eq!(
-        (encoder_steps(&mut acc, -9), acc),
-        (-2, -1),
-        "two back + remainder"
-    );
-    assert_eq!(
-        (encoder_steps(&mut acc, 1), acc),
-        (0, 0),
-        "remainder cancels out"
-    );
-    assert_eq!(encoder_steps(&mut acc, 2), 0);
-    assert_eq!(encoder_steps(&mut acc, -2), 0);
-    assert_eq!(acc, 0, "jitter in place");
+/// A wheel fed pin state by pin state (what the edge interrupts see), starting in the detent.
+struct Wheel {
+    e: Encoder,
+    steps: i32,
 }
 
-/// Feeds `(delta, pins)` samples every 5 ms and sums the steps; the trailing quiet time lets a rest happen.
-fn run(enc: &mut Encoder, t: &mut u32, samples: &[(i32, u8)]) -> i32 {
-    let mut steps = 0;
-    for &(d, p) in samples {
-        *t += 5;
-        steps += enc.update(d, p, *t);
+impl Wheel {
+    fn new() -> Self {
+        Self {
+            e: Encoder::new(),
+            steps: 0,
+        }
     }
-    steps
+    fn to(&mut self, states: &[u8]) {
+        for &s in states {
+            self.steps += self.e.feed(s);
+        }
+    }
+    /// The counter's positive direction.
+    fn cw(&mut self) {
+        self.to(&[2, 0, 1, 3]);
+    }
+    fn ccw(&mut self) {
+        self.to(&[1, 0, 2, 3]);
+    }
 }
-
-/// 30 ms of an unchanged state.
-const REST: [(i32, u8); 6] = [(0, 0); 6];
 
 #[test]
 fn encoder_clean_detents() {
-    let (mut e, mut t) = (Encoder::new(), 0);
-    // four counts through the pin states 1, 3, 2, 0, then rest
-    assert_eq!(run(&mut e, &mut t, &[(1, 1), (1, 3), (1, 2), (1, 0)]), 1);
-    assert_eq!(run(&mut e, &mut t, &REST), 0);
-    assert_eq!(
-        run(&mut e, &mut t, &[(-1, 2), (-1, 3), (-1, 1), (-1, 0)]),
-        -1
-    );
-    assert_eq!(run(&mut e, &mut t, &REST), 0);
+    let mut w = Wheel::new();
+    (0..3).for_each(|_| w.cw());
+    assert_eq!(w.steps, 3);
+    (0..2).for_each(|_| w.ccw());
+    assert_eq!(w.steps, 1);
 }
 
 #[test]
 fn encoder_bounce_at_a_detent_is_nothing() {
-    let (mut e, mut t) = (Encoder::new(), 0);
-    run(&mut e, &mut t, &REST);
-    for d in [1, -1] {
-        assert_eq!(run(&mut e, &mut t, &[(d, 1), (-d, 0)]), 0);
-        assert_eq!(run(&mut e, &mut t, &REST), 0);
-    }
-    // a half-turn wobble that returns: +1 only, then at rest nothing more
-    assert_eq!(run(&mut e, &mut t, &[(1, 1)]), 0);
-    assert_eq!(run(&mut e, &mut t, &[(-1, 0)]), 0);
-    assert_eq!(run(&mut e, &mut t, &REST), 0);
+    let mut w = Wheel::new();
+    w.to(&[2, 3, 2, 3, 1, 3, 1, 3]);
+    assert_eq!(w.steps, 0);
+    assert_eq!(w.e, Encoder::new());
 }
 
 #[test]
-fn encoder_three_count_detent_is_one_step() {
-    let (mut e, mut t) = (Encoder::new(), 0);
-    assert_eq!(run(&mut e, &mut t, &[(1, 1), (1, 3), (1, 2)]), 0);
-    assert_eq!(run(&mut e, &mut t, &[(0, 2); 6]), 1, "rest completes it");
-    // and the remainder is gone: the next full detent is exactly one step
-    assert_eq!(run(&mut e, &mut t, &[(1, 3), (1, 1), (1, 0), (1, 2)]), 1);
-    assert_eq!(run(&mut e, &mut t, &[(0, 2); 6]), 0);
+fn encoder_chatter_inside_a_cycle_is_one_step() {
+    let mut w = Wheel::new();
+    w.to(&[2, 3, 2, 0, 2, 0, 1, 0, 1, 3]);
+    assert_eq!(w.steps, 1);
 }
 
 #[test]
-fn encoder_split_across_a_rest_is_one_step() {
-    let (mut e, mut t) = (Encoder::new(), 0);
-    assert_eq!(run(&mut e, &mut t, &[(1, 1), (1, 3)]), 0);
-    assert_eq!(run(&mut e, &mut t, &[(0, 3); 6]), 1);
-    assert_eq!(run(&mut e, &mut t, &[(1, 2), (1, 0)]), 0);
-    assert_eq!(run(&mut e, &mut t, &REST), 1);
+fn encoder_half_detent_falls_back() {
+    let mut w = Wheel::new();
+    w.to(&[2, 0, 2, 3]);
+    assert_eq!(w.steps, 0);
+    assert_eq!(w.e, Encoder::new());
+    w.to(&[2, 0, 1, 0, 2, 3]);
+    assert_eq!(w.steps, 0, "three quarters and back");
+    w.cw();
+    assert_eq!(w.steps, 1, "the next one is exact");
 }
 
 #[test]
-fn encoder_fast_spin_and_reversal() {
-    let (mut e, mut t) = (Encoder::new(), 0);
-    // 5 detents in one burst, wheel never rests: a step per 4 counts
-    let burst: Vec<(i32, u8)> = (0..20).map(|i| (1, (i % 4) as u8)).collect();
-    assert_eq!(run(&mut e, &mut t, &burst), 5);
-    assert_eq!(run(&mut e, &mut t, &REST), 0);
-    // reversal mid-detent: +2 then -2 nets nothing
-    assert_eq!(run(&mut e, &mut t, &[(1, 1), (1, 3), (-1, 1), (-1, 0)]), 0);
-    assert_eq!(run(&mut e, &mut t, &REST), 0);
-    // reversal then full detent back
-    assert_eq!(
-        run(&mut e, &mut t, &[(-1, 2), (-1, 3), (-1, 1), (-1, 0)]),
-        -1
-    );
+fn encoder_skipped_state_drops_that_detent_only() {
+    let mut w = Wheel::new();
+    w.to(&[2, 1, 3]); // 2 → 1 is two edges at once
+    assert_eq!(w.steps, 0);
+    w.cw();
+    assert_eq!(w.steps, 1);
 }
 
 #[test]
-fn encoder_learns_any_rest_state() {
-    let (mut e, mut t) = (Encoder::new(), 0);
-    // resting in state 3 (a detent between pin transitions) works the same
-    assert_eq!(run(&mut e, &mut t, &[(1, 2), (1, 0), (1, 1), (1, 3)]), 1);
-    assert_eq!(run(&mut e, &mut t, &[(0, 3); 6]), 0);
+fn encoder_reversal_inside_a_cycle() {
+    let mut w = Wheel::new();
+    w.to(&[2, 0, 2, 3]);
+    w.ccw();
+    assert_eq!(w.steps, -1);
+}
+
+#[test]
+fn encoder_slow_detents_with_pauses_are_one_step_each() {
+    // the jumpy wheel: the old decoder gave 10 steps for these (a pause mid-detent was a rest)
+    let mut w = Wheel::new();
+    (0..5).for_each(|_| w.ccw());
+    assert_eq!(w.steps, -5);
+}
+
+#[test]
+fn encoder_recorded_slow_run() {
+    // the unit, 2026-12-17: a slow counter-clockwise run, the pin states in order
+    let mut w = Wheel::new();
+    w.to(&[1, 0, 2, 3, 1, 0, 2, 3, 1, 0, 2, 3, 1, 0, 2, 3]);
+    assert_eq!(w.steps, -4);
+    // the wheel hesitating at 0: repeated identical states are no edges
+    let mut v = Wheel::new();
+    v.to(&[1, 1, 0, 0, 0, 2, 2, 3, 3]);
+    assert_eq!(v.steps, -1);
+}
+
+#[test]
+fn encoder_twenty_slow_and_twenty_fast() {
+    let mut w = Wheel::new();
+    (0..20).for_each(|_| w.cw());
+    assert_eq!(w.steps, 20, "20 slow cw");
+    (0..20).for_each(|_| w.ccw());
+    assert_eq!(w.steps, 0, "20 fast ccw");
+    (0..20).for_each(|_| w.to(&[2, 0, 1, 3]));
+    assert_eq!(w.steps, 20, "20 fast cw, back to back");
 }
 
 #[test]

@@ -770,6 +770,8 @@ impl KeyState {
 /// (rows 0..39, indices 1..8) over a counter row (rows 40..47): 16 cells of 4 px showing the frame
 /// number in binary, MSB first (on = 9 white, off = 10 grey).
 pub mod dispenc {
+    use super::{ENC_RAW, FRAME, HELLO, PALETTE as PALETTE_TYPE, PIXELS};
+
     /// Picture width.
     pub const W: u32 = 64;
     /// Picture height.
@@ -863,6 +865,38 @@ pub mod dispenc {
         w.out[w.code_at] = w.code;
         w.out[w.len] = 0;
         w.len + 1
+    }
+
+    /// Port of `dispenc_hello_pkt()`: a HELLO packet (`w`, `h`, format 0, aspect `aspect_w`:
+    /// `aspect_h`), returning the wire length.
+    pub fn hello_pkt(w: u16, h: u16, aspect_w: u8, aspect_h: u8, out: &mut [u8]) -> usize {
+        let head = [
+            w as u8,
+            (w >> 8) as u8,
+            h as u8,
+            (h >> 8) as u8,
+            0,
+            aspect_w,
+            aspect_h,
+        ];
+        packet(HELLO, &head, &[], out)
+    }
+
+    /// Port of `dispenc_palette_pkt()`: a PALETTE packet from index `first` with `rgb` bytes.
+    pub fn palette_pkt(first: u8, rgb: &[u8], out: &mut [u8]) -> usize {
+        packet(PALETTE_TYPE, &[first], rgb, out)
+    }
+
+    /// Port of `dispenc_pixels_pkt()`: a raw PIXELS packet at pixel `offset`.
+    pub fn pixels_pkt(offset: u32, px: &[u8], out: &mut [u8]) -> usize {
+        let o = offset.to_le_bytes();
+        let head = [o[0], o[1], o[2], o[3], ENC_RAW];
+        packet(PIXELS, &head, px, out)
+    }
+
+    /// Port of `dispenc_frame_pkt()`: a FRAME packet numbered `n`.
+    pub fn frame_pkt(n: u16, out: &mut [u8]) -> usize {
+        packet(FRAME, &n.to_le_bytes(), &[], out)
     }
 
     /// Port of `dispenc_pixel()`: the picture's pixel (palette index) at (`x`, `y`) of frame `n`.

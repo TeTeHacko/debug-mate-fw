@@ -1,5 +1,7 @@
 #![no_std]
 
+pub mod games;
+
 /// `s` starts with the word `w` → the rest (spaces skipped), else `None` (C `word()`).
 pub fn word<'a>(s: &'a [u8], w: &str) -> Option<&'a [u8]> {
     let rest = s.strip_prefix(w.as_bytes())?;

@@ -9,13 +9,16 @@
 //! Bare metal, no crates but `dm-core`'s display test picture: HFINT clock, RTC1 at 32768 Hz on
 //! LFRC for time; an application at 0x27000 started by the UF2 bootloader. The banner carries
 //! "FW-ID: xiao-console-rs <version>" (the C one: "xiao-console").
+//! Games (`games`): full 296x240 frames with the rounded corner mask, 30 Hz changed areas only.
 #![no_std]
 #![no_main]
 
 use core::panic::PanicInfo;
 use core::ptr::{read_volatile, write_volatile};
+use core::sync::atomic::{AtomicUsize, Ordering};
 
 use dm_core::display::dispenc;
+use xiao_console_rs::games::Game;
 use xiao_console_rs::{i2c_args, parse_u32, word};
 
 mod diagnostics;
@@ -49,6 +52,8 @@ const UART_RXD: u32 = UART0 + 0x518;
 const UART_TXD: u32 = UART0 + 0x51C;
 const UART_BAUDRATE: u32 = UART0 + 0x524;
 const UART0_IRQ: u32 = 2;
+const SCB_VTOR: u32 = 0xE000_ED08;
+const NVIC_ISER0: u32 = 0xE000_E100;
 
 /// GPIO.
 const P0_OUTSET: u32 = 0x5000_0508;
@@ -543,6 +548,92 @@ fn disp_run(frames: u32) {
     puts("disp done\n");
 }
 
+// ── games (games.rs): the Mate's display view draws the 128x96 frames and sends the keys back ─
+
+static mut GAME: Game = Game::new();
+const RX_RING_LEN: usize = 1024;
+static mut RX_RING: [u8; RX_RING_LEN] = [0; RX_RING_LEN];
+static RX_HEAD: AtomicUsize = AtomicUsize::new(0);
+static RX_TAIL: AtomicUsize = AtomicUsize::new(0);
+
+/// Drains the six-byte FIFO while the game loop draws and encodes its frames.
+extern "C" fn games_uart_irq() {
+    while rd(UART_RXDRDY) != 0 {
+        wr(UART_RXDRDY, 0);
+        let _ = rd(UART_RXDRDY);
+        let b = uart_take();
+        let head = RX_HEAD.load(Ordering::Relaxed);
+        let next = (head + 1) % RX_RING_LEN;
+        if next != RX_TAIL.load(Ordering::Acquire) {
+            // SAFETY: this IRQ is the sole producer. The consumer released this slot.
+            unsafe { write_volatile((&raw mut RX_RING).cast::<u8>().add(head), b) };
+            RX_HEAD.store(next, Ordering::Release);
+        }
+    }
+}
+
+fn games_read_input(g: &mut Game) {
+    let mut tail = RX_TAIL.load(Ordering::Relaxed);
+    let head = RX_HEAD.load(Ordering::Acquire);
+    while tail != head {
+        // SAFETY: the IRQ published this slot. It cannot write to it again until we release it.
+        let b = unsafe { read_volatile((&raw const RX_RING).cast::<u8>().add(tail)) };
+        tail = (tail + 1) % RX_RING_LEN;
+        RX_TAIL.store(tail, Ordering::Release);
+        g.rx_byte(b);
+    }
+}
+
+fn games_tx_byte(b: u8) {
+    wr(UART_TXDRDY, 0);
+    wr(UART_TXD, u32::from(b));
+    while rd(UART_TXDRDY) == 0 {}
+}
+
+fn games_run() {
+    puts("games: Tetris, Pong, Snake, Quit (Ctrl-C or a UART command ends)\n");
+    // SAFETY: the console is single-threaded; GAME is this firmware's only Game.
+    let game_ptr: *mut Game = &raw mut GAME;
+    let g = unsafe { &mut *game_ptr };
+    g.init(now_ms() | 1);
+    g.set_rx_poll(Some(games_read_input));
+    RX_HEAD.store(0, Ordering::Relaxed);
+    RX_TAIL.store(0, Ordering::Relaxed);
+    let old_vtor = rd(SCB_VTOR);
+    wr(SCB_VTOR, (&raw const VECTORS) as u32);
+    // SAFETY: synchronize the vector base change before enabling the IRQ.
+    unsafe { core::arch::asm!("dsb", "isb") };
+    wr(NVIC_ISER0, 1 << UART0_IRQ);
+    let mut buf = [0u8; dispenc::PACKET_MAX];
+    while !g.done() {
+        games_read_input(g);
+        if g.done() {
+            break;
+        }
+        g.tick(now_ms());
+        if g.dirty() {
+            g.draw();
+            games_read_input(g);
+            if g.done() {
+                break;
+            }
+            if g.dirty {
+                g.draw();
+            }
+            let _ = g.send(&mut buf, |p| {
+                for &b in p {
+                    games_tx_byte(b);
+                }
+            });
+        }
+    }
+    wr(NVIC_ICER0, 1 << UART0_IRQ);
+    wr(SCB_VTOR, old_vtor);
+    // SAFETY: synchronize the vector base change before returning to the console.
+    unsafe { core::arch::asm!("dsb", "isb") };
+    puts("games done\n");
+}
+
 // ── commands ─────────────────────────────────────────────────────────────────────────────────
 
 fn help() {
@@ -723,6 +814,8 @@ fn cmd(line: &[u8]) {
         .filter(|&x| x > 0 && x < 100_000)
     {
         disp_run(x);
+    } else if line == b"games" {
+        games_run();
     } else if let Some((khz, long)) = word(line, "i2c").and_then(i2c_args) {
         exerciser(false, khz, long);
     } else if let Some((khz, long)) = word(line, "i2cx").and_then(i2c_args) {
@@ -771,8 +864,8 @@ static FWID: &str = concat!("FW-ID: xiao-console-rs ", env!("CONSOLE_VERSION"), 
 
 fn main() -> ! {
     // Started by the bootloader: whatever interrupt it left enabled would be forwarded (MBR →
-    // SoftDevice) to this image's two-entry vector table. Nothing here uses interrupts (events
-    // with SEVONPEND wake the WFE), so all of them off.
+    // SoftDevice) to this image. The ordinary console uses SEVONPEND to wake WFE.
+    // Only games enable a UART IRQ, with their own vector table.
     wr(NVIC_ICER0, 0xFFFF_FFFF);
     wr(NVIC_ICER1, 0xFFFF_FFFF);
     let reset_reason = rd(POWER_RESETREAS);
@@ -875,15 +968,21 @@ extern "C" fn reset_handler() -> ! {
     main()
 }
 
-/// The two-entry vector table (initial stack pointer, reset), as C's.
-#[repr(C)]
-struct Vectors([*const (); 2]);
+/// Startup vectors and the UART handler used while games are running.
+#[repr(C, align(256))]
+struct Vectors([*const (); 16 + UART0_IRQ as usize + 1]);
 // SAFETY: read-only addresses.
 unsafe impl Sync for Vectors {}
 
 #[unsafe(link_section = ".vectors")]
 #[used]
-static VECTORS: Vectors = Vectors([(&raw const _estack).cast(), reset_handler as *const ()]);
+static VECTORS: Vectors = {
+    let mut vectors = [core::ptr::null(); 16 + UART0_IRQ as usize + 1];
+    vectors[0] = (&raw const _estack).cast();
+    vectors[1] = reset_handler as *const ();
+    vectors[16 + UART0_IRQ as usize] = games_uart_irq as *const ();
+    Vectors(vectors)
+};
 
 #[panic_handler]
 fn panic(_: &PanicInfo<'_>) -> ! {

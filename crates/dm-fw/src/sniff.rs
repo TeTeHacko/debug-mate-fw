@@ -602,14 +602,28 @@ fn dma_last(base: usize) -> Option<usize> {
     (a >= base && a < base + DESC * d && (a - base).is_multiple_of(d)).then(|| (a - base) / d)
 }
 
-/// Allocates the ring and the analyzer's memory, sets the pixel clock up; then samples whenever
-/// the sniffer or the analyzer wants it.
+/// The camera ring and the analyzer's capture memory.
+pub struct Buffers {
+    ring: &'static mut [Line],
+    analyzer: &'static mut [u8],
+}
+
+/// Reserve and initialize the sampler's PSRAM before starting core 1. Initializing the
+/// ring from its first task poll faulted in the ROM copy loop during clean OTA boots.
+pub fn buffers() -> Option<Buffers> {
+    Some(Buffers {
+        ring: crate::psram::take(DESC * DESC_BYTES / 64, Line([0; 64]))?,
+        analyzer: crate::psram::take(LA_MEM, 0u8)?,
+    })
+}
+
+/// Sets the pixel clock up, then samples whenever the sniffer or the analyzer wants it.
 #[embassy_executor::task]
 #[allow(
     clippy::too_many_lines,
     reason = "one setup and one sampling loop, as sniff_task"
 )]
-pub async fn task(hw: Hw) -> ! {
+pub async fn task(hw: Hw, buffers: Option<Buffers>) -> ! {
     // Static, not locals: an async fn builds a local array on the stack before moving it into the
     // future — 16 KB on core 1's stack overflowed it into whatever lay below (USB data corrupted
     // during OTA while sniffing, found on HW).
@@ -617,16 +631,14 @@ pub async fn task(hw: Hw) -> ! {
     static PART: ConstStaticCell<[u8; DESC_BYTES / 4]> = ConstStaticCell::new([0; DESC_BYTES / 4]);
     static TIMER1: StaticCell<timer::Timer<'static, LowSpeed>> = StaticCell::new();
     static DESCS: StaticCell<[DmaDescriptor; DESC]> = StaticCell::new();
-    let ring = crate::psram::take(DESC * DESC_BYTES / 64, Line([0; 64]));
-    let la_mem = crate::psram::take(LA_MEM, 0u8);
-    let (Some(ring), Some(la_mem)) = (ring, la_mem) else {
+    let Some(Buffers { ring, analyzer }) = buffers else {
         bridge::log_text("(port sampler: no PSRAM for its ring)");
         set_state(SamplerState::Failed);
         loop {
             Timer::after(Duration::from_secs(3600)).await;
         }
     };
-    LA_STATE.lock(|l| *l.borrow_mut() = Some((La::new(la_mem, BLOCK), 0)));
+    LA_STATE.lock(|l| *l.borrow_mut() = Some((La::new(analyzer, BLOCK), 0)));
     // SAFETY: the lines are plain bytes; same memory, same lifetime.
     let mem: &'static mut [u8] =
         unsafe { core::slice::from_raw_parts_mut(ring.as_mut_ptr().cast::<u8>(), ring.len() * 64) };

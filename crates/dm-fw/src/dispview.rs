@@ -11,11 +11,12 @@
 //! On a loss (bytes dropped, a damaged packet, a gap in the frame numbers) the view asks the board
 //! for its mode and a whole frame ("hello"), at most once a second, as C does.
 
-use core::cell::UnsafeCell;
+use core::cell::{RefCell, UnsafeCell};
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use dm_core::display::{Rx, RxEvent, Screen, Wheel};
 use dm_ui::fb::Canvas;
+use embassy_sync::blocking_mutex::Mutex as BlockingMutex;
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::mutex::Mutex;
 use embassy_time::Instant;
@@ -40,11 +41,17 @@ struct State {
     /// Loss counters already answered with a "hello".
     loss_seen: u32,
     last_hello_ms: u32,
-    wheel: Wheel,
     click_up_ms: Option<u32>,
 }
 
 static STATE: Mutex<CriticalSectionRawMutex, Option<State>> = Mutex::new(None);
+/// The wheel's held key. Not in [`STATE`]: a detent must not wait for a frame draw or a decode
+/// (both hold that lock for milliseconds), it goes out from the input task at once.
+static WHEEL: BlockingMutex<CriticalSectionRawMutex, RefCell<Wheel>> =
+    BlockingMutex::new(RefCell::new(Wheel {
+        held: 0,
+        release_ms: 0,
+    }));
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 /// A new picture to show: the UI draws on it instead of polling (C's LVGL redraws on an
 /// invalidation; a 10 ms redraw loop kept core 0 busy and USB waiting behind it).
@@ -129,7 +136,6 @@ pub fn init() {
             screen,
             loss_seen: 0,
             last_hello_ms: 0,
-            wheel: Wheel::default(),
             click_up_ms: None,
         });
     }
@@ -231,12 +237,24 @@ fn send(events: &[dm_core::display::KeyEvent]) {
     }
 }
 
-/// A wheel detent: HID Keypad 4 / 6 held while the wheel turns (`dispview_wheel`).
-pub async fn wheel(usage: u8) {
-    let mut g = STATE.lock().await;
-    let Some(s) = g.as_mut() else { return };
-    let (ev, n) = s.wheel.turn(usage, now_ms());
-    send(&ev[..n]);
+/// A wheel detent: HID Keypad 4 / 6 held while the wheel turns (`dispview_wheel`). Synchronous: the
+/// key packet is written to the bridge before this returns.
+pub fn wheel_now(usage: u8) {
+    WHEEL.lock(|w| {
+        let (ev, n) = w.borrow_mut().turn(usage, now_ms());
+        send(&ev[..n]);
+    });
+}
+
+/// The wheel's held key goes up when it stops (or the view closes).
+pub fn wheel_tick() {
+    let now = now_ms();
+    let closed = !active();
+    WHEEL.lock(|w| {
+        if let Some(e) = w.borrow_mut().tick(now, closed) {
+            send(&[e]);
+        }
+    });
 }
 
 /// The button: Enter + Ctrl down, up after `CLICK_MS` (`dispview_click`).
@@ -258,16 +276,12 @@ pub async fn click() {
     s.click_up_ms = Some(now_ms().wrapping_add(CLICK_MS));
 }
 
-/// Every UI tick: the wheel's held key goes up when it stops (or the view closes), the button's
-/// keys after `CLICK_MS` (`dispview_tick`).
+/// Every UI tick: the button's keys go up after `CLICK_MS` or when the view closes.
 pub async fn tick() {
     let mut g = STATE.lock().await;
     let Some(s) = g.as_mut() else { return };
     let now = now_ms();
     let closed = !active();
-    if let Some(e) = s.wheel.tick(now, closed) {
-        send(&[e]);
-    }
     if let Some(up) = s.click_up_ms
         && (closed || now.wrapping_sub(up) as i32 >= 0)
     {

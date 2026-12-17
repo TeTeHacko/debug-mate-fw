@@ -236,3 +236,31 @@ pub fn changed_rows(
     }
     n
 }
+
+/// The horizontal bounds of changes in a band of whole rows.
+/// A band containing no changes returns an empty range.
+#[must_use]
+pub fn changed_columns(prev: &[u16], cur: &[u16], width: usize) -> core::ops::Range<usize> {
+    if width == 0 {
+        return 0..0;
+    }
+    let mut left = width;
+    let mut right = 0;
+    for (prev, cur) in prev.chunks_exact(width).zip(cur.chunks_exact(width)) {
+        if let Some(x) = prev[..left]
+            .iter()
+            .zip(&cur[..left])
+            .position(|(a, b)| a != b)
+        {
+            left = x;
+        }
+        if let Some(x) = prev[right..]
+            .iter()
+            .zip(&cur[right..])
+            .rposition(|(a, b)| a != b)
+        {
+            right += x + 1;
+        }
+    }
+    left.min(right)..right
+}

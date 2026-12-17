@@ -362,8 +362,17 @@ impl Display {
         if w == WIDTH {
             self.send(frame.bytes(y * WIDTH, w * h)).await?;
         } else {
-            for row in y..y + h {
-                self.send(frame.bytes(row * WIDTH + x, w)).await?;
+            let stride = w * 2;
+            let rows_per_transfer = BOUNCE / stride;
+            for first in (y..y + h).step_by(rows_per_transfer) {
+                let count = rows_per_transfer.min(y + h - first);
+                for (offset, out) in self.bounce[..count * stride]
+                    .chunks_exact_mut(stride)
+                    .enumerate()
+                {
+                    out.copy_from_slice(frame.bytes((first + offset) * WIDTH + x, w));
+                }
+                self.spi.write_async(&self.bounce[..count * stride]).await?;
             }
         }
         Ok(())
