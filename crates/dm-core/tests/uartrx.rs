@@ -151,3 +151,76 @@ fn uartrx() {
         assert_eq!(got.len(), 2, "idle gap");
     }
 }
+
+/// The jumps over the samples inside a character change nothing: random bytes (I²C-like edges at
+/// 100 / 400 kHz, UART-like characters at a few bauds, noise), in chunks of all sizes, decode to
+/// the same lines and leave the same state as one sample at a time.
+#[test]
+fn uartrx_jumps_equal_stepwise() {
+    let mut seed = 0x1234_5678_u32;
+    let mut rnd = move || {
+        seed ^= seed << 13;
+        seed ^= seed >> 17;
+        seed ^= seed << 5;
+        seed
+    };
+    let mut lines = 0;
+    for round in 0..200 {
+        let mut l = Line::new(round & 1);
+        let mut other = Line::new(1 - (round & 1));
+        l.level(true, 50.0);
+        other.level(true, 50.0);
+        for _ in 0..40 {
+            match rnd() % 4 {
+                0 => l.text(b"FW-ID: board v1.2.3 ok\r\n", 4e6 / 115_200.0),
+                1 => l.text(&[(rnd() & 0xFF) as u8; 6], 4e6 / 57_600.0),
+                2 => {
+                    // a clock at 400 or 100 kHz, 10 or 40 samples a bit
+                    let half = if rnd() & 1 == 0 { 5.0 } else { 20.0 };
+                    for k in 0..(rnd() % 300) {
+                        l.level(k % 2 == 0, half);
+                    }
+                }
+                _ => {
+                    for _ in 0..(rnd() % 100) {
+                        l.level(rnd() & 1 != 0, f64::from(rnd() % 90 + 1));
+                    }
+                }
+            }
+            l.level(true, f64::from(rnd() % 3000));
+        }
+        // the other line's samples are in bit `bit`; merge them in
+        let n = l.s.len();
+        other.s.resize(n, 3);
+        for (a, b) in l.s.iter_mut().zip(&other.s) {
+            *a &= *b | (1 << l.bit);
+        }
+        let packed = l.pack();
+        for line_bit in [0u8, 1] {
+            let mut want = String::new();
+            let mut reference = UartRx::new(4_000_000, 115_200, line_bit);
+            for c in packed.chunks(4096) {
+                reference.feed_stepwise(c, |t| {
+                    want.push_str(t);
+                    want.push(';');
+                });
+            }
+            lines += want.matches(';').count();
+            for chunk in [1, 3, 64, 257, 4096] {
+                let mut got = String::new();
+                let mut u = UartRx::new(4_000_000, 115_200, line_bit);
+                for c in packed.chunks(chunk) {
+                    u.feed(c, |t| {
+                        got.push_str(t);
+                        got.push(';');
+                    });
+                }
+                assert_eq!(got, want, "round {round} line {line_bit} chunk {chunk}");
+            }
+        }
+    }
+    assert!(
+        lines > 500,
+        "only {lines} lines decoded: the test says little"
+    );
+}

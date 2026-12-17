@@ -6,7 +6,7 @@
 //! bit 1 = SDA — `dm_core::i2csniff`'s 2-bit sample), D2..D7 and the enables are constants, its
 //! pixel clock is LEDC timer 1 / channel 1 at 4 MHz out on the unconnected pad IO46 and back in,
 //! its VSYNC (inverted) the other unconnected pad IO45, which stays low (a strapping pin). GDMA
-//! writes one byte per sample into a chain of PSRAM buffers (~1 MB, ~256 ms of slack) with no CPU
+//! writes one byte per sample into a chain of PSRAM buffers (4 MB, ~1 s of slack) with no CPU
 //! in between; a task packs each buffer 4 samples per byte into 16 KB blocks for the decoders
 //! (I²C transactions and a 115200 Bd UART on each line into the scrollback, the bus watch and
 //! census) and the logic analyzer. Nothing is driven: it only reads, whatever drives the pins.
@@ -48,7 +48,11 @@ pub const HZ: u32 = 4_000_000;
 /// Packed bytes handled at once: 64 k samples = 16 ms.
 pub const BLOCK: usize = 16 * 1024;
 /// DMA buffers of the ring and their size (a multiple of 64 — the PSRAM cache line — and of 4).
-const DESC: usize = 256;
+/// A buffer is 1 ms of samples, so the ring is ~1 s: the reader fell ~345 ms behind in the first
+/// seconds of a 400 kHz bus with an emulated device (bench `i2cfast`, measured on HW), which the
+/// former 256 buffers (an overrun at 240 waiting) did not always survive. The descriptors take
+/// 16 B each of internal RAM.
+const DESC: usize = 1024;
 const DESC_BYTES: usize = 4032;
 /// The analyzer's memory: 32 blocks = 512 KB = 2 M samples = 0.5 s.
 pub const LA_MEM: usize = 32 * BLOCK;
@@ -118,6 +122,16 @@ static WAKE: Signal<CriticalSectionRawMutex, ()> = Signal::new();
 static LINES: AtomicU32 = AtomicU32::new(0);
 static OVF: AtomicU32 = AtomicU32::new(0);
 static CUT: AtomicU32 = AtomicU32::new(0);
+/// Buffers the reader gives up at (the DMA is about to lap it): an overrun.
+const BACKLOG_LIMIT: usize = DESC - 16;
+/// How long the DMA takes to fill a buffer, µs (one byte per sample).
+const BUFFER_US: u32 = (DESC_BYTES as u64 * 1_000_000 / HZ as u64) as u32;
+/// The reader's margin since boot, for the live text and the bench: the most buffers waiting
+/// unread at once, the longest pause between two of its turns (ms), and the longest decoding of
+/// one block (µs of CPU time; the block is `BLOCK * 4` samples = 16.4 ms of data).
+static PEAK_BACKLOG: AtomicU32 = AtomicU32::new(0);
+static LONGEST_PAUSE: AtomicU32 = AtomicU32::new(0);
+static LONGEST_BLOCK_US: AtomicU32 = AtomicU32::new(0);
 /// The target's bus wired the other way round (its SDA on pin 1), found from the traffic.
 static SWAP: AtomicBool = AtomicBool::new(false);
 /// What the bus is known to carry (the watch's values, the census): shared with `PORT_LIVE`, locked
@@ -200,6 +214,16 @@ pub fn live_text(out: &mut [u8], grove: bool) -> usize {
     if ovf > 0 {
         let _ = write!(o, "  {} overruns, {} cut", ovf, CUT.load(Ordering::Relaxed));
     }
+    let peak = PEAK_BACKLOG.load(Ordering::Relaxed);
+    let _ = write!(
+        o,
+        "  backlog peak {peak}/{BACKLOG_LIMIT} buffers ({} of {} ms), longest pause {} ms, longest block {} of {} us",
+        peak * BUFFER_US / 1000,
+        BACKLOG_LIMIT as u32 * BUFFER_US / 1000,
+        LONGEST_PAUSE.load(Ordering::Relaxed),
+        LONGEST_BLOCK_US.load(Ordering::Relaxed),
+        (BLOCK * 4) as u32 / (HZ / 1_000_000)
+    );
     let swap = if SWAP.load(Ordering::Relaxed) {
         if grove { "  SCL = pin 2" } else { "  SCL = D7" }
     } else {
@@ -390,41 +414,45 @@ fn emit_i2c(line: &str) {
     }) else {
         return;
     };
+    // The line and what it means after "  = ", copied rather than formatted: a busy 400 kHz bus
+    // has thousands of lines a second.
+    let what = &what[..wn];
     let mut full = [0u8; 224];
-    let mut o = Out {
-        buf: &mut full,
-        n: 0,
-    };
-    let what = core::str::from_utf8(&what[..wn]).unwrap_or("");
-    let _ = write!(
-        o,
-        "{}{}{}",
-        line,
-        if what.is_empty() { "" } else { "  = " },
-        what
-    );
-    let n = o.n;
-    // the scrollback keeps printable ASCII (it is built for a target's raw UART output)
-    let mut ascii = [0u8; 224];
-    let mut k = 0;
-    let s = core::str::from_utf8(&full[..n]).unwrap_or("");
-    for ch in s.chars() {
-        let rep: &[u8] = match ch {
-            '→' => b"->",
-            '←' => b"<-",
-            '°' => b"",
-            '…' => b"...",
-            c if c.is_ascii() => &[c as u8][..],
-            _ => b"?",
-        };
-        for &b in rep {
-            if k < ascii.len() {
-                ascii[k] = b;
-                k += 1;
-            }
+    let mut n = line.len().min(full.len());
+    full[..n].copy_from_slice(&line.as_bytes()[..n]);
+    if !what.is_empty() {
+        for part in [&b"  = "[..], what] {
+            let m = part.len().min(full.len() - n);
+            full[n..n + m].copy_from_slice(&part[..m]);
+            n += m;
         }
     }
-    bridge::log_text(core::str::from_utf8(&ascii[..k]).unwrap_or(""));
+    let s = core::str::from_utf8(&full[..n]).unwrap_or("");
+    // the scrollback keeps printable ASCII (it is built for a target's raw UART output)
+    let mut ascii = [0u8; 224];
+    let text = if s.is_ascii() {
+        s
+    } else {
+        let mut k = 0;
+        for ch in s.chars() {
+            let rep: &[u8] = match ch {
+                '→' => b"->",
+                '←' => b"<-",
+                '°' => b"",
+                '…' => b"...",
+                c if c.is_ascii() => &[c as u8][..],
+                _ => b"?",
+            };
+            for &b in rep {
+                if k < ascii.len() {
+                    ascii[k] = b;
+                    k += 1;
+                }
+            }
+        }
+        core::str::from_utf8(&ascii[..k]).unwrap_or("")
+    };
+    bridge::log_text(text);
     LINES.fetch_add(1, Ordering::Relaxed);
     let mut t = [0u8; 112];
     let mut o = Out { buf: &mut t, n: 0 };
@@ -783,13 +811,17 @@ pub async fn task(hw: Hw, buffers: Option<Buffers>) -> ! {
                 Some(l) if started => (l + 1 + DESC - next) % DESC,
                 _ => 0,
             };
+            if started {
+                PEAK_BACKLOG.fetch_max(avail as u32, Ordering::Relaxed);
+                LONGEST_PAUSE.fetch_max(gap, Ordering::Relaxed);
+            }
             if avail == 0 {
                 Timer::after(Duration::from_millis(2)).await;
                 continue;
             }
             // The DMA is about to lap the reader (or did, unseen, over a long pause): what is
             // there now is partly overwritten — skip to the DMA's position, a gap for the decoders.
-            if avail > DESC - 16 || u64::from(gap) > 200 {
+            if avail > BACKLOG_LIMIT || u64::from(gap) > 200 {
                 OVF.fetch_add(1, Ordering::Relaxed);
                 next = last.map_or(0, |l| (l + 1) % DESC);
                 continue;
@@ -820,13 +852,17 @@ pub async fn task(hw: Hw, buffers: Option<Buffers>) -> ! {
                     let ovf = o != ovf_seen;
                     ovf_seen = o;
                     if block(&mut dec, &packed[..], ovf, &mut held_shown) {
+                        let mut cpu_us = 0;
                         for step in packed.chunks(DECODE_STEP) {
+                            let t = Instant::now();
                             let more = decode(&mut dec, step);
+                            cpu_us += t.elapsed().as_micros();
                             embassy_futures::yield_now().await;
                             if !more {
                                 break;
                             }
                         }
+                        LONGEST_BLOCK_US.fetch_max(cpu_us as u32, Ordering::Relaxed);
                     }
                 }
             }

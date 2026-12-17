@@ -546,16 +546,37 @@ def sniff_counts(live: str) -> tuple[int, int]:
     return (int(m[1]), int(m[2] or 0)) if m else (-1, -1)
 
 
+def sniff_margin(live: str) -> str:
+    """The Rust sampler's margin (the reader's backlog peak and pauses since boot, from the live
+    text's "N transactions" line), for the result lines; empty for firmware that does not report
+    it."""
+    m = re.search(r"\d+ transactions.*?  (backlog peak [^\n]*)", live)
+    return f", {m[1]}" if m else ""
+
+
+def check_sniff_margin(live: str) -> None:
+    """The reader never had more than half of the ring's limit waiting: an overrun-free run that
+    came within a few buffers of one is a coin toss on the next build (Rust only)."""
+    m = re.search(r"backlog peak (\d+)/(\d+) buffers", live)
+    if m:
+        check(
+            int(m[1]) * 2 <= int(m[2]),
+            f"the sampler's reader fell {m[1]} of {m[2]} buffers behind{sniff_margin(live)}",
+        )
+
+
 def t_sniff(b: Bench, a: argparse.Namespace) -> str:
     b.exerciser()
     dm.port_info(b.dev, "i2c", role="sniff")
     time.sleep(3)
     n0, _ = sniff_counts(b.live())
     time.sleep(a.sniff)
-    n1, o1 = sniff_counts(b.live())
+    live = b.live()
+    n1, o1 = sniff_counts(live)
     check(n1 - n0 > a.sniff * 30, f"{n1 - n0} transactions in {a.sniff} s")
     check(o1 == 0, f"{o1} sampler overruns")
-    return f"{n1 - n0} transactions in {a.sniff} s, 0 overruns"
+    check_sniff_margin(live)
+    return f"{n1 - n0} transactions in {a.sniff} s, 0 overruns{sniff_margin(live)}"
 
 
 # kind, address (0 = default), values, the log has to show: regex (the sniffer's decoding)
@@ -766,9 +787,11 @@ def t_i2cfast(b: Bench, a: argparse.Namespace) -> str:
     time.sleep(3)
     n0, _ = sniff_counts(b.live())
     time.sleep(15)
-    n1, o1 = sniff_counts(b.live())
+    live = b.live()
+    n1, o1 = sniff_counts(live)
     check(n1 - n0 > 15 * 30, f"{n1 - n0} transactions in 15 s at 400 kHz")
-    check(o1 == 0, f"{o1} sampler overruns at 400 kHz")
+    check(o1 == 0, f"{o1} sampler overruns at 400 kHz{sniff_margin(live)}")
+    check_sniff_margin(live)
     # the Mate's master (100 kHz) against the console's slave: a pattern, with SCL stretched
     for stretch in (500, 2000):
         b.console()
@@ -781,7 +804,7 @@ def t_i2cfast(b: Bench, a: argparse.Namespace) -> str:
                 got == slave_pattern(n),
                 f"{n} bytes with SCL stretched {stretch} us: {got!r}",
             )
-    return f"{len(seen)} read lengths decoded at 400 kHz, {n1 - n0} transactions sniffed, stretched reads of 1-32 B ok"
+    return f"{len(seen)} read lengths decoded at 400 kHz, {n1 - n0} transactions sniffed{sniff_margin(live)}, stretched reads of 1-32 B ok"
 
 
 def io_freq(live: str, pin: str) -> float | None:
@@ -1767,7 +1790,7 @@ def t_soak(b: Bench, a: argparse.Namespace) -> str:
     up0 = dm.status_fields(
         bytes(b.dev.ctrl_transfer(dm.REQ_IN, dm.GET_STATUS, 0, 0, 64))
     )[13]
-    heap_min, rate_min, n = 1 << 30, 1 << 30, 0
+    heap_min, rate_min, n, margin = 1 << 30, 1 << 30, 0, ""
     end = time.monotonic() + a.soak * 60
     while time.monotonic() < end:
         up = dm.status_fields(
@@ -1781,15 +1804,18 @@ def t_soak(b: Bench, a: argparse.Namespace) -> str:
             "<I", bytes(b.dev.ctrl_transfer(dm.REQ_IN, dm.GET_SAMPLER, 0, 0, 64))
         )[0]
         heap_min, rate_min = min(heap_min, heap[2]), min(rate_min, rate)
-        _n, ovf = sniff_counts(b.live())
-        check(ovf == 0, f"{ovf} sampler overruns")
+        live = b.live()
+        ovf = sniff_counts(live)[1]
+        margin = sniff_margin(live)
+        check(ovf == 0, f"{ovf} sampler overruns{margin}")
+        check_sniff_margin(live)
         dm.port_live(b.dev)
         n += 1
         time.sleep(10)
     expect_decode(b, r"data -> 20\.5 C  990\.0 hPa")
     check(rate_min > 3000, f"power sampler down to {rate_min} S/s")
     check(heap_min > 20000, f"internal heap minimum {heap_min} B")
-    return f"{a.soak} min: no restart, sampler ≥ {rate_min} S/s, internal heap min {heap_min} B, still decoding"
+    return f"{a.soak} min: no restart, sampler ≥ {rate_min} S/s, internal heap min {heap_min} B, still decoding{margin}"
 
 
 PARTS: list[tuple[str, Callable[[Bench, argparse.Namespace], str]]] = [

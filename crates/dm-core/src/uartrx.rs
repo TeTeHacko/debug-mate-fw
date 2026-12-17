@@ -99,7 +99,18 @@ impl UartRx {
     }
 
     /// Port of `dm_uartrx_feed()`: decodes `buf`, calling `emit` with every whole printable line.
-    pub fn feed(&mut self, buf: &[u8], mut emit: impl FnMut(&str)) {
+    pub fn feed(&mut self, buf: &[u8], emit: impl FnMut(&str)) {
+        self.feed_impl::<true>(buf, emit);
+    }
+
+    /// [`feed`](Self::feed) one sample at a time, what C does: the reference its jumps are tested
+    /// against.
+    #[doc(hidden)]
+    pub fn feed_stepwise(&mut self, buf: &[u8], emit: impl FnMut(&str)) {
+        self.feed_impl::<false>(buf, emit);
+    }
+
+    fn feed_impl<const JUMP: bool>(&mut self, buf: &[u8], mut emit: impl FnMut(&str)) {
         let idle = if self.shift != 0 { 0xAAu8 } else { 0x55 }; // the line high in all four samples
         let idle4 = u32::from(idle) * 0x0101_0101;
         let n = buf.len();
@@ -120,6 +131,28 @@ impl UartRx {
                 self.idle_check();
                 if i >= n {
                     break;
+                }
+            }
+            if JUMP && self.active {
+                // Inside a character only two samples matter: the middle of the start bit (a
+                // spike check) and each bit's sampling instant; the ones between just count time
+                // and leave their level in `prev`. Skip the whole bytes of them (on I²C traffic,
+                // which decodes as an endless run of garbage characters, this is most of the
+                // work).
+                let due = if self.bit == 0 && !self.half_ok {
+                    self.spb_q8 / 2
+                } else {
+                    self.next_q8
+                };
+                let until = (due.saturating_sub(self.t_q8)).div_ceil(256).max(1) - 1;
+                let bytes = ((until / 4) as usize).min(n - i);
+                if bytes > 0 {
+                    self.t_q8 += 1024 * bytes as u32;
+                    i += bytes;
+                    self.prev = (buf[i - 1] >> self.shift) & 1;
+                    if i >= n {
+                        break;
+                    }
                 }
             }
             let b = buf[i];
