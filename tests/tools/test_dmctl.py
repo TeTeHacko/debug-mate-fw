@@ -10,6 +10,7 @@ import argparse
 import errno
 import importlib.util
 import io
+import json
 import math
 import os
 import re
@@ -627,6 +628,53 @@ class Update(unittest.TestCase):
         self.assertFalse(n("v0.2.0", "v0.2.0-5-gabc1234"))  # a build on top of it
         self.assertFalse(n("v0.2.0", "v0.3.0"))
         self.assertFalse(n("junk", "v0.1.0"))
+        self.assertTrue(n("v0.6.0-rust.10", "v0.6.0-rust.9-3-gabc1234-dirty"))
+        self.assertFalse(n("v0.6.0-rust.5", "v0.6.0-rust.5-1-gabc1234"))
+        self.assertTrue(n("v0.6.0", "v0.6.0-rust.10"))
+        self.assertFalse(n("v0.6.0-rust.10", "v0.6.0"))
+        self.assertIsNone(dmctl.version_key("v0.6.0-rust.invalid"))
+
+    def test_latest_rust_release_and_asset(self) -> None:
+        import hashlib
+
+        def release(tag: str, *, draft: bool = False, prerelease: bool = True) -> dict:
+            return {
+                "tag_name": tag,
+                "draft": draft,
+                "prerelease": prerelease,
+                "assets": [
+                    {"name": name, "browser_download_url": f"https://x/{name}"}
+                    for name in (f"debug-mate-fw-rust-{tag}.bin", "SHA256SUMS")
+                ],
+            }
+
+        primary, mirror = dmctl.RELEASE_APIS
+        url = "?limit=50&per_page=50&page="
+        data = app_image()
+        name = "debug-mate-fw-rust-v0.6.0-rust.10.bin"
+        files = {
+            primary + url + "1": b"[]",
+            mirror + url + "1": json.dumps(
+                [
+                    release("v0.6.0-rust.9"),
+                    release("v0.6.1-rust.1", draft=True),
+                    release("v0.7.0", prerelease=False),
+                ]
+            ).encode(),
+            mirror + url + "2": json.dumps([release("v0.6.0-rust.10")]).encode(),
+            mirror + url + "3": b"[]",
+            f"https://x/{name}": data,
+            "https://x/SHA256SUMS": f"{hashlib.sha256(data).hexdigest()} *{name}\n".encode(),
+        }
+        with unittest.mock.patch.object(
+            dmctl, "http_get", side_effect=files.__getitem__
+        ):
+            rel = dmctl.latest_rust_release()
+            self.assertEqual(rel["tag"], "v0.6.0-rust.10")
+            self.assertEqual(dmctl.release_image(rel), data)
+            files[f"https://x/{name}"] = b"corrupt"
+            with self.assertRaisesRegex(dmctl.UpdateError, "SHA-256"):
+                dmctl.release_image(rel)
 
     def test_ota_send(self) -> None:
         mate = FakeOta()

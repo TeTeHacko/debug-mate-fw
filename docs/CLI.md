@@ -590,7 +590,7 @@ options:
 ## update
 
 ```
-usage: dmctl update [-h] [--check] [--force] [--bootloader] [--only {bootloader,table}]
+usage: dmctl update [-h] [--check] [--rust] [--force] [--bootloader] [--only {bootloader,table}]
                     [--via-rom] [--port PORT]
                     [source]
 
@@ -601,6 +601,7 @@ positional arguments:
 options:
   -h, --help            show this help message and exit
   --check               only compare the versions
+  --rust                select the latest Rust prerelease
   --force               install even the same version (--bootloader: also an older bootloader, or
                         a table update that erases the Rust firmware's settings)
   --bootloader          update the boot area instead of the app: the 2nd-stage bootloader and the

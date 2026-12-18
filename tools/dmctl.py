@@ -49,7 +49,7 @@ udev rule of OpenOCD (product "*CMSIS-DAP*" → uaccess).
     tools/dmctl.py view                # print the active Mate page/subview and runtime options
     tools/dmctl.py loopback [on|off]   # UART loopback self-test; no value = print the actual state
     tools/dmctl.py leds [on|off]       # all LEDs under the board / on the baud groups off or on (not saved)
-    tools/dmctl.py update [--check] [FILE.zip|FILE.bin]   # firmware update over USB (latest release)
+    tools/dmctl.py update [--rust] [--check] [FILE.zip|FILE.bin]   # firmware update over USB
     tools/dmctl.py coredump [-o core.bin] [--elf F] [--erase]  # the last crash: backtrace (+ the dump)
     tools/dmctl.py --serial A1B2C3D4E5F6 status   # a specific unit when there are several
 """
@@ -1274,10 +1274,18 @@ def image_info(img: bytes) -> tuple[str, str]:
     return text(80), text(48)
 
 
-def version_key(v: str) -> tuple[int, int, int] | None:
-    """(major, minor, patch) of "vX.Y.Z" or of a build on top of it ("vX.Y.Z-3-gabc-dirty")."""
-    m = re.match(r"v(\d+)\.(\d+)\.(\d+)", v)
-    return (int(m[1]), int(m[2]), int(m[3])) if m else None
+RUST_TAG = r"v(\d+)\.(\d+)\.(\d+)-rust\.(\d+)"
+
+
+def version_key(v: str) -> tuple[int, int, int, bool, int] | None:
+    """Order release tags and builds based on them, with stable above its prereleases."""
+    m = re.fullmatch(
+        r"v(\d+)\.(\d+)\.(\d+)(?:-rust\.(\d+))?(?:-\d+-g[0-9a-f]+)?(?:-dirty)?",
+        v,
+    )
+    return (
+        (int(m[1]), int(m[2]), int(m[3]), m[4] is None, int(m[4] or 0)) if m else None
+    )
 
 
 def is_newer(latest: str, current: str) -> bool:
@@ -1304,21 +1312,49 @@ def release_json(which: str) -> dict:
     raise err
 
 
-def latest_release() -> dict:
-    """The newest public release: {"tag", "url", "zip", "sums"} (download URLs)."""
-    rel = release_json("latest")
+def release_assets(rel: dict, rust: bool = False) -> dict:
     tag = rel["tag_name"]
     assets = {a["name"]: a["browser_download_url"] for a in rel.get("assets", [])}
-    zname = f"{PROJECT}-{tag}.zip"
-    if zname not in assets or "SHA256SUMS" not in assets:
-        raise UpdateError(f"release {tag} has no {zname} / SHA256SUMS")
+    name = f"{PROJECT}-rust-{tag}.bin" if rust else f"{PROJECT}-{tag}.zip"
+    if name not in assets or "SHA256SUMS" not in assets:
+        raise UpdateError(f"release {tag} needs {name} and SHA256SUMS")
     return {
         "tag": tag,
         "url": rel.get("html_url", ""),
-        "zip": assets[zname],
+        "bin" if rust else "zip": assets[name],
         "sums": assets["SHA256SUMS"],
         "assets": assets,
     }
+
+
+def latest_release() -> dict:
+    """The latest stable C release."""
+    return release_assets(release_json("latest"))
+
+
+def latest_rust_release() -> dict:
+    """The highest published Rust prerelease on the primary forge or its mirror."""
+    err: Exception = UpdateError("no published Rust prerelease")
+    for api in RELEASE_APIS:
+        try:
+            releases = []
+            page = 1
+            while batch := json.loads(
+                http_get(f"{api}?limit=50&per_page=50&page={page}")
+            ):
+                for rel in batch:
+                    tag = re.fullmatch(RUST_TAG, rel["tag_name"])
+                    if tag and rel.get("prerelease") and not rel.get("draft"):
+                        releases.append((tuple(map(int, tag.groups())), rel))
+                page += 1
+            if releases:
+                return release_assets(
+                    max(releases, key=lambda item: item[0])[1], rust=True
+                )
+            err = UpdateError(f"no published Rust prerelease at {api}")
+        except (OSError, ValueError, UpdateError, KeyError) as e:
+            err = e
+    raise err
 
 
 def app_from_zip(data: bytes) -> bytes:
@@ -1330,18 +1366,14 @@ def app_from_zip(data: bytes) -> bytes:
 
 
 def release_image(rel: dict) -> bytes:
-    """The app image of a release, its zip checked against SHA256SUMS."""
-    data = http_get(rel["zip"])
-    zname = rel["zip"].rsplit("/", 1)[1]
-    sums: dict[str, str] = {}
-    for line in http_get(rel["sums"]).decode().splitlines():
-        if line.strip():
-            digest, name = line.split(None, 1)
-            sums[name.lstrip("*")] = digest
-    want = sums.get(zname)
+    """The release app image, with its published asset checked against SHA256SUMS."""
+    url = rel["bin"] if "bin" in rel else rel["zip"]
+    data = http_get(url)
+    name = url.rsplit("/", 1)[1]
+    want = sums_of(rel["sums"]).get(name)
     if hashlib.sha256(data).hexdigest() != want:
-        raise UpdateError(f"{zname}: SHA-256 does not match SHA256SUMS")
-    return app_from_zip(data)
+        raise UpdateError(f"{name}: SHA-256 does not match SHA256SUMS")
+    return data if "bin" in rel else app_from_zip(data)
 
 
 class OtaError(UpdateError):
@@ -1631,9 +1663,13 @@ def update(dev: usb.core.Device, args: argparse.Namespace) -> int:
             img = app_from_zip(data) if args.source.endswith(".zip") else data
             label = args.source
         else:
-            rel = latest_release()
-            print(f"Mate: {current}  latest release: {rel['tag']}  {rel['url']}")
-            newer = is_newer(rel["tag"], current)
+            rel = latest_rust_release() if args.rust else latest_release()
+            lane = "Rust prerelease" if args.rust else "C release"
+            print(f"Mate: {current}  latest {lane}: {rel['tag']}  {rel['url']}")
+            current_key = version_key(current)
+            newer = is_newer(rel["tag"], current) or (
+                args.rust and current_key is not None and current_key[3]
+            )
             if args.check:
                 return 10 if newer else 0
             if not newer and not args.force:
@@ -1660,11 +1696,11 @@ def update(dev: usb.core.Device, args: argparse.Namespace) -> int:
         verdict, now = (
             wait_confirmed(serial, version) if now == version else ("rolled back", now)
         )
-    except (UpdateError, OSError, zipfile.BadZipFile, KeyError) as e:
+    except (UpdateError, OSError, zipfile.BadZipFile, KeyError, ValueError) as e:
         sys.exit(f"ERROR: {e}")
     if verdict == "confirmed":
         print(f"confirmed: {now} passed its health check (display, sampler, USB)")
-        if not args.source:
+        if not args.source and not args.rust:
             with contextlib.suppress(*LINK_ERRORS, UpdateError):
                 hint = boot_hint(find(serial), rel)
                 if hint:
@@ -5019,6 +5055,9 @@ def build_parser() -> argparse.ArgumentParser:
     )
     up.add_argument("--check", action="store_true", help="only compare the versions")
     up.add_argument(
+        "--rust", action="store_true", help="select the latest Rust prerelease"
+    )
+    up.add_argument(
         "--force",
         action="store_true",
         help="install even the same version (--bootloader: also an older bootloader, or a table "
@@ -5387,6 +5426,14 @@ def main() -> int:
         args = ap.parse_args([*argv[:cut], "status"])
     args.command = argv[cut + 1 :]
     cmd = args.cmd
+    if (
+        cmd == "update"
+        and args.rust
+        and (args.source or args.bootloader or args.via_rom or args.only)
+    ):
+        ap.error(
+            "--rust selects a published app image and requires no file or boot area options"
+        )
     if cmd == "docs":
         print(cli_markdown(ap))
         return 0

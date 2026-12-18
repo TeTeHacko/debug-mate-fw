@@ -53,9 +53,9 @@ PY
 }
 
 # The console of a published release (default the latest): its .hex, checked against SHA256SUMS.
-fetch_release() { # → $WORK/xiao-console-<tag>.hex
+fetch_release() { # → $WORK/xiao-console[-rs]-<tag>.hex
   python3 -I - "${1:-}" "$WORK" <<'PY'
-import hashlib, json, sys, urllib.request
+import hashlib, json, re, sys, urllib.request
 tag, work = sys.argv[1], sys.argv[2]
 # the public repo (the primary), then its GitHub mirror
 apis = ("https://git.rfa.cz/api/v1/repos/tth-pub/debug-mate-fw/releases/",
@@ -71,9 +71,10 @@ else:
     sys.exit(f"ERROR: no release {tag or 'latest'}: {err}")
 tag = rel["tag_name"]
 assets = {a["name"]: a["browser_download_url"] for a in rel["assets"]}
-name = f"xiao-console-{tag}.hex"
-if name not in assets:
-    sys.exit(f"ERROR: release {tag} has no {name}")
+prefix = "xiao-console-rs" if re.fullmatch(r"v\d+\.\d+\.\d+-rust\.\d+", tag) else "xiao-console"
+name = f"{prefix}-{tag}.hex"
+if name not in assets or "SHA256SUMS" not in assets:
+    sys.exit(f"ERROR: release {tag} needs {name} and SHA256SUMS")
 data = get(assets[name])
 sums = dict(l.split()[::-1] for l in get(assets["SHA256SUMS"]).decode().splitlines() if l.strip())
 if sums.get(name) != hashlib.sha256(data).hexdigest():
