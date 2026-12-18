@@ -21,7 +21,7 @@ use dm_core::ui::{Act, Ev, Page, PortView, Ui};
 use dm_ui::fb::{Canvas, to_wire_order};
 use dm_ui::model::{Model, Pattern, Splash};
 use dm_ui::pages::splash::TRACE_POINTS;
-use embassy_futures::select::{Either3, select, select3};
+use embassy_futures::select::{Either, Either3, select, select3};
 use embassy_sync::blocking_mutex::Mutex;
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_time::{Duration, Instant, Timer};
@@ -115,6 +115,11 @@ const VIEW_SPLASH: i32 = 0xFE;
 /// screenshot waited up to a tick for its copy).
 static WAKE: embassy_sync::signal::Signal<CriticalSectionRawMutex, ()> =
     embassy_sync::signal::Signal::new();
+
+/// Wakes the UI task at once (an input it has to see before its next tick).
+pub fn wake() {
+    WAKE.signal(());
+}
 
 /// `SET_VIEW` (C `ui_request_view`).
 pub fn request_view(view: u16, timebase: u16) {
@@ -408,6 +413,14 @@ struct Runner {
     auto_prev_view: Option<PortView>,
     /// The Power page's HOLD: the readout copied when it was engaged.
     hold: Hold,
+    /// A panel sequence running instead of the pages (`panelseq`).
+    seq: Option<crate::panelseq::Seq>,
+    /// Its frames between runs (PSRAM is taken once).
+    seq_bufs: Option<crate::panelseq::Buffers>,
+    /// When its next frame is due.
+    seq_frame_at: Instant,
+    /// A long press held back while another press may follow.
+    held_long: dm_core::input::HeldLong,
 }
 
 /// The logic view's state between ticks (C `update_logic`'s statics).
@@ -502,6 +515,91 @@ impl Runner {
             ),
             // The display view's keys are async (`act_async`).
             _ => {}
+        }
+    }
+
+    /// Whether press timing is observed on the current page (no splash or sequence showing; only
+    /// the page where a click has no action, and a long press is held back).
+    fn cadence_screen(&self) -> bool {
+        self.model.splash.is_none() && self.model.pattern.is_none() && self.ui.about_selected()
+    }
+
+    /// Starts a panel sequence in place of the pages (its frames from PSRAM, once).
+    fn start_seq(&mut self) {
+        self.held_long.clear();
+        input::listen(false);
+        input::clear_events();
+        let Some(bufs) = self.seq_bufs.take().or_else(crate::panelseq::Buffers::take) else {
+            return;
+        };
+        let now = Instant::now();
+        self.model.splash = None;
+        crate::dispview::set_active(false);
+        self.seq = Some(crate::panelseq::Seq::new(
+            bufs,
+            now.as_ticks() as u32 | 1,
+            if self.model.corner_r > 0 { corner() } else { 0 },
+            now.as_millis(),
+        ));
+    }
+
+    /// Ends the panel sequence: back to the page it was started over, the whole picture again.
+    fn stop_seq(&mut self) {
+        if let Some(seq) = self.seq.take() {
+            self.seq_bufs = Some(seq.into_buffers());
+        }
+        self.sent_ok = false;
+        WAKE.signal(());
+    }
+
+    /// One frame of the running panel sequence: the inputs, a host request (another view ends
+    /// it), the screen saver and the LEDs as usual, the changed areas to the panel.
+    async fn run_seq(&mut self) {
+        let next = self.seq_frame_at;
+        if let Either::First(ev) = select(input::EVENTS.receive(), Timer::at(next)).await
+            && let Some(seq) = self.seq.as_mut()
+        {
+            seq.event(ev);
+        }
+        let now = Instant::now();
+        if now >= self.seq_frame_at {
+            self.seq_frame_at = now + Duration::from_millis(crate::panelseq::FRAME_MS);
+        }
+        if REQ_VIEW.load(Ordering::Relaxed) >= 0 {
+            // the PC asked for a view: the sequence ends, the request is applied as usual
+            if let Some(seq) = self.seq.as_mut() {
+                seq.finish();
+            }
+        }
+        if self.seq.as_ref().is_none_or(crate::panelseq::Seq::done) {
+            self.stop_seq();
+            return;
+        }
+        self.remote_requests();
+        self.sync();
+        crate::dispview::tick().await;
+        self.leds(now.as_millis());
+        let Some(seq) = self.seq.as_mut() else {
+            return;
+        };
+        let Some(frame) = self.frame.as_mut() else {
+            return;
+        };
+        match seq.frame(now.as_millis(), &mut self.display, frame).await {
+            Ok((flushes, pixels)) => {
+                FLUSHES.fetch_add(flushes, Ordering::Relaxed);
+                PIXELS.fetch_add(pixels, Ordering::Relaxed);
+                crate::ota::healthy(dm_core::health::UI);
+            }
+            Err(e) => failed(3, e),
+        }
+        if REQ_SHOT.swap(false, Ordering::Relaxed) {
+            SHOT.lock(|s| {
+                if let Some(dst) = s.borrow_mut().as_deref_mut() {
+                    seq.screenshot(dst);
+                    SHOT_READY.store(true, Ordering::Relaxed);
+                }
+            });
         }
     }
 
@@ -715,6 +813,10 @@ impl Runner {
     fn fill(&mut self, now_ms: u64) {
         let p = power::get();
         let m = &mut *self.model;
+        // only while it is shown: it would redraw the page every second elsewhere
+        if self.ui.about_selected() {
+            m.uptime_s = (now_ms / 1000) as u32;
+        }
         m.ina_ok = p.ina_ok;
         m.calib_ok = p.calib_ok;
         // HOLD shows the copy taken at the click instead of the live readout
@@ -1032,6 +1134,9 @@ pub async fn task(
     SHOT.lock(|s| *s.borrow_mut() = crate::psram::take(WIDTH * HEIGHT, 0u16));
     let model = MODEL.init(Model::new());
     model.version = FixedStr::from_bytes(version.as_bytes());
+    model.build = FixedStr::from_bytes(env!("DM_FW_COMMIT").as_bytes());
+    model.hal = FixedStr::from_bytes(env!("DM_FW_HAL").as_bytes());
+    model.serial = FixedStr::from_bytes(crate::usb::serial().as_bytes());
     let mut ui = Ui::new();
     ui.power_view = usize::from(stored.power_view);
     ui.wheel_invert = stored.wheel_invert;
@@ -1054,6 +1159,10 @@ pub async fn task(
         last_pins: 0,
         auto_prev_view: None,
         hold: Hold::new(),
+        seq: None,
+        seq_bufs: None,
+        seq_frame_at: Instant::from_ticks(0),
+        held_long: dm_core::input::HeldLong::new(),
         logic: Logic {
             armed_ms: None,
             shown_zoom: -1,
@@ -1090,6 +1199,11 @@ pub async fn task(
     r.publish_view();
 
     loop {
+        if r.seq.is_some() {
+            r.run_seq().await;
+            continue;
+        }
+        input::listen(r.cadence_screen());
         let live = r.ui.page == Page::Port && r.ui.port_live;
         // the logic analyzer's live view polls its captures; the display view draws when a
         // frame comes (`dispview::NEW_FRAME`; one that came during the last draw wakes the next
@@ -1114,12 +1228,30 @@ pub async fn task(
         .await
         {
             r.model.splash = None;
-            if !r.calibration(ev) {
+            if ev == Ev::Long && r.cadence_screen() {
+                // held back until it is clear no further press follows
+                r.held_long.hold(input::press_state().1);
+            } else if !r.calibration(ev) {
                 let act = r.ui.handle(ev);
                 r.apply(act);
                 Runner::act_async(act).await;
             }
             r.publish_view();
+        }
+        if r.held_long.pending() {
+            let (held, presses, released) = input::press_state();
+            if !r.cadence_screen() {
+                r.held_long.clear();
+            } else if r.held_long.poll(held, presses, released) {
+                let act = r.ui.handle(Ev::Long);
+                r.apply(act);
+                Runner::act_async(act).await;
+                r.publish_view();
+            }
+        }
+        if input::take_match() && r.cadence_screen() {
+            r.start_seq();
+            continue;
         }
         r.remote_requests();
         r.sync();

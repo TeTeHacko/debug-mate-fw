@@ -6,10 +6,11 @@
 //! Prompt "xiao> ", characters are echoed, backspace works, a line ends with CR or LF. The commands
 //! and what the Mate should see for each are in `console.c`'s header; `help` lists them.
 //!
-//! Bare metal, no crates but `dm-core`'s display test picture: HFINT clock, RTC1 at 32768 Hz on
+//! Bare metal, no crates but `dm-core`'s display test picture and `dm-panel-patterns`: HFINT clock, RTC1 at 32768 Hz on
 //! LFRC for time; an application at 0x27000 started by the UF2 bootloader. The banner carries
 //! "FW-ID: xiao-console-rs <version>" (the C one: "xiao-console").
-//! Games (`games`): full 296x240 frames with the rounded corner mask, 30 Hz changed areas only.
+//! Panel (`panel`): the shared pattern sequence (`dm-panel-patterns`, also on the Mate), full
+//! 296x240 frames with the rounded corner mask, 30 Hz changed pixels only.
 #![no_std]
 #![no_main]
 
@@ -18,7 +19,7 @@ use core::ptr::{read_volatile, write_volatile};
 use core::sync::atomic::{AtomicUsize, Ordering};
 
 use dm_core::display::dispenc;
-use xiao_console_rs::games::Game;
+use xiao_console_rs::panel::Session;
 use xiao_console_rs::{i2c_args, parse_u32, word};
 
 mod diagnostics;
@@ -548,16 +549,16 @@ fn disp_run(frames: u32) {
     puts("disp done\n");
 }
 
-// ── games (games.rs): the Mate's display view draws the 128x96 frames and sends the keys back ─
+// ── panel (panel.rs): the Mate's display view draws the frames and sends the keys back ──────
 
-static mut GAME: Game = Game::new();
+static mut SESSION: Session = Session::new();
 const RX_RING_LEN: usize = 1024;
 static mut RX_RING: [u8; RX_RING_LEN] = [0; RX_RING_LEN];
 static RX_HEAD: AtomicUsize = AtomicUsize::new(0);
 static RX_TAIL: AtomicUsize = AtomicUsize::new(0);
 
-/// Drains the six-byte FIFO while the game loop draws and encodes its frames.
-extern "C" fn games_uart_irq() {
+/// Drains the six-byte FIFO while the pattern loop draws and encodes its frames.
+extern "C" fn panel_uart_irq() {
     while rd(UART_RXDRDY) != 0 {
         wr(UART_RXDRDY, 0);
         let _ = rd(UART_RXDRDY);
@@ -572,7 +573,7 @@ extern "C" fn games_uart_irq() {
     }
 }
 
-fn games_read_input(g: &mut Game) {
+fn panel_read_input(g: &mut Session) {
     let mut tail = RX_TAIL.load(Ordering::Relaxed);
     let head = RX_HEAD.load(Ordering::Acquire);
     while tail != head {
@@ -584,19 +585,19 @@ fn games_read_input(g: &mut Game) {
     }
 }
 
-fn games_tx_byte(b: u8) {
+fn panel_tx_byte(b: u8) {
     wr(UART_TXDRDY, 0);
     wr(UART_TXD, u32::from(b));
     while rd(UART_TXDRDY) == 0 {}
 }
 
-fn games_run() {
-    puts("games: Tetris, Pong, Snake, Quit (Ctrl-C or a UART command ends)\n");
-    // SAFETY: the console is single-threaded; GAME is this firmware's only Game.
-    let game_ptr: *mut Game = &raw mut GAME;
-    let g = unsafe { &mut *game_ptr };
+fn panel_run() {
+    puts("panel: the Mate display shows the pattern menu (Ctrl-C or a UART command ends)\n");
+    // SAFETY: the console is single-threaded; SESSION is this firmware's only Session.
+    let session_ptr: *mut Session = &raw mut SESSION;
+    let g = unsafe { &mut *session_ptr };
     g.init(now_ms() | 1);
-    g.set_rx_poll(Some(games_read_input));
+    g.set_rx_poll(Some(panel_read_input));
     RX_HEAD.store(0, Ordering::Relaxed);
     RX_TAIL.store(0, Ordering::Relaxed);
     let old_vtor = rd(SCB_VTOR);
@@ -606,14 +607,14 @@ fn games_run() {
     wr(NVIC_ISER0, 1 << UART0_IRQ);
     let mut buf = [0u8; dispenc::PACKET_MAX];
     while !g.done() {
-        games_read_input(g);
+        panel_read_input(g);
         if g.done() {
             break;
         }
         g.tick(now_ms());
         if g.dirty() {
             g.draw();
-            games_read_input(g);
+            panel_read_input(g);
             if g.done() {
                 break;
             }
@@ -622,7 +623,7 @@ fn games_run() {
             }
             let _ = g.send(&mut buf, |p| {
                 for &b in p {
-                    games_tx_byte(b);
+                    panel_tx_byte(b);
                 }
             });
         }
@@ -631,7 +632,7 @@ fn games_run() {
     wr(SCB_VTOR, old_vtor);
     // SAFETY: synchronize the vector base change before returning to the console.
     unsafe { core::arch::asm!("dsb", "isb") };
-    puts("games done\n");
+    puts("panel done\n");
 }
 
 // ── commands ─────────────────────────────────────────────────────────────────────────────────
@@ -814,8 +815,8 @@ fn cmd(line: &[u8]) {
         .filter(|&x| x > 0 && x < 100_000)
     {
         disp_run(x);
-    } else if line == b"games" {
-        games_run();
+    } else if line == b"panel" {
+        panel_run();
     } else if let Some((khz, long)) = word(line, "i2c").and_then(i2c_args) {
         exerciser(false, khz, long);
     } else if let Some((khz, long)) = word(line, "i2cx").and_then(i2c_args) {
@@ -865,7 +866,7 @@ static FWID: &str = concat!("FW-ID: xiao-console-rs ", env!("CONSOLE_VERSION"), 
 fn main() -> ! {
     // Started by the bootloader: whatever interrupt it left enabled would be forwarded (MBR →
     // SoftDevice) to this image. The ordinary console uses SEVONPEND to wake WFE.
-    // Only games enable a UART IRQ, with their own vector table.
+    // Only the panel sequence enables a UART IRQ, with their own vector table.
     wr(NVIC_ICER0, 0xFFFF_FFFF);
     wr(NVIC_ICER1, 0xFFFF_FFFF);
     let reset_reason = rd(POWER_RESETREAS);
@@ -968,7 +969,7 @@ extern "C" fn reset_handler() -> ! {
     main()
 }
 
-/// Startup vectors and the UART handler used while games are running.
+/// Startup vectors and the UART handler used while the panel sequence runs.
 #[repr(C, align(256))]
 struct Vectors([*const (); 16 + UART0_IRQ as usize + 1]);
 // SAFETY: read-only addresses.
@@ -980,7 +981,7 @@ static VECTORS: Vectors = {
     let mut vectors = [core::ptr::null(); 16 + UART0_IRQ as usize + 1];
     vectors[0] = (&raw const _estack).cast();
     vectors[1] = reset_handler as *const ();
-    vectors[16 + UART0_IRQ as usize] = games_uart_irq as *const ();
+    vectors[16 + UART0_IRQ as usize] = panel_uart_irq as *const ();
     Vectors(vectors)
 };
 

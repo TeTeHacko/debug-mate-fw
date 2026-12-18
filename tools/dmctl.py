@@ -281,7 +281,17 @@ CRASH_REASONS = {
     9,
 }  # the breadcrumb tells where the I2C sniffer was only after these
 EOL = {"none": b"", "cr": b"\r", "lf": b"\n", "crlf": b"\r\n"}
-EVENTS = {"cw": 0, "ccw": 1, "click": 2, "long": 3}
+EVENTS = {"cw": 0, "ccw": 1, "click": 2, "long": 3, "down": 4, "up": 5}
+
+
+class _PressTokens(list):
+    """`press`'s choices: the events, and any number (a pause in ms between them)."""
+
+    def __contains__(self, v: object) -> bool:
+        return super().__contains__(v) or (isinstance(v, str) and v.isdigit())
+
+
+PRESS_TOKENS = _PressTokens(EVENTS)
 STATUS_FMT = "<BBBBIfffffIIII"  # the first 44 B of the reply (45 B: + u8 backlight %), see dm_remote.h
 VIEWS = {
     "u": 0,
@@ -4848,9 +4858,12 @@ def build_parser() -> argparse.ArgumentParser:
     )
     lb.add_argument("state", nargs="?", choices=["on", "off"], help="no value = print")
     pr = sub.add_parser(
-        "press", help="remote wheel / button: cw ccw click long (several allowed)"
+        "press",
+        help="remote wheel / button: cw ccw click long (several allowed); down / up hold and "
+        "release the button itself (its real press timing, Rust firmware), a number waits that "
+        "many ms",
     )
-    pr.add_argument("events", nargs="+", choices=list(EVENTS))
+    pr.add_argument("events", nargs="+", choices=PRESS_TOKENS)
     ss = sub.add_parser("screenshot", help="save the display as PNG")
     ss.add_argument("out", nargs="?", default="screenshot.png")
     ss.add_argument("--scale", type=int, default=2, help="integer upscale (default 2)")
@@ -5521,8 +5534,12 @@ def main() -> int:
             dev.ctrl_transfer(REQ_OUT, LOOPBACK, 1 if args.state == "on" else 0, 0)
     elif cmd == "press":
         for ev in args.events:
+            if ev.isdigit():
+                time.sleep(int(ev) / 1000)
+                continue
             dev.ctrl_transfer(REQ_OUT, INPUT, EVENTS[ev], 0)
-            time.sleep(0.15)
+            if ev not in ("down", "up"):  # these are timed by the numbers between them
+                time.sleep(0.15)
     elif cmd == "screenshot":
         return screenshot(dev, args)
     elif cmd == "log":

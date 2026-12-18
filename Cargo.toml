@@ -3,11 +3,11 @@
 # until the Rust one passes tools/bench_test.py.
 [workspace]
 resolver = "3"
-members = ["crates/dm-core", "crates/dm-dap", "crates/dm-fw", "crates/dm-proto", "crates/dm-ui"]
+members = ["crates/dm-core", "crates/dm-dap", "crates/dm-fw", "crates/dm-panel-patterns", "crates/dm-proto", "crates/dm-ui"]
 # Host tools (cargo test / clippy without -p) cover the host-testable crates; dm-fw builds only for
 # xtensa-esp32s3-none-elf (tools/rust.sh).
 exclude = ["vendor", "tools/xiao-console-rs"]
-default-members = ["crates/dm-core", "crates/dm-dap", "crates/dm-proto", "crates/dm-ui"]
+default-members = ["crates/dm-core", "crates/dm-dap", "crates/dm-panel-patterns", "crates/dm-proto", "crates/dm-ui"]
 
 [workspace.package]
 edition = "2024"

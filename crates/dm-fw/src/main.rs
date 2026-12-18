@@ -21,6 +21,7 @@ mod input;
 mod leds;
 mod mem;
 mod ota;
+mod panelseq;
 mod port;
 mod power;
 mod psram;

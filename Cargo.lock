@@ -378,6 +378,7 @@ dependencies = [
  "critical-section",
  "dm-core",
  "dm-dap",
+ "dm-panel-patterns",
  "dm-ui",
  "embassy-embedded-hal",
  "embassy-executor",
@@ -395,6 +396,10 @@ dependencies = [
  "static_cell",
  "xtensa-lx",
 ]
+
+[[package]]
+name = "dm-panel-patterns"
+version = "0.0.0"
 
 [[package]]
 name = "dm-proto"

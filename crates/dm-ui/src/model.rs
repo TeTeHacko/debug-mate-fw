@@ -145,8 +145,16 @@ pub struct Model {
     pub la: LogicView,
 
     // ── whole screen ──
-    /// The firmware's version string (the splash).
+    /// The firmware's version string (the splash, the settings).
     pub version: FixedStr<32>,
+    /// The commit the firmware was built from (the settings' About row; empty = unknown).
+    pub build: FixedStr<16>,
+    /// The USB serial number, the Mate's MAC (the About row).
+    pub serial: FixedStr<16>,
+    /// The hardware layer the firmware runs on, e.g. `esp-hal 1.2.3` (the About row).
+    pub hal: FixedStr<16>,
+    /// Seconds since the start (the About row; kept current only while it is shown).
+    pub uptime_s: u32,
     /// The enclosure cut-out's corner radius (`s_corner_r`, `DISP_CORNER_R` = 64 by default); 0
     /// draws no mask.
     pub corner_r: i32,
@@ -230,6 +238,10 @@ impl Model {
                 tail: FixedStr::new(),
             },
             version: FixedStr::new(),
+            build: FixedStr::new(),
+            serial: FixedStr::new(),
+            hal: FixedStr::new(),
+            uptime_s: 0,
             corner_r: 64,
             pattern: None,
             splash: None,

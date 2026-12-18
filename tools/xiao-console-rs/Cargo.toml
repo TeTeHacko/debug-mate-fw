@@ -14,8 +14,10 @@ test = false
 bench = false
 
 [dependencies]
-# Only the display test picture's encoder (`dispenc`, tested against the C header there).
+# The display protocol's encoder (`dispenc`) and receiver (tests).
 dm-core = { path = "../../crates/dm-core" }
+# The panel patterns, shared with the Mate's Rust firmware.
+dm-panel-patterns = { path = "../../crates/dm-panel-patterns" }
 
 [profile.release]
 opt-level = "s"

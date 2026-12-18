@@ -537,6 +537,19 @@ class Update(unittest.TestCase):
         a = ap.parse_args(["display", "--demo"])
         self.assertIn("--demo", dmctl.display_argv(a))
 
+    def test_press_tokens(self) -> None:
+        """press: the events, the button held / released and pauses in ms between them."""
+        ap = dmctl.build_parser()
+        a = ap.parse_args(["press", "down", "300", "up", "120", "click", "cw"])
+        self.assertEqual(a.events, ["down", "300", "up", "120", "click", "cw"])
+        self.assertEqual((dmctl.EVENTS["down"], dmctl.EVENTS["up"]), (4, 5))
+        with self.assertRaises(SystemExit), open("/dev/null", "w") as null:
+            old, sys.stderr = sys.stderr, null
+            try:
+                ap.parse_args(["press", "3x"])
+            finally:
+                sys.stderr = old
+
     def test_swd_argv(self) -> None:
         ocd = Path("/o")
         argv = dmctl.swd_argv(

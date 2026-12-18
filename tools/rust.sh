@@ -66,8 +66,9 @@ fi
 # The firmware version (app descriptor) comes from the host's git: a worktree's .git points outside the
 # mount, and the CI archive has none.
 version="$(git -C "$FW_DIR" describe --tags --dirty --always 2>/dev/null || true)"
+commit="$(git -C "$FW_DIR" rev-parse --short=7 HEAD 2>/dev/null || true)"
 
-run=("$ENGINE" run --rm -i --user 0 -e "DM_FW_VERSION=$version"
+run=("$ENGINE" run --rm -i --user 0 -e "DM_FW_VERSION=$version" -e "DM_FW_COMMIT=$commit"
   -e RUSTUP_HOME=/home/esp/.rustup -e CARGO_HOME=/home/esp/.cargo
   -e PATH=/home/esp/.cargo/bin:/usr/local/bin:/usr/bin:/bin)
 

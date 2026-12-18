@@ -11,6 +11,17 @@ pub const BTN_SHORT_MAX_MS: u32 = 500;
 /// Holding this long reports a long press, ms.
 pub const BTN_LONG_MS: u32 = 1000;
 
+/// Press-timing calibration of the button, `BTN_CAL[i]` (see [`Cadence`]): 0 the shortest press
+/// that counts and 1 the longest one (ms; past [`BTN_LONG_MS`], so a long press can be part of a
+/// timing check); 2 / 3 the window of the long-to-short press ratio and 4 / 5 the gap classes
+/// (group separator, reset), both in sixteenths of the short press; 6 / 7 the reference timing
+/// code and its group mask.
+pub const BTN_CAL: [u16; 8] = [30, 2400, 32, 112, 40, 128, 0x70, 0x03];
+
+/// How long the button has to stay released after a held-back long press ([`HeldLong`]) before
+/// it counts, ms: the time another press could still follow.
+pub const BTN_FOLLOW_MS: u32 = 1500;
+
 /// Result of [`Button::update`] (`dm_btn_action_t`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BtnAction {
@@ -72,6 +83,189 @@ impl Button {
         }
         BtnAction::None
     }
+}
+
+impl Button {
+    /// The debounced state: true while the button is held.
+    #[must_use]
+    pub const fn held(&self) -> bool {
+        self.stable
+    }
+}
+
+/// A long press held back while another press may follow: it is let through once the button stayed
+/// released for [`BTN_FOLLOW_MS`], and dropped when another press begins first.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct HeldLong {
+    /// The press count when the long press came; `None` = nothing held back.
+    at: Option<u32>,
+}
+
+impl HeldLong {
+    /// Nothing held back.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self { at: None }
+    }
+
+    /// A long press came during press number `presses` (a counter of press starts).
+    pub fn hold(&mut self, presses: u32) {
+        self.at = Some(presses);
+    }
+
+    /// Forgets a held-back long press.
+    pub fn clear(&mut self) {
+        self.at = None;
+    }
+
+    /// Whether a long press is held back.
+    #[must_use]
+    pub const fn pending(&self) -> bool {
+        self.at.is_some()
+    }
+
+    /// Called periodically with the button state: `presses` counts press starts, `released_ms` is
+    /// how long the button has been released (0 while held). True once: the long press counts now.
+    pub fn poll(&mut self, held: bool, presses: u32, released_ms: u32) -> bool {
+        let Some(at) = self.at else {
+            return false;
+        };
+        if presses != at {
+            self.at = None; // another press began: not a standalone long press
+            return false;
+        }
+        if held || released_ms < BTN_FOLLOW_MS {
+            return false;
+        }
+        self.at = None;
+        true
+    }
+}
+
+/// Most presses a [`Cadence`] window can hold.
+const CADENCE_MAX: usize = 15;
+
+/// Press timings compared with the reference of a [`BTN_CAL`]-style table. It needs no fixed
+/// speed: the short press's length is learnt from the presses being compared (the mean of the
+/// short ones), and the long presses, the ratio and the gaps are judged against it. Feed it the
+/// debounced edges ([`Button::held`]); it compares on every release, over the last presses (a
+/// sliding window: whatever came before does not matter).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Cadence {
+    /// Press lengths, oldest first (ms).
+    press: [u16; CADENCE_MAX],
+    /// The gap before each press (ms, saturated).
+    gap: [u16; CADENCE_MAX],
+    n: usize,
+    down_at: Option<u32>,
+    up_at: Option<u32>,
+    gap_before: u16,
+}
+
+impl Cadence {
+    /// Nothing seen yet.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            press: [0; CADENCE_MAX],
+            gap: [0; CADENCE_MAX],
+            n: 0,
+            down_at: None,
+            up_at: None,
+            gap_before: u16::MAX,
+        }
+    }
+
+    /// Forgets the presses seen so far.
+    pub fn reset(&mut self) {
+        *self = Self::new();
+    }
+
+    /// A debounced edge at `now_ms` (`held` = the new state); true when the presses up to this
+    /// release match the reference of `cal` (the window then starts over).
+    pub fn edge(&mut self, held: bool, now_ms: u32, cal: &[u16; 8]) -> bool {
+        if held {
+            self.gap_before = self
+                .up_at
+                .map_or(u16::MAX, |up| sat16(now_ms.wrapping_sub(up)));
+            self.down_at = Some(now_ms);
+            return false;
+        }
+        let Some(down) = self.down_at.take() else {
+            return false;
+        };
+        self.up_at = Some(now_ms);
+        let len = now_ms.wrapping_sub(down);
+        if len < u32::from(cal[0]) {
+            return false; // a bounce: as if it was not there
+        }
+        if len > u32::from(cal[1]) {
+            self.n = 0;
+            return false;
+        }
+        if self.n == CADENCE_MAX {
+            self.press.copy_within(1.., 0);
+            self.gap.copy_within(1.., 0);
+            self.n -= 1;
+        }
+        self.press[self.n] = sat16(len);
+        self.gap[self.n] = self.gap_before;
+        self.n += 1;
+        if self.matches(cal) {
+            self.n = 0;
+            return true;
+        }
+        false
+    }
+
+    fn matches(&self, cal: &[u16; 8]) -> bool {
+        let word = u32::from(cal[6]);
+        if word < 2 {
+            return false;
+        }
+        let k = word.ilog2() as usize; // presses in the reference code
+        if k > CADENCE_MAX || self.n < k {
+            return false;
+        }
+        let start = self.n - k;
+        let long_at = |i: usize| word >> (k - 1 - i) & 1 != 0;
+        let (mut short_min, mut short_max, mut short_sum, mut shorts) = (u32::MAX, 0, 0, 0);
+        let (mut long_min, mut long_max) = (u32::MAX, 0);
+        for i in 0..k {
+            let p = u32::from(self.press[start + i]);
+            if long_at(i) {
+                long_min = long_min.min(p);
+                long_max = long_max.max(p);
+            } else {
+                short_min = short_min.min(p);
+                short_max = short_max.max(p);
+                short_sum += p;
+                shorts += 1;
+            }
+        }
+        if shorts == 0 || shorts == k as u32 {
+            return false; // both kinds are needed to learn the speed from
+        }
+        if long_min * 16 < u32::from(cal[2]) * short_max
+            || long_max * 16 > u32::from(cal[3]) * short_min
+        {
+            return false;
+        }
+        let unit = short_sum / shorts;
+        let mask = u32::from(cal[7]);
+        (0..k - 1).all(|i| {
+            let g = u32::from(self.gap[start + i + 1]) * 16;
+            if mask >> i & 1 != 0 {
+                g >= u32::from(cal[4]) * unit && g < u32::from(cal[5]) * unit
+            } else {
+                g < u32::from(cal[4]) * unit
+            }
+        })
+    }
+}
+
+fn sat16(v: u32) -> u16 {
+    u16::try_from(v).unwrap_or(u16::MAX)
 }
 
 // The quadrature code is a Gray code: from the detent (A/B = 3) one direction walks 3 → 2 → 0 → 1 → 3, the

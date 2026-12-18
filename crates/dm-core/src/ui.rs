@@ -8,7 +8,7 @@
 //! | page | behaviour |
 //! |---|---|
 //! | `Menu` | wheel: Port → Power → Board (wraps), click: enter; long press: the settings (on row 0; their long press returns to the menu) |
-//! | `Port` | the bridge pins (XIAO D6/D7 or Grove) in a mode: UART, I²C or IO. Live view: UART monitor (wheel scrolls the history, CCW = older) / I²C devices / IO values (IO output: the wheel sets pin 1, CW = high, CCW = low); click: the settings, long: menu. Settings: one list, [`Ui::settings_rows`] ([`Ui::port_rows`] first: the port, its mode and the mode's properties; then the seven common rows: backlight, screen saver, back LEDs, rotation, corner radius, boot screen, physical wheel direction; the list is finite); wheel moves over the rows, click enters a row's value, the wheel changes it (CW = next / more / on). The common rows apply at once; a port row applies on the click that confirms it (a passing value never drives the pins) and a long press cancels it; baud is edited the same way (the back LEDs show its cursor). A long press on the list: back to where the settings were opened from, the live view (click) or the menu (long press in the menu); a remote view request always returns to the live view |
+//! | `Port` | the bridge pins (XIAO D6/D7 or Grove) in a mode: UART, I²C or IO. Live view: UART monitor (wheel scrolls the history, CCW = older) / I²C devices / IO values (IO output: the wheel sets pin 1, CW = high, CCW = low); click: the settings, long: menu. Settings: one list, [`Ui::settings_rows`] ([`Ui::port_rows`] first: the port, its mode and the mode's properties; then the common rows: backlight, screen saver, back LEDs, rotation, corner radius, boot screen, physical wheel direction and the read-only About; the list is finite); wheel moves over the rows, click enters a row's value, the wheel changes it (CW = next / more / on). The common rows apply at once; a port row applies on the click that confirms it (a passing value never drives the pins) and a long press cancels it; baud is edited the same way (the back LEDs show its cursor). A long press on the list: back to where the settings were opened from, the live view (click) or the menu (long press in the menu); a remote view request always returns to the live view |
 //! | `Power` | wheel: view 0..3 (it releases a hold), click: the view's action, long: menu. U/I/P and low power: click = HOLD, the shown values freeze (a copy; sampling, statistics and the stream go on), a second click releases; statistics: click = a measured window: it runs from entering the page (RUN), a click stops it and freezes time, average, maximum, Ah and Wh (STOP), the next click starts a new one (the statistics are reset); graph: click = time base. Entering the page starts a new window and leaving resets it — unless a stopped window is on screen, which stays until the next click (or `dmctl reset-stats`) |
 //! | `Board` | wheel: summary ↔ pins (nRF52840 over SWD); click: probe again / read the pins again; long: menu |
 
@@ -34,7 +34,7 @@ pub const BOARD_VIEW_PINS: usize = 1;
 /// Menu items (`DM_MENU_ITEMS`).
 pub const MENU_ITEMS: usize = 3;
 /// The common rows at the end of the settings list ([`SettingsRow`]).
-pub const COMMON_ROWS: usize = 7;
+pub const COMMON_ROWS: usize = 8;
 /// Most rows the settings list has: the port's and the common ones.
 pub const SETTINGS_ROWS_MAX: usize = COMMON_ROWS + PORT_ROWS_MAX;
 /// Rows of the settings list visible at once; the list scrolls ([`scroll_top`]).
@@ -110,6 +110,8 @@ pub enum SettingsRow {
     Boot,
     /// The physical wheel detents (Normal / Inverted).
     Wheel,
+    /// Read only: what runs on the Mate (version, build, serial, uptime); a click does nothing.
+    About,
 }
 
 impl SettingsRow {
@@ -122,6 +124,7 @@ impl SettingsRow {
         Self::Corner,
         Self::Boot,
         Self::Wheel,
+        Self::About,
     ];
 }
 
@@ -665,6 +668,12 @@ impl Ui {
         self.row_edit && matches!(self.selected_row(), Some(Row::Port(_)))
     }
 
+    /// The settings list's read-only About row is selected (its details are shown).
+    #[must_use]
+    pub fn about_selected(&self) -> bool {
+        self.selected_row() == Some(Row::Common(SettingsRow::About))
+    }
+
     /// The UART timestamps value as its settings row shows it: the draft while the `Time` row
     /// is edited, else the applied state ([`Ui::uart_ts`]).
     #[must_use]
@@ -893,8 +902,9 @@ impl Ui {
                 Ev::Ccw => Act::DispLeft,
                 Ev::Click => Act::DispClick,
                 Ev::Long => {
-                    // out of the game: the settings (their long press then leads to the menu)
-                    self.open_settings(0);
+                    // out of the board's picture: straight to the menu (Port brings it back;
+                    // the menu's long press reaches the settings)
+                    self.page = Page::Menu;
                     Act::None
                 }
             };
@@ -950,6 +960,8 @@ impl Ui {
                 // a finite list: the ends do not wrap
                 Ev::Cw => self.port_sel = (sel + 1).min(n - 1) as i32,
                 Ev::Ccw => self.port_sel = sel.saturating_sub(1) as i32,
+                // the About row is read only
+                Ev::Click if rows[sel] == Row::Common(SettingsRow::About) => {}
                 Ev::Click => {
                     self.row_edit = true;
                     if let Row::Port(_) = rows[sel] {
@@ -961,8 +973,8 @@ impl Ui {
                 }
                 Ev::Long => {
                     // up: back to where they were opened from: the live view, or the menu (a
-                    // long press there); from the display view's settings also to the menu (the
-                    // display view's long press leads here, its click belongs to the board)
+                    // long press there); from the display view's settings also to the menu (its
+                    // live view has no way to the settings: the click belongs to the board)
                     self.port_live = true;
                     self.port_sel = -1;
                     if self.settings_from_menu
@@ -1120,6 +1132,7 @@ impl Ui {
                 };
             }
             SettingsRow::Wheel => self.wheel_invert = up,
+            SettingsRow::About => {}
         }
         if before == self.common_values() {
             Act::None

@@ -36,7 +36,6 @@ use esp_hal::usb::otg::embassy_usb_device::{Config as OtgConfig, Driver};
 use static_cell::StaticCell;
 
 use crate::{bridge, crash, input, ota, port, power, stream, target, ui};
-use dm_core::ui::Ev;
 use dm_core::ui::{I2cRole, IoType, PortMode};
 
 const VID: u16 = 0x303A;
@@ -694,11 +693,7 @@ impl Handler for Remote {
                 }
                 None => false,
             },
-            req::INPUT => {
-                const EVS: [Ev; 4] = [Ev::Cw, Ev::Ccw, Ev::Click, Ev::Long];
-                EVS.get(usize::from(r.value))
-                    .is_some_and(|&ev| input::inject(ev))
-            }
+            req::INPUT => input::request(r.value),
             req::IO_OUT => {
                 port::io_out(r.value != 0);
                 true

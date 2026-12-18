@@ -323,8 +323,8 @@ fn port_views() {
     assert!(ui.disp_inside, "fit: inside");
     assert_eq!(edit(&mut ui, 4, -1), Act::ViewOptsChanged);
     assert!(!ui.disp_inside, "fit: fill again");
-    // the display view: the wheel and the click belong to the board's game; the game is the
-    // innermost level: long → the settings, their long → the menu, the menu's Port → the game again
+    // the display view: the wheel and the click belong to the board; a long press leaves its
+    // picture for the menu, the menu's Port brings it back
     ui.handle(Ev::Long); // the display view's settings: long goes to the menu
     assert_eq!(
         ui.page,
@@ -342,16 +342,18 @@ fn port_views() {
         ui.handle(Ev::Click) == Act::DispClick && ui.port_live,
         "click → the board's key, stays"
     );
-    ui.handle(Ev::Long); // out of the game: the settings
+    ui.handle(Ev::Long); // out of the picture: straight to the menu
     assert!(
-        !ui.port_live && ui.page == Page::Port,
-        "long → the settings"
+        ui.page == Page::Menu && ui.port_live && ui.port_view == PortView::Display,
+        "long → the menu, the view stays"
     );
-    ui.handle(Ev::Long); // the settings' long press: the menu, not back into the game
+    ui.handle(Ev::Click); // Port again: the picture
     assert!(
-        ui.page == Page::Menu && ui.port_live,
-        "settings long → the menu"
+        ui.page == Page::Port && ui.port_live,
+        "menu → the picture again"
     );
+    ui.handle(Ev::Long);
+    assert_eq!(ui.page, Page::Menu, "long → the menu");
     ui.open_settings(0);
     edit(&mut ui, 3, -2);
     assert_eq!(ui.port_view, PortView::Main, "→ main");
@@ -651,6 +653,7 @@ fn ui_settings() {
         R::Corner,
         R::Boot,
         R::Wheel,
+        R::About,
     ];
     assert_eq!(SettingsRow::ALL, order, "the order of the common rows");
     for (i, r) in order.into_iter().enumerate() {
@@ -668,6 +671,12 @@ fn ui_settings() {
     ui.port_sel = n as i32 - 1;
     ui.handle(Ev::Cw);
     assert_eq!(ui.port_sel, n as i32 - 1, "the last row: cw does nothing");
+    // the last row is the read-only About: shown, never edited, a click does nothing
+    assert!(ui.about_selected() && ui.selected_row() == Some(Row::Common(R::About)));
+    assert_eq!(ui.handle(Ev::Click), Act::None);
+    assert!(!ui.row_edit && ui.about_selected(), "About: no edit");
+    assert_eq!(ui.handle(Ev::Ccw), Act::None);
+    assert!(!ui.about_selected(), "the wheel leaves it");
     assert_eq!((ui.saver_min, ui.back_leds, ui.rotation), (10, true, 0));
     let enter = |ui: &mut Ui, row: usize| {
         ui.port_sel = row as i32;
@@ -962,12 +971,12 @@ fn settings_scroll() {
     assert_eq!(scroll_top(7, 8), 5, "the last row ends the list");
     assert_eq!(scroll_top(1, 2), 0, "a short list does not scroll");
     assert_eq!(scroll_top(0, 0), 0, "an empty one neither");
-    // walking the UART's list (5 port + 7 common rows) with the wheel: the selected row stays
+    // walking the UART's list (5 port + 8 common rows) with the wheel: the selected row stays
     // visible
     let mut ui = Ui::new();
     ui.open_settings(0);
     let (_, n) = ui.settings_rows();
-    assert_eq!(n, 12);
+    assert_eq!(n, 13);
     let mut tops = Vec::new();
     for _ in 0..n {
         let sel = ui.port_sel as usize;
@@ -981,17 +990,17 @@ fn settings_scroll() {
     }
     assert_eq!(
         tops,
-        [0, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 9],
+        [0, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 10],
         "scroll positions going down"
     );
-    assert_eq!((ui.port_sel, ui.port_top), (11, 9), "the end: no wrap");
+    assert_eq!((ui.port_sel, ui.port_top), (12, 10), "the end: no wrap");
     ui.handle(Ev::Cw);
-    assert_eq!((ui.port_sel, ui.port_top), (11, 9), "cw on the last row");
+    assert_eq!((ui.port_sel, ui.port_top), (12, 10), "cw on the last row");
     for _ in 0..n {
         ui.handle(Ev::Ccw);
     }
     assert_eq!((ui.port_sel, ui.port_top), (0, 0), "ccw on the first row");
-    // IO on XIAO: port, mode, pull-ups, view (4 + 7 rows)
+    // IO on XIAO: port, mode, pull-ups, view (4 + 8 rows)
     let mut io = Ui::new();
     io.grove = false;
     io.port_mode = PortMode::Io;
@@ -1000,7 +1009,7 @@ fn settings_scroll() {
     assert_eq!(io.common_start(), 4, "the port rows come first");
     // opening past the end is clamped
     io.open_settings(99);
-    assert_eq!(io.port_sel, 10);
+    assert_eq!(io.port_sel, 11);
 }
 
 // What the Mate shows after the splash: the chosen page, or the page saved last.

@@ -49,7 +49,7 @@ The guide to what each feature is for: [`USAGE.md`](USAGE.md).
 | [`web`](#web) | serve the Web UI locally over USB |
 | [`tui`](#tui) | full-screen terminal UI (tools/dmtui.py) |
 | [`display`](#display) | the board's frames in the terminal, the PC's keys back (tools/dmdisplay.py, docs/DISPLAY.md) |
-| [`press`](#press) | remote wheel / button: cw ccw click long (several allowed) |
+| [`press`](#press) | remote wheel / button: cw ccw click long (several allowed); down / up hold and release the button itself (its real press timing, Rust firmware), a number waits that many ms |
 | [`view`](#view) | show a Power page view, a port page, the board page or the menu; no value = print the active view |
 | [`screenshot`](#screenshot) | save the display as PNG |
 | [`backlight`](#backlight) | display backlight in percent, steps of 5 (saved in the Mate) |
@@ -411,13 +411,13 @@ options:
 ## press
 
 ```
-usage: dmctl press [-h] {cw,ccw,click,long} [{cw,ccw,click,long} ...]
+usage: dmctl press [-h] {cw,ccw,click,long,down,up} [{cw,ccw,click,long,down,up} ...]
 
 positional arguments:
-  {cw,ccw,click,long}
+  {cw,ccw,click,long,down,up}
 
 options:
-  -h, --help           show this help message and exit
+  -h, --help            show this help message and exit
 ```
 
 ## view

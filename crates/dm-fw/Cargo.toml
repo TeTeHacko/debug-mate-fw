@@ -29,6 +29,7 @@ esp-storage = { version = "=0.10.0", features = ["esp32s3"] }
 critical-section = "=1.2.0"
 dm-dap = { path = "../dm-dap" }
 dm-ui = { path = "../dm-ui" }
+dm-panel-patterns = { path = "../dm-panel-patterns" }
 xtensa-lx = "=0.13.0"
 sequential-storage = { version = "=8.0.2", default-features = false }
 # BlockingAsync: sequential-storage wants the async NorFlash traits, esp-storage is blocking.

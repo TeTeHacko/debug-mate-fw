@@ -1,5 +1,5 @@
 //! Port of `test_button()` / `test_encoder()` in `tests/native/test_ui.cpp`.
-use dm_core::input::{BtnAction, Button, Encoder, map_steps};
+use dm_core::input::{BTN_CAL, BtnAction, Button, Cadence, Encoder, map_steps};
 
 /// Simulates holding the button, sampling every 5 ms.
 #[derive(Default)]
@@ -191,4 +191,180 @@ fn wheel_inversion_maps_only_the_physical_steps() {
     assert_eq!(map_steps(3, false, false), 3);
     assert_eq!(map_steps(3, false, true), -3);
     assert_eq!(map_steps(0, true, true), 0);
+}
+
+/// Feeds press timings into a [`Cadence`] through a real [`Button`] (1 ms samples): `steps` are
+/// (held, ms) pairs; returns how many times the reference matched.
+fn feed(steps: &[(bool, u32)]) -> u32 {
+    let mut b = Button::new();
+    let mut c = Cadence::new();
+    let (mut t, mut held, mut hits) = (1000u32, false, 0);
+    for &(pressed, ms) in steps {
+        for _ in 0..ms {
+            let _ = b.update(pressed, t);
+            if b.held() != held {
+                held = b.held();
+                if c.edge(held, t, &BTN_CAL) {
+                    hits += 1;
+                }
+            }
+            t += 1;
+        }
+    }
+    hits
+}
+
+/// Press-length groups (in units) for the cadence tests.
+const GROUPS: [&[u32]; 3] = [&[3], &[3], &[1, 1, 1, 1]];
+
+/// Press timings for `groups` at `unit` ms per short press, the presses of a group one unit apart,
+/// the groups `group_gap` units apart; `jitter` (percent, alternating sign) on every press and gap.
+fn rhythm_of(groups: &[&[u32]], unit: u32, jitter: u32, group_gap: u32) -> Vec<(bool, u32)> {
+    let mut v = vec![(false, 3000)];
+    let mut sign = 1i64;
+    let mut j = |ms: u32| {
+        sign = -sign;
+        (i64::from(ms) + sign * i64::from(ms) * i64::from(jitter) / 100) as u32
+    };
+    for (g, group) in groups.iter().enumerate() {
+        if g > 0 {
+            v.push((false, j(group_gap * unit)));
+        }
+        for (i, &len) in group.iter().enumerate() {
+            if i > 0 {
+                v.push((false, j(unit)));
+            }
+            v.push((true, j(len * unit)));
+        }
+    }
+    v.push((false, 500));
+    v
+}
+
+/// The reference timings.
+fn rhythm(unit: u32, jitter: u32, group_gap: u32) -> Vec<(bool, u32)> {
+    rhythm_of(&GROUPS, unit, jitter, group_gap)
+}
+
+#[test]
+fn cadence_matches_at_any_speed() {
+    for unit in [70, 100, 150, 200, 280, 400] {
+        assert_eq!(feed(&rhythm(unit, 0, 3)), 1, "unit {unit} ms");
+        assert_eq!(feed(&rhythm(unit, 20, 3)), 1, "unit {unit} ms, 20 % jitter");
+    }
+}
+
+#[test]
+fn cadence_long_parts_may_be_long_presses() {
+    // at 400 ms per short press the long ones (1200 ms) pass the long press threshold
+    assert!(u32::from(BTN_CAL[1]) > 3 * 400 && 3 * 400 > dm_core::input::BTN_LONG_MS);
+    assert!(u32::from(BTN_CAL[0]) <= dm_core::input::BTN_DEBOUNCE_MS);
+    assert_eq!(feed(&rhythm(400, 10, 3)), 1);
+}
+
+#[test]
+fn cadence_learns_the_speed_from_the_presses() {
+    // the same timing slow after a fast one: each attempt carries its own short press length
+    let mut steps = rhythm(80, 10, 3);
+    steps.extend(rhythm(250, 10, 4));
+    assert_eq!(feed(&steps), 2);
+}
+
+#[test]
+fn cadence_rejects_other_rhythms() {
+    // groups run together (no separator)
+    assert_eq!(feed(&rhythm(120, 0, 1)), 0, "no separator");
+    // the groups too far apart: unrelated groups
+    assert_eq!(feed(&rhythm(120, 0, 10)), 0, "reset gap");
+    // long presses only 1.5 times the short ones (the gaps fit that short press)
+    assert_eq!(
+        feed(&rhythm_of(&[&[3], &[3], &[2, 2, 2, 2]], 80, 0, 6)),
+        0,
+        "ratio below the window"
+    );
+    assert_eq!(
+        feed(&rhythm_of(&[&[4], &[4], &[2, 2, 2, 2]], 80, 0, 6)),
+        1,
+        "the same at twice the short press"
+    );
+    // other timings differ in count, grouping or order
+    for groups in [
+        &[&[3][..], &[3], &[1, 1, 1]][..],
+        &[&[3, 3], &[1, 1, 1, 1]],
+        &[&[1, 1, 1, 1], &[3], &[3]],
+        &[&[3, 3, 1], &[3, 3, 1]],
+    ] {
+        assert_eq!(feed(&rhythm_of(groups, 120, 0, 3)), 0, "{groups:?}");
+    }
+    // a press past the longest one forgets what came before
+    let mut v = rhythm(120, 0, 3);
+    v.insert(2, (false, 360));
+    v.insert(3, (true, 2600));
+    assert_eq!(feed(&v), 0, "a too long hold resets");
+}
+
+#[test]
+fn cadence_window_slides_over_earlier_presses() {
+    let mut v = vec![
+        (false, 3000),
+        (true, 120),
+        (false, 150),
+        (true, 400),
+        (false, 150),
+    ];
+    v.extend(rhythm(120, 5, 3));
+    assert_eq!(feed(&v), 1);
+}
+
+#[test]
+fn cadence_match_release_is_also_a_short_press() {
+    // The last press of the reference timing is short: the classifier reports a short press on
+    // the same release that completes the match, so a host listening for the match must drop that
+    // one press instead of forwarding it as a click.
+    let mut b = Button::new();
+    let mut c = Cadence::new();
+    let (mut t, mut held) = (1000u32, false);
+    let mut matched_with_short = false;
+    for &(pressed, ms) in &rhythm(120, 0, 3) {
+        for _ in 0..ms {
+            let action = b.update(pressed, t);
+            if b.held() != held {
+                held = b.held();
+                if c.edge(held, t, &BTN_CAL) {
+                    matched_with_short = action == BtnAction::Short;
+                }
+            }
+            t += 1;
+        }
+    }
+    assert!(matched_with_short);
+}
+
+#[test]
+fn held_long_waits_for_a_possible_next_press() {
+    use dm_core::input::{BTN_FOLLOW_MS, HeldLong};
+    let mut h = HeldLong::new();
+    assert!(!h.poll(false, 0, 10_000), "nothing held back");
+    // a long press, released, nothing follows: it counts once the wait is over, once
+    h.hold(5);
+    assert!(h.pending());
+    assert!(!h.poll(true, 5, 0), "not while held");
+    assert!(
+        !h.poll(false, 5, BTN_FOLLOW_MS - 1),
+        "not before the wait is over"
+    );
+    assert!(h.poll(false, 5, BTN_FOLLOW_MS));
+    assert!(
+        !h.pending() && !h.poll(false, 5, BTN_FOLLOW_MS + 100),
+        "only once"
+    );
+    // another press begins in time: the long press was part of a timing check, dropped
+    h.hold(7);
+    assert!(!h.poll(false, 7, 300));
+    assert!(!h.poll(true, 8, 0));
+    assert!(!h.pending() && !h.poll(false, 8, 10_000), "dropped");
+    // cleared explicitly (the timing matched)
+    h.hold(9);
+    h.clear();
+    assert!(!h.poll(false, 9, 10_000));
 }

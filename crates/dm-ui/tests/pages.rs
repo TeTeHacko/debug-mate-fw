@@ -925,8 +925,8 @@ fn settings_page_scrolls() {
     let m = model();
     let top = render_px(&settings_ui(0, 0, false), &m);
     common::write_png(&out_dir().join("settings-top.png"), &top, WIDTH, HEIGHT);
-    // UART grove list (12 rows): the last row (wheel) selected → rows 9, 10, 11 are shown
-    let end_ui = settings_ui(11, 9, false);
+    // UART list (13 rows): the last editable row (wheel) selected → rows 10, 11, 12 are shown
+    let end_ui = settings_ui(11, 10, false);
     let end = render_px(&end_ui, &m);
     common::write_png(
         &out_dir().join("settings-scrolled.png"),
@@ -934,10 +934,10 @@ fn settings_page_scrolls() {
         WIDTH,
         HEIGHT,
     );
-    // the selected row is the third visible one
-    assert_eq!(frame_at(&end, 2), 0xFFFF);
+    // the selected row is the middle one, About under it
+    assert_eq!(frame_at(&end, 1), 0xFFFF);
     assert_ne!(frame_at(&end, 0), 0xFFFF);
-    assert_ne!(frame_at(&end, 1), 0xFFFF);
+    assert_ne!(frame_at(&end, 2), 0xFFFF);
     // the title and the hint rows are the same as on the first screen
     let band = |px: &[u16], y0: usize, y1: usize| px[y0 * WIDTH..y1 * WIDTH].to_vec();
     assert!(band(&top, 0, 50) == band(&end, 0, 50), "title stays");
@@ -959,6 +959,56 @@ fn settings_page_scrolls() {
         m
     });
     assert!(band(&masked, 52, 200) == band(&unmasked, 52, 200));
+}
+
+// The last row, About, is read only: selected, it opens over the rows into what runs on the Mate,
+// inside the visible area; the version line under it says the same version.
+#[test]
+fn settings_about_row() {
+    use dm_ui::pages::settings::version_tag;
+    assert_eq!(
+        version_tag("v0.6.0-rust.4-6-gd22e613-dirty"),
+        "v0.6.0-rust.4"
+    );
+    assert_eq!(version_tag("v0.6.0-rust.4-6-gd22e613"), "v0.6.0-rust.4");
+    assert_eq!(version_tag("v0.6.0-rust.4"), "v0.6.0-rust.4");
+    assert_eq!(version_tag("v0.6.0-dirty"), "v0.6.0");
+    assert_eq!(version_tag("d22e613"), "d22e613");
+    let mut m = model();
+    m.version = dm_core::target::FixedStr::from_bytes(b"v0.6.0-rust.4-6-gd22e613");
+    m.build = dm_core::target::FixedStr::from_bytes(b"d22e613");
+    m.serial = dm_core::target::FixedStr::from_bytes(b"A1B2C3D4E5F6");
+    m.hal = dm_core::target::FixedStr::from_bytes(b"esp-hal 1.2.3");
+    m.uptime_s = 93_784; // 1 d 02:03:04
+    let last = ui_xiao().settings_rows().1 - 1;
+    let about_ui = settings_ui(last as i32, 0, false);
+    assert!(about_ui.about_selected());
+    let about = render_px(&about_ui, &m);
+    common::write_png(&out_dir().join("settings-about.png"), &about, WIDTH, HEIGHT);
+    // one box over the three rows: its border runs down the left side of every slot
+    for k in 0..3 {
+        assert_eq!(frame_at(&about, k), 0xFFFF, "the box at slot {k}");
+    }
+    // the details change with the data: the uptime ticks
+    m.uptime_s += 1;
+    assert!(render_px(&about_ui, &m) != about, "the uptime is shown");
+    // inside the visible area
+    let masked = render_px(&about_ui, &{
+        let mut m = m.clone();
+        m.corner_r = 80;
+        m
+    });
+    let unmasked = render_px(&about_ui, &{
+        let mut m = m.clone();
+        m.corner_r = 0;
+        m
+    });
+    let band = |px: &[u16]| px[52 * WIDTH..200 * WIDTH].to_vec();
+    assert!(band(&masked) == band(&unmasked));
+    // the row one above shows the list again, About as the row under it with the release
+    let wheel = render_px(&settings_ui(last as i32 - 1, 0, false), &m);
+    assert_eq!(frame_at(&wheel, 1), 0xFFFF);
+    assert_ne!(frame_at(&wheel, 2), 0xFFFF);
 }
 
 // The port rows by mode (labels and values), the baud row while it is edited, the display view's
@@ -1468,7 +1518,8 @@ fn settings_selected_row_in_the_middle() {
         (8, 1),
         (9, 1),
         (10, 1),
-        (11, 2),
+        (11, 1),
+        (12, 2),
     ] {
         let px = render_px(&settings_ui(sel, 0, false), &m);
         assert_eq!(

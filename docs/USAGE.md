@@ -53,7 +53,11 @@ The pages:
   **Rotation** (0° / 180°), **Corner radius** (2 … 120 px, see below), **Boot screen** (Menu / Power / Port / Last)
   and **Wheel** (Normal / Inverted: the physical wheel detents only; `dmctl press` / `INPUT` stay literal; the same
   stored value as `dmctl wheel` and the Web UI's Wheel setting; saved after 2 s and restored after a restart). The
-  Wheel row is appended last, so the existing row numbers stay as they were. `dmctl view prefs` opens the list on
+  Wheel row is appended last, so the existing row numbers stay as they were. The Rust firmware adds a read-only
+  **About** row after it: selected, it opens over the list into the firmware's version, the commit it was built
+  from, the Mate's serial number (its MAC), the hardware layer and the uptime; a click does nothing there, and a long
+  press goes back once the button has stayed released for 1.5 s.
+  `dmctl view prefs` opens the list on
   Backlight, `dmctl view settings N` on row N (the port's rows come first), `dmctl view` prints the active page /
   subview and, on newer firmware, the runtime UI options and stored Power view. A long press on the list goes back to
   where it was opened from: the menu after a long press there (which opens it on the first row), the port's live view
@@ -267,8 +271,8 @@ itself when the board's frames arrive, at the board's rate measured by itself to
 Port → View → display, or `dmctl view display`: the board's frames fill the screen while the PC still gets the same bytes, so the
 terminal and the Mate can show them at once. The wheel holds Keypad 4 / 6 (KP Left / Right) down while it turns (Doom turns smoothly, or moves through its
 menu), a click is the board's key
-(Enter + Ctrl: select in Doom's menu, fire in the game); a long press leaves the game for the settings, the
-next one goes to the menu (Port there brings the game back).
+(Enter + Ctrl: select in Doom's menu, fire in Doom); a long press leaves the board's picture for the menu (Port
+there brings it back; the C firmware goes to the settings first, the next long press to the menu).
 The **Fit** row (in place of Timestamps) switches between filling the screen and fitting the picture inside the enclosure's rounded corners (the calibrated corner radius), so a status bar at the picture's edge is not cut off.
 
 <table>
