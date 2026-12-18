@@ -28,7 +28,7 @@ sniff, test or simulate sensors, a logic analyzer, and updates over USB.
 | show the board's own picture, play with the PC's keys | Port → View → display | `dmctl display`, Web UI ([protocol](docs/DISPLAY.md): COBS frames over the UART) | [display](docs/USAGE.md#the-boards-own-picture-dmctl-display) |
 | leave it on a desk, or upside down | Settings: screen saver (dims when idle), back LEDs (the set and the measured baud rate, UART activity; switchable off), display rotation 180°, corner radius, boot screen, physical wheel direction (Normal / Inverted), log timestamps and display fit | `dmctl saver`, `leds back`, `rotate`, `boot`, `wheel`, `timestamps`, `fit`, `wake`, Web UI | [screen saver and LEDs](docs/USAGE.md#screen-saver-and-the-leds-on-the-back) |
 | use it from a browser / terminal | — | `dmctl web` (localhost:8080), `dmctl tui` | [getting around](docs/USAGE.md#getting-around) |
-| update it (also its bootloader and partition table), inspect a crash | — | `dmctl update [--bootloader]`, `dmctl coredump` | [updates, crashes](docs/USAGE.md#updates-crashes-and-troubleshooting) |
+| update it (stable C, Rust prerelease, or boot area), inspect a crash | — | `dmctl update [--rust \| --bootloader]`, `dmctl coredump` | [updates, crashes](docs/USAGE.md#updates-crashes-and-troubleshooting) |
 | share it between agents / scripts | — | `dmctl lock take --who …`, `--lock T`, `--wait`, `lock status`, `lock release` | [sharing](docs/USAGE.md#sharing-the-mate-between-sessions) |
 
 Every `dmctl` command: [`docs/CLI.md`](docs/CLI.md). For coding agents (Claude Code, opencode):
@@ -168,9 +168,13 @@ checkout, `--after no-reset` followed by `tools/romreset.py "$port"` resets only
 
 A port of this firmware to Rust (esp-hal + Embassy, no ESP-IDF) lives on the
 [`rust` branch](https://git.rfa.cz/tth-pub/debug-mate-fw/src/branch/rust). Its builds are published as
-**pre-releases** (`vX.Y.Z-rust.N`, an app image `debug-mate-fw-rust-<tag>.bin`): plain
-`dmctl update` keeps installing the C release, `dmctl update debug-mate-fw-rust-<tag>.bin` tries the
-Rust one and `dmctl update --force` goes back. It may replace the C firmware once it has proven itself.
+**pre-releases** (`vX.Y.Z-rust.N`, an app image `debug-mate-fw-rust-<tag>.bin`).
+`dmctl update --rust --check` checks the latest Rust prerelease and `dmctl update --rust` installs it.
+`dmctl update` selects the stable C release. Use `dmctl update --force` to return to C even if its
+version is older. To install a local Rust app image, use `dmctl update debug-mate-fw-rust-<tag>.bin`.
+
+The Rust XIAO nRF52840 console is published separately as `xiao-console-rs-<tag>.uf2` and
+`xiao-console-rs-<tag>.hex`. See [XIAO console installation and UART settings](docs/USAGE.md#rust-xiao-console).
 
 The same Mate and test XIAO, measured 2026-12-11 through a USB 2.0 hub by `tools/fwcompare.py --release`:
 4 rounds alternating the released builds C v0.4.0 and Rust v0.4.0-rust.1 (5 min at rest and 5 min

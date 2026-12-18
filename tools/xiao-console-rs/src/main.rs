@@ -646,6 +646,7 @@ fn help() {
          \x20       rxstat [clear] (receive counters + the last 64 bytes with errors and times)\n\
          pwm:    pwm <hz> [duty%] [d6|d7|both] [seconds] (square wave on D6 / D7, UART off meanwhile)\n\
          disp:   disp [n] (n frames of a test picture in the Mate display protocol, default 10)\n\
+         \x20       panel (pattern menu in the Mate display view)\n\
          info:   help | info | uptime | temp\n\
          i2c:    i2c [100|400] [long] (D6 / D7 become an I2C master scanning + reading the bus every 2 s,\n\
          \x20       until reset; long = also reads of 1, 2, 7, 16, 32 bytes),\n\

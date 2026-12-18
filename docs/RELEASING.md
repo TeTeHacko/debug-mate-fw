@@ -50,3 +50,15 @@ A plain `dmctl update` never touches it. `dmctl update --bootloader` does, on re
 `tools/release.py` from the `rust` worktree; `release-rust.yml` builds `debug-mate-fw-rust-<tag>.bin`
 and, with `idf.py` in the ESP-IDF image, the same boot area assets as the C release of the same
 sources. It is a pre-release: `dmctl update` keeps installing C. The same `bootarea` rule applies.
+
+Include these installation instructions in the Rust release notes, using the release's tag
+in the filenames and SWD command:
+
+- Mate OTA: `dmctl update --rust --check` to check, `dmctl update --rust` to install, and
+  `dmctl update --force` to return to stable C. A downloaded `debug-mate-fw-rust-<tag>.bin`
+  can also be passed directly to `dmctl update`.
+- XIAO nRF52840 console: double-tap RESET and copy `xiao-console-rs-<tag>.uf2` to
+  `XIAO-SENSE`, or run `tools/xiao-console/run.sh --release <tag>` over SWD with the target's
+  `TARGET_DEVICEID` and a backup. Use `--hex` with a local copy of the HEX asset.
+- The console starts at 115200 after a reset. Use `help` to list the commands and `panel`
+  for the pattern menu. Set both ends to 1000000 Bd when switching the console to 1 Mbaud.

@@ -463,6 +463,27 @@ by the Mate), `rxstat` (UART receive errors and the last bytes with their times;
 SWD at RAM address 0x2003E000) and `clock xtal|rc` (the UART's clock; the default is the internal
 oscillator). The commands are listed in `help` and described in `tools/xiao-console/console.c`.
 
+### Rust XIAO console
+
+The Rust prerelease publishes `xiao-console-rs-<tag>.uf2` and `xiao-console-rs-<tag>.hex`.
+To install over the XIAO's USB port, double-tap its RESET button and copy the UF2 to the
+`XIAO-SENSE` drive. To install over SWD through the Mate, back up the target first and use its
+own FICR DEVICEID in OpenOCD word order:
+
+```sh
+TARGET_DEVICEID="<word0> <word1>" tools/xiao-console/run.sh --release v0.6.0-rust.5
+```
+
+The script downloads and checks the HEX against the release's `SHA256SUMS`. For a local copy
+of that asset, use `run.sh --hex /path/to/xiao-console-rs-v0.6.0-rust.5.hex` with the same
+DEVICEID. With the console running, select `dmctl target xiao` and `dmctl baud 115200`.
+Send `help` for the console commands. On v0.6.0-rust.5, you can also enter `panel` directly.
+It opens the pattern menu in the Mate's
+Display view (`dmctl view display`). To switch to 1 Mbaud, issue `baud 1000000` on the XIAO
+console, set `dmctl baud 1000000` on the Mate, then press Enter in the console.
+The XIAO starts at 115200 after its reset. Set the Mate back to `dmctl baud 115200`
+to reconnect if it was still at 1 Mbaud.
+
 ## Sharing the Mate between sessions
 
 Several sessions (coding agents, scripts, a person) on one desk must not drive the Mate at the same
@@ -504,9 +525,13 @@ works as without it.
 
 ## Updates, crashes and troubleshooting
 
-- **Update:** `dmctl update [--check]` installs the latest release over USB (~11 s, settings kept),
+- **Update:** `dmctl update [--check]` selects the latest stable C release over USB (~11 s, settings kept),
   also the Web UI's Mate → Firmware. A Mate older than v0.3.0 needs one install through the ROM
   bootloader (README).
+- **Rust prerelease:** `dmctl update --rust --check` prints the running version and latest Rust
+  prerelease. It exits with 10 when an update is available, or 0 when current. Run
+  `dmctl update --rust` to download, verify against `SHA256SUMS`, and install the app over USB.
+  Run `dmctl update --force` to return to stable C regardless of version.
 - **A new firmware confirms itself, or rolls back:** after an update the new image boots on
   probation and is confirmed once it is healthy: the display drew its first frame, the power
   sampler's loop is running (whatever it measures: a missing INA228, no target or no calibration
