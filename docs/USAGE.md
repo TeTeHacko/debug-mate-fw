@@ -447,7 +447,7 @@ page's precision (four digits, an SI prefix) and update rate, "-" when the INA22
 measured; the field uses its space.
 
 A ready-made test target: `xiao-console-<tag>.uf2` from each release for a XIAO nRF52840 (double-tap
-RESET, copy it to the `XIAO-SENSE` drive) — a UART console (`help`), known current patterns (`busy`,
+RESET, copy it to the UF2 drive labeled `XIAO-SENSE` or `XIAO-BOOT`) — a UART console (`help`), known current patterns (`busy`,
 `sleep`, `pulse`, `off`), UART bursts and baud switching, `i2c` (an I2C bus exerciser on D6 / D7
 that reads the usual sensors — e.g. the Mate's simulated ones) and `i2cs` (an I2C slave at `0x42`
 for testing the Mate's XIAO-port master), `disp [n]` (n frames of a test picture in the
@@ -463,7 +463,8 @@ oscillator). The commands are listed in `help` and described in `tools/xiao-cons
 
 The Rust prerelease publishes `xiao-console-rs-<tag>.uf2` and `xiao-console-rs-<tag>.hex`.
 To install over the XIAO's USB port, double-tap its RESET button and copy the UF2 to the
-`XIAO-SENSE` drive. To install over SWD through the Mate, back up the target first and use its
+UF2 drive, labeled `XIAO-SENSE` or `XIAO-BOOT` depending on the bootloader. To install over
+SWD through the Mate, back up the target first and use its
 own FICR DEVICEID in OpenOCD word order:
 
 ```sh

@@ -10,7 +10,7 @@
 #
 # The console is an ordinary application at 0x27000 (after the MBR + S140 SoftDevice): the UF2
 # bootloader stays and starts it, so it can also be installed without the Mate — double-tap RESET
-# and copy xiao-console-<version>.uf2 (a release asset) to the XIAO-SENSE drive. It identifies
+# and copy xiao-console-<version>.uf2 (a release asset) to the UF2 drive (XIAO-SENSE or XIAO-BOOT). It identifies
 # itself as "FW-ID: xiao-console <version>" (banner, and in flash for the Mate's SWD probe).
 #
 # Over SWD it needs the MBR + bootloader on the board (a XIAO as shipped, or after any Arduino /
