@@ -92,32 +92,6 @@ static inline uint32_t dispenc_packet(uint8_t type, const uint8_t *head, uint32_
     return w.len;
 }
 
-/* The protocol's individual packets, for senders that draw their own framebuffer (the games).
- * Each returns the wire length; `out` needs DISPENC_PACKET_MAX for up to DISPENC_CHUNK pixels. */
-static inline uint32_t dispenc_hello_pkt(uint16_t w, uint16_t h, uint8_t aspect_w, uint8_t aspect_h, uint8_t *out)
-{
-    uint8_t head[7] = {(uint8_t)w, (uint8_t)(w >> 8), (uint8_t)h, (uint8_t)(h >> 8), 0, aspect_w, aspect_h};
-    return dispenc_packet(0x01, head, sizeof head, 0, 0, out);
-}
-
-static inline uint32_t dispenc_palette_pkt(uint8_t first, const uint8_t *rgb, uint32_t n, uint8_t *out)
-{
-    return dispenc_packet(0x02, &first, 1, rgb, n, out);
-}
-
-static inline uint32_t dispenc_pixels_pkt(uint32_t offset, const uint8_t *px, uint32_t n, uint8_t *out)
-{
-    uint8_t head[5] = {(uint8_t)offset, (uint8_t)(offset >> 8), (uint8_t)(offset >> 16),
-                       (uint8_t)(offset >> 24), 0};
-    return dispenc_packet(0x03, head, sizeof head, px, n, out);
-}
-
-static inline uint32_t dispenc_frame_pkt(uint16_t n, uint8_t *out)
-{
-    uint8_t fr[2] = {(uint8_t)n, (uint8_t)(n >> 8)};
-    return dispenc_packet(0x04, fr, sizeof fr, 0, 0, out);
-}
-
 /* The picture's pixel (palette index) at (x, y) of frame n. */
 static inline uint8_t dispenc_pixel(uint32_t x, uint32_t y, uint16_t n)
 {

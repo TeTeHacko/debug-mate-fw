@@ -17,9 +17,6 @@
  * Display: disp [n] sends n (default 10) frames of a test picture in the Mate display protocol
  * (docs/DISPLAY.md; dispenc.h: 64x48, 8 colour bars over a binary frame counter) at the current baud,
  * about 3 frames per second at 115200 Bd; the Mate's display view shows them (dmctl view display).
- * Games: `games` (games.c) opens a menu on the Mate's display view — Tetris, Pong, Snake, Quit —
- * driven by the wheel (Keypad 4 / 6) and the short click (Enter); Ctrl-C or a UART command ends it.
- * The frames are the full 296x240 panel with the rounded-corner mask; 30 Hz, changed areas only.
  * Other: help, info, uptime, temp, echo <text>.
  * I2C bus exerciser: `i2c` turns D6 / D7 into an I2C master (TWIM0, SCL = D6, SDA = D7, 100 kHz,
  * internal pull-ups) for good — the UART is gone until a reset. Every 2 s it probes 0x08..0x77
@@ -82,7 +79,6 @@
 #include <stdint.h>
 
 #include "dispenc.h"
-#include "games.h"
 
 #define REG(a) (*(volatile uint32_t *)(a))
 
@@ -1011,102 +1007,6 @@ static void disp_run(uint32_t frames)
     puts_("disp done\n");
 }
 
-/* ── games (games.c): the Mate's display view draws the 128x96 frames and sends the keys back ── */
-
-static games_t s_games;
-
-/* Six UART FIFO bytes take 60 us at 1 Mbaud. Drain them independently of rendering and
- * packet encoding. Only this handler writes the head, and only the game loop writes the tail. */
-#define GAMES_RX_RING 1024u
-#define NVIC_ISER0 REG(0xE000E100)
-#define NVIC_ICER0 REG(0xE000E180)
-#define SCB_VTOR REG(0xE000ED08)
-extern uint32_t _estack;
-void reset_handler(void);
-static void games_uart_irq(void);
-
-__attribute__((section(".vectors"), used, aligned(256)))
-static const void *const k_vectors[16 + UART0_IRQ + 1] = {
-    [0] = &_estack,
-    [1] = (void *)reset_handler,
-    [16 + UART0_IRQ] = (void *)games_uart_irq,
-};
-
-static uint8_t s_games_rx[GAMES_RX_RING];
-static uint32_t s_games_rx_head, s_games_rx_tail;
-
-static void games_uart_irq(void)
-{
-    while (UART_RXDRDY) {
-        UART_RXDRDY = 0;
-        (void)UART_RXDRDY;
-        uint8_t c = uart_take();
-        uint32_t head = __atomic_load_n(&s_games_rx_head, __ATOMIC_RELAXED);
-        uint32_t next = (head + 1u) % GAMES_RX_RING;
-        if (next != __atomic_load_n(&s_games_rx_tail, __ATOMIC_ACQUIRE)) {
-            s_games_rx[head] = c;
-            __atomic_store_n(&s_games_rx_head, next, __ATOMIC_RELEASE);
-        }
-    }
-}
-
-static void games_read_input(games_t *g)
-{
-    uint32_t tail = __atomic_load_n(&s_games_rx_tail, __ATOMIC_RELAXED);
-    uint32_t head = __atomic_load_n(&s_games_rx_head, __ATOMIC_ACQUIRE);
-    while (tail != head) {
-        uint8_t c = s_games_rx[tail];
-        tail = (tail + 1u) % GAMES_RX_RING;
-        __atomic_store_n(&s_games_rx_tail, tail, __ATOMIC_RELEASE);
-        games_rx_byte(g, c);
-    }
-}
-
-static void games_put(void *ctx, const uint8_t *p, uint32_t len)
-{
-    (void)ctx;
-    for (uint32_t i = 0; i < len; i++) {
-        UART_TXDRDY = 0;
-        UART_TXD = p[i];
-        while (!UART_TXDRDY) {}
-    }
-}
-
-static void games_run(void)
-{
-    static uint8_t buf[DISPENC_PACKET_MAX];
-    puts_("games: Tetris, Pong, Snake, Quit (Ctrl-C or a UART command ends)\n");
-    games_init(&s_games, now_ms() | 1u);
-    s_games.rx_poll = games_read_input;
-    s_games_rx_head = s_games_rx_tail = 0;
-    uint32_t old_vtor = SCB_VTOR;
-    SCB_VTOR = (uint32_t)k_vectors;
-    __asm__ volatile ("dsb; isb" ::: "memory");
-    NVIC_ISER0 = 1u << UART0_IRQ;
-    while (!games_done(&s_games)) {
-        games_read_input(&s_games);
-        if (games_done(&s_games)) {
-            break;
-        }
-        games_tick(&s_games, now_ms());
-        if (games_dirty(&s_games)) {
-            games_draw(&s_games);
-            games_read_input(&s_games);
-            if (games_done(&s_games)) {
-                break;
-            }
-            if (s_games.dirty) {
-                games_draw(&s_games);
-            }
-            (void)games_send(&s_games, buf, games_put, 0);
-        }
-    }
-    NVIC_ICER0 = 1u << UART0_IRQ;
-    SCB_VTOR = old_vtor;
-    __asm__ volatile ("dsb; isb" ::: "memory");
-    puts_("games done\n");
-}
-
 /* ── commands ── */
 
 static void help(void)
@@ -1293,8 +1193,6 @@ static void cmd(char *line)
         disp_run(10);
     } else if ((a = word(line, "disp")) && parse_u32(&a, &x) && x > 0 && x < 100000) {
         disp_run(x);
-    } else if (streq(line, "games")) {
-        games_run();
     } else if ((a = word(line, "i2c")) && i2c_args(a, &x, &y)) {
         exerciser(0, x, (int)y);
     } else if ((a = word(line, "i2cx")) && i2c_args(a, &x, &y)) {
@@ -1337,13 +1235,14 @@ static void cmd(char *line)
 /* What the Mate reports for this board: printed in the banner, found in flash over SWD too. */
 static const char k_fwid[] = "FW-ID: xiao-console " CONSOLE_VERSION;
 
+#define NVIC_ICER0 REG(0xE000E180)
 #define NVIC_ICER1 REG(0xE000E184)
 
 int main(void)
 {
     /* Started by the bootloader: whatever interrupt it left enabled would be forwarded (MBR →
-     * SoftDevice) to this image. The ordinary console uses SEVONPEND to wake WFE.
-     * Only games enable a UART IRQ, with their own vector table. */
+     * SoftDevice) to this image's two-entry vector table. Nothing here uses interrupts (events
+     * with SEVONPEND wake the WFE), so all of them off. */
     NVIC_ICER0 = 0xFFFFFFFFu;
     NVIC_ICER1 = 0xFFFFFFFFu;
     s_wraps = 0; /* no C runtime start-up here: .bss is not zeroed */
@@ -1413,3 +1312,4 @@ void reset_handler(void)
 {
     main();
 }
+__attribute__((section(".vectors"), used)) static const void *const k_vectors[2] = {&_estack, (void *)reset_handler};

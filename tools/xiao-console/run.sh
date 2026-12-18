@@ -35,9 +35,8 @@ trap 'rm -rf "$WORK"' EXIT
 build() { # → $1/xiao-console-$VERSION.{elf,hex,uf2}
   local out="$1" name="xiao-console-$VERSION"
   mkdir -p "$out"
-  "$TC/arm-none-eabi-gcc" -mcpu=cortex-m4 -mthumb -Os -nostdlib -nostartfiles -ffreestanding -fno-builtin \
-    -Wall -Wextra -DCONSOLE_VERSION="\"$VERSION\"" -T "$HERE/link.ld" -o "$out/$name.elf" "$HERE/console.c" \
-    "$HERE/games.c"
+  "$TC/arm-none-eabi-gcc" -mcpu=cortex-m4 -mthumb -Os -nostdlib -nostartfiles -Wall -Wextra \
+    -DCONSOLE_VERSION="\"$VERSION\"" -T "$HERE/link.ld" -o "$out/$name.elf" "$HERE/console.c"
   "$TC/arm-none-eabi-objcopy" -O ihex "$out/$name.elf" "$out/$name.hex"
   "$TC/arm-none-eabi-objcopy" -O binary "$out/$name.elf" "$WORK/app.bin"
   # UF2 for the Adafruit bootloader: 256-byte blocks from 0x27000, family nRF52840 (0xADA52840).

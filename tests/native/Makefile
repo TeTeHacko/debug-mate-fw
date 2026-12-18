@@ -25,7 +25,7 @@ INC      := -I$(CORE)/include
 CORE_SRCS := $(wildcard $(CORE)/src/*.c)
 CORE_OBJS := $(patsubst $(CORE)/src/%.c,$(BUILD)/core_%.o,$(CORE_SRCS))
 
-TESTS := $(BUILD)/test_current $(BUILD)/test_ui $(BUILD)/test_power $(BUILD)/test_bridge $(BUILD)/test_remote $(BUILD)/test_settings $(BUILD)/test_sampler $(BUILD)/test_stream $(BUILD)/test_chart $(BUILD)/test_uartlog $(BUILD)/test_target $(BUILD)/test_nrfpins $(BUILD)/test_i2c $(BUILD)/test_io $(BUILD)/test_i2csniff $(BUILD)/test_i2cemu $(BUILD)/test_i2ccensus $(BUILD)/test_la $(BUILD)/test_i2cwatch $(BUILD)/test_uartrx $(BUILD)/test_ota $(BUILD)/test_coredump $(BUILD)/test_display $(BUILD)/test_dispenc $(BUILD)/test_games $(BUILD)/test_cmsis_dap $(BUILD)/test_usbwatch $(BUILD)/test_pcbar $(BUILD)/test_client $(BUILD)/test_rxsense $(BUILD)/test_dark $(BUILD)/test_saver $(BUILD)/test_steps $(BUILD)/test_health $(BUILD)/test_bootarea $(BUILD)/test_vectors
+TESTS := $(BUILD)/test_current $(BUILD)/test_ui $(BUILD)/test_power $(BUILD)/test_bridge $(BUILD)/test_remote $(BUILD)/test_settings $(BUILD)/test_sampler $(BUILD)/test_stream $(BUILD)/test_chart $(BUILD)/test_uartlog $(BUILD)/test_target $(BUILD)/test_nrfpins $(BUILD)/test_i2c $(BUILD)/test_io $(BUILD)/test_i2csniff $(BUILD)/test_i2cemu $(BUILD)/test_i2ccensus $(BUILD)/test_la $(BUILD)/test_i2cwatch $(BUILD)/test_uartrx $(BUILD)/test_ota $(BUILD)/test_coredump $(BUILD)/test_display $(BUILD)/test_dispenc $(BUILD)/test_cmsis_dap $(BUILD)/test_usbwatch $(BUILD)/test_pcbar $(BUILD)/test_client $(BUILD)/test_rxsense $(BUILD)/test_dark $(BUILD)/test_saver $(BUILD)/test_steps $(BUILD)/test_health $(BUILD)/test_bootarea $(BUILD)/test_vectors
 
 .PHONY: all test clean
 all: $(TESTS)
@@ -53,13 +53,6 @@ golden: $(BUILD)/gen_golden
 
 $(BUILD)/test_%: test_%.cpp check.h $(CORE_OBJS) | $(BUILD)
 	$(CXX) $(CXXFLAGS) $(INC) $< $(CORE_OBJS) -lm -o $@
-
-# test_games: the console's games.c (C) and its display-protocol sender
-$(BUILD)/games.o: ../../tools/xiao-console/games.c ../../tools/xiao-console/games.h ../../tools/xiao-console/dispenc.h | $(BUILD)
-	$(CC) $(CFLAGS) -I../../tools/xiao-console -c $< -o $@
-
-$(BUILD)/test_games: test_games.cpp check.h ../../tools/xiao-console/games.h $(BUILD)/games.o $(CORE_OBJS) | $(BUILD)
-	$(CXX) $(CXXFLAGS) $(INC) -I../../tools/xiao-console $< $(BUILD)/games.o $(CORE_OBJS) -lm -o $@
 
 # test_display: zlib stands in for the ROM's inflate (DEFLATE-encoded pixels)
 $(BUILD)/test_display: test_display.cpp check.h $(CORE_OBJS) | $(BUILD)
