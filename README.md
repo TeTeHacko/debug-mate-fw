@@ -146,7 +146,7 @@ not start goes through the ROM bootloader. Every
 | `debug-mate-fw-<tag>.zip` | bootloader, partition table, otadata and app with their `flash_args`: an install that **keeps the settings** |
 | `debug-mate-fw-<tag>-merged.bin` | one image for address 0x0: a clean install, **erases the settings** |
 | `debug-mate-fw-<tag>.elf` | the app's ELF: `dmctl coredump` decodes a crash of this release with it (it fetches it itself) |
-| `xiao-console-<tag>.uf2` / `.hex` | a test target for a XIAO nRF52840 in the socket (UART console, current patterns, I2C bus exerciser); copy the UF2 to its `XIAO-SENSE` drive |
+| `xiao-console-<tag>.uf2` / `.hex` | a test target for a XIAO nRF52840 in the socket (UART console, current patterns, I2C bus exerciser); copy the UF2 to its UF2 drive (`XIAO-SENSE` or `XIAO-BOOT`) |
 
 None touches the calibration EEPROM. Enter the ROM bootloader (over the stock firmware hold **BOOT**
 while connecting USB; with this firmware running `dmctl bootloader`), then:
