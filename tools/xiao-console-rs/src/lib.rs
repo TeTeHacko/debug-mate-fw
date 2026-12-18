@@ -2,6 +2,55 @@
 
 pub mod panel;
 
+/// Read-ahead while sending the interactive echo. Stop at the line terminator so
+/// commands that take over the UART can still read their own input.
+pub struct ConsoleRx {
+    bytes: [u8; 128],
+    head: usize,
+    tail: usize,
+    line_ready: bool,
+}
+
+impl ConsoleRx {
+    pub const fn new() -> Self {
+        Self {
+            bytes: [0; 128],
+            head: 0,
+            tail: 0,
+            line_ready: false,
+        }
+    }
+
+    pub fn poll(&mut self, receive: impl FnOnce() -> Option<u8>) {
+        if self.line_ready || self.head.wrapping_sub(self.tail) == self.bytes.len() {
+            return;
+        }
+        if let Some(byte) = receive() {
+            self.bytes[self.head % self.bytes.len()] = byte;
+            self.head = self.head.wrapping_add(1);
+            self.line_ready = matches!(byte, b'\r' | b'\n');
+        }
+    }
+
+    pub fn pop(&mut self) -> Option<u8> {
+        if self.tail == self.head {
+            return None;
+        }
+        let byte = self.bytes[self.tail % self.bytes.len()];
+        self.tail = self.tail.wrapping_add(1);
+        if self.tail == self.head {
+            self.line_ready = false;
+        }
+        Some(byte)
+    }
+}
+
+impl Default for ConsoleRx {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// `s` starts with the word `w` → the rest (spaces skipped), else `None` (C `word()`).
 pub fn word<'a>(s: &'a [u8], w: &str) -> Option<&'a [u8]> {
     let rest = s.strip_prefix(w.as_bytes())?;
@@ -195,6 +244,38 @@ impl RxStat {
 mod tests {
     use super::*;
     use core::mem::{offset_of, size_of};
+
+    #[test]
+    fn echo_read_ahead_stops_before_command_input() {
+        let mut rx = ConsoleRx::new();
+        let mut input = b"echo abc\x08d\rNEXT".iter().copied();
+        for _ in 0..15 {
+            rx.poll(|| input.next());
+        }
+        for &byte in b"echo abc\x08d\r" {
+            assert_eq!(rx.pop(), Some(byte));
+        }
+        assert_eq!(rx.pop(), None);
+        assert_eq!(input.next(), Some(b'N'));
+        rx.poll(|| input.next());
+        assert_eq!(rx.pop(), Some(b'E'));
+    }
+
+    #[test]
+    fn echo_read_ahead_leaves_a_byte_pending_when_full() {
+        let mut rx = ConsoleRx::new();
+        let mut input = (32..127).cycle();
+        for _ in 0..128 {
+            rx.poll(|| input.next());
+        }
+        rx.poll(|| panic!("read past queue capacity"));
+        assert_eq!(rx.pop(), Some(32));
+        rx.poll(|| input.next());
+        for byte in (32..127).cycle().skip(1).take(128) {
+            assert_eq!(rx.pop(), Some(byte));
+        }
+        assert_eq!(rx.pop(), None);
+    }
 
     #[test]
     fn rxstat_matches_the_swd_reader() {

@@ -20,7 +20,7 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 
 use dm_core::display::dispenc;
 use xiao_console_rs::panel::Session;
-use xiao_console_rs::{i2c_args, parse_u32, word};
+use xiao_console_rs::{ConsoleRx, i2c_args, parse_u32, word};
 
 mod diagnostics;
 use diagnostics::*;
@@ -238,6 +238,28 @@ fn putc(c: u8) {
     wr(UART_TXDRDY, 0);
     wr(UART_TXD, u32::from(c));
     while rd(UART_TXDRDY) == 0 {}
+}
+
+fn try_receive() -> Option<u8> {
+    if rd(UART_RXDRDY) == 0 {
+        return None;
+    }
+    wr(UART_RXDRDY, 0);
+    let _ = rd(UART_RXDRDY);
+    wr(NVIC_ICPR0, 1 << UART0_IRQ);
+    Some(uart_take())
+}
+
+fn echo(bytes: &[u8], rx: &mut ConsoleRx) {
+    // At 1 MBd even a single echoed character ties up TX for 10 us.
+    // Drain RX during that wait so back-to-back input fits in the software queue.
+    for &byte in bytes {
+        wr(UART_TXDRDY, 0);
+        wr(UART_TXD, u32::from(byte));
+        while rd(UART_TXDRDY) == 0 {
+            rx.poll(try_receive);
+        }
+    }
 }
 
 fn puts(s: &str) {
@@ -907,16 +929,16 @@ fn main() -> ! {
     puts("type help\nxiao> ");
     let mut line = [0u8; 80];
     let mut n = 0usize;
+    let mut rx = ConsoleRx::new();
     loop {
-        while rd(UART_RXDRDY) == 0 {
+        let c = loop {
+            if let Some(c) = rx.pop().or_else(try_receive) {
+                break c;
+            }
             // idle: CPU asleep until a character (or an RTC overflow) arrives
             wait_for_event();
             rtc_service();
-        }
-        wr(UART_RXDRDY, 0);
-        let _ = rd(UART_RXDRDY);
-        wr(NVIC_ICPR0, 1 << UART0_IRQ);
-        let c = uart_take();
+        };
         if c == b'\r' || c == b'\n' {
             if c == b'\n' && n == 0 {
                 continue; // LF after CR
@@ -928,12 +950,12 @@ fn main() -> ! {
         } else if c == 8 || c == 127 {
             if n != 0 {
                 n -= 1;
-                puts("\x08 \x08");
+                echo(b"\x08 \x08", &mut rx);
             }
         } else if (32..127).contains(&c) && n < line.len() - 1 {
             line[n] = c;
             n += 1;
-            putc(c);
+            echo(&[c], &mut rx);
         }
     }
 }

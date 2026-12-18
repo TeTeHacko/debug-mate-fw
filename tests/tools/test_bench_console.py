@@ -110,6 +110,27 @@ class Rxtest(unittest.TestCase):
         self.assertEqual(bt.Fail("y").extra, [])
 
 
+class UartEcho(unittest.TestCase):
+    def test_exact_echo_round_trip(self) -> None:
+        cdc = unittest.mock.Mock()
+        command = b"echo 00000123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyzabc"
+        cdc.write.return_value = len(command) + 1
+        cdc.read_until.return_value = command + b"\r\n" + command[5:] + b"\r\nxiao> "
+        bt.check_uart_echo(cdc, 1)
+        cdc.write.assert_called_once_with(command + b"\r")
+
+    def test_same_character_missing_from_both_echoes(self) -> None:
+        cdc = unittest.mock.Mock(baudrate=1000000)
+        command = b"echo 00000123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyzabc"
+        shortened = command[:-1]
+        cdc.write.return_value = len(command) + 1
+        cdc.read_until.return_value = (
+            shortened + b"\r\n" + shortened[5:] + b"\r\nxiao> "
+        )
+        with self.assertRaisesRegex(bt.Fail, "1000000 Bd, echo 1/1"):
+            bt.check_uart_echo(cdc, 1)
+
+
 class Frequency(unittest.TestCase):
     LIVE = "D6  H  1.000 kHz  2000 edges\nD7  L  100.0 kHz  5 edges\n"
 
