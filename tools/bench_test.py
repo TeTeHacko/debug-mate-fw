@@ -21,6 +21,7 @@ Parts (each PASS / FAIL with what it saw; the exit code is the number of failure
   uartrx         the other direction: 200 CRC-checked lines through the Mate at 115200 and at
                  921600 Bd (the console's crystal), counted by the console (`rxtest`): all ok, no
                  UART errors
+  uartecho       300 interactive echoes of 74-byte commands over CDC at 115200 and 1000000 Bd
   autobaud       the target switches to 230400 Bd (crystal on): `baud auto` measures it, 20 lines
                  at it; a failure prints the console's receive diagnostics (`rxstat`, read over SWD)
   fastbaud       20 lines at 921600 and 1000000 Bd (the console's default clock), 5 after the Mate
@@ -87,6 +88,8 @@ import urllib.request
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
+
+import serial
 
 ROOT = Path(__file__).resolve().parent.parent
 _spec = importlib.util.spec_from_file_location("dmctl", ROOT / "tools/dmctl.py")
@@ -527,6 +530,48 @@ def t_fastbaud(b: Bench, a: argparse.Namespace) -> str:
             b.uart(115200)
             b.send("")
     return "20/20 lines at 921600 and 1000000 Bd, 5/5 after a Mate restart at 921600"
+
+
+def check_uart_echo(cdc: serial.Serial, count: int) -> None:
+    prompt = b"xiao> "
+    for i in range(count):
+        payload = f"{i:04d}0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyzabc".encode()
+        command = b"echo " + payload
+        # One write lets the Mate send the entire command at line rate.
+        check(cdc.write(command + b"\r") == len(command) + 1, "short CDC write")
+        expected = command + b"\r\n" + payload + b"\r\n" + prompt
+        reply = cdc.read_until(prompt, len(expected) + 1)
+        check(
+            reply == expected,
+            f"{cdc.baudrate} Bd, echo {i + 1}/{count}: expected {expected!r}, got {reply!r}",
+        )
+
+
+def t_uartecho(b: Bench, a: argparse.Namespace) -> str:
+    """Keep RX working at line rate while the console sends the interactive echo."""
+    mate_serial = b.dev.serial_number
+    ports = list(
+        Path("/dev/serial/by-id").glob(f"usb-*_XIAO_Debug_Mate*_{mate_serial}-if00")
+    )
+    check(len(ports) == 1, f"need one CDC path for Mate {mate_serial}, found {ports}")
+    b.console()
+    try:
+        for rate in (115200, 1000000):
+            if rate != 115200:
+                b.send(f"baud {rate}")
+                time.sleep(0.3)
+                b.uart(rate)
+                b.send("")  # ends the target's beacon before CDC opens
+                time.sleep(0.3)
+            with serial.Serial(
+                str(ports[0]), rate, timeout=1, write_timeout=1, exclusive=True
+            ) as cdc:
+                check_uart_echo(cdc, 300)
+    except Fail as e:
+        raise Fail(str(e), rxstat_context()) from e
+    finally:
+        b.console()
+    return "300/300 exact 74-byte echo commands at 115200 and 1000000 Bd"
 
 
 def t_pins(b: Bench, a: argparse.Namespace) -> str:
@@ -1759,6 +1804,7 @@ PARTS: list[tuple[str, Callable[[Bench, argparse.Namespace], str]]] = [
     ("identify", t_identify),
     ("uart", t_uart),
     ("uartrx", t_uartrx),
+    ("uartecho", t_uartecho),
     ("autobaud", t_autobaud),
     ("fastbaud", t_fastbaud),
     ("pins", t_pins),

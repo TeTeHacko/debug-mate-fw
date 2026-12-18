@@ -76,6 +76,7 @@
  * target's firmware: back it up first. Build, UF2, install over SWD: tools/xiao-console/run.sh.
  * The banner carries "FW-ID: xiao-console <version>", which the Mate shows as the firmware.
  */
+#include <stdbool.h>
 #include <stdint.h>
 
 #include "dispenc.h"
@@ -394,6 +395,36 @@ static uint8_t uart_take(void)
     g_rx.frm += err >> 2 & 1u;
     g_rx.brk += err >> 3 & 1u;
     return c;
+}
+
+/* Read-ahead while sending the interactive echo. A complete line fits here.
+ * Beyond its terminator the UART is left for commands that read their own input. */
+struct console_rx {
+    uint8_t bytes[128];
+    unsigned head, tail;
+    bool line_ready;
+};
+
+static uint8_t console_take(void)
+{
+    UART_RXDRDY = 0;
+    (void)UART_RXDRDY;
+    NVIC_ICPR0 = 1u << UART0_IRQ;
+    return uart_take();
+}
+
+static void echo_byte(struct console_rx *rx, uint8_t c)
+{
+    UART_TXDRDY = 0;
+    UART_TXD = c;
+    while (!UART_TXDRDY) {
+        /* At 1 MBd, waiting 10 us for each echo without draining RX overruns its FIFO. */
+        if (!rx->line_ready && rx->head - rx->tail < sizeof rx->bytes && UART_RXDRDY) {
+            uint8_t byte = console_take();
+            rx->bytes[rx->head++ % sizeof rx->bytes] = byte;
+            rx->line_ready = byte == '\r' || byte == '\n';
+        }
+    }
 }
 
 static void uart_on(void)
@@ -1277,15 +1308,23 @@ int main(void)
     puts_("type help\nxiao> ");
     char line[80];
     unsigned n = 0;
+    struct console_rx rx;
+    rx.head = rx.tail = 0;
+    rx.line_ready = false;
     for (;;) {
-        while (!UART_RXDRDY) { /* idle: CPU asleep until a character (or an RTC overflow) arrives */
-            wait_for_event();
-            rtc_service();
+        char c;
+        if (rx.tail != rx.head) {
+            c = (char)rx.bytes[rx.tail++ % sizeof rx.bytes];
+            if (rx.tail == rx.head) {
+                rx.line_ready = false;
+            }
+        } else {
+            while (!UART_RXDRDY) { /* sleep until a character (or an RTC overflow) arrives */
+                wait_for_event();
+                rtc_service();
+            }
+            c = (char)console_take();
         }
-        UART_RXDRDY = 0;
-        (void)UART_RXDRDY;
-        NVIC_ICPR0 = 1u << UART0_IRQ;
-        char c = (char)uart_take();
         if (c == '\r' || c == '\n') {
             if (c == '\n' && n == 0) {
                 continue; /* LF after CR */
@@ -1298,11 +1337,13 @@ int main(void)
         } else if (c == 8 || c == 127) {
             if (n) {
                 n--;
-                puts_("\b \b");
+                echo_byte(&rx, '\b');
+                echo_byte(&rx, ' ');
+                echo_byte(&rx, '\b');
             }
         } else if (c >= 32 && c < 127 && n < sizeof line - 1) {
             line[n++] = c;
-            putc_(c);
+            echo_byte(&rx, (uint8_t)c);
         }
     }
 }
