@@ -51,6 +51,27 @@ A plain `dmctl update` never touches it. `dmctl update --bootloader` does, on re
 and, with `idf.py` in the ESP-IDF image, the same boot area assets as the C release of the same
 sources. It is a pre-release: `dmctl update` keeps installing C. The same `bootarea` rule applies.
 
+1. Wait for `pr-check.yml` and `public-export.yml` to pass on the pushed head of `rust`.
+   Run `tools/rust.sh` there and build the console assets with
+   `CONSOLE_IMPL=rust tools/xiao-console/run.sh --build <output-directory>`.
+2. Verify the Mate and the test XIAO with `dmctl board --json` and `dmctl status`, confirm the
+   backups and take the Mate lease. Install the local Mate app (`target/dm-fw.bin`) over OTA
+   and the local Rust console over SWD (`run.sh --hex <file>`). Save a passing smoke log
+   with `identify,uart,uartrx,uartecho,fastbaud,stream,screen,display` in `bench_test.py --only`.
+   Check that the console's `panel` command opens the pattern menu on the Mate at 1 Mbaud.
+3. Run `tools/release.py <tag> -F notes.md --bench bench.log --dry-run` from the clean `rust`
+   worktree. Repeat without `--dry-run` to push the tag and start `release-rust.yml`. If the
+   tag run fails, record the run and fix the cause through review before retrying.
+4. On both forges, check that the release is published as a pre-release, the tag resolves to the
+   public export of the source, and the stable release is still latest. Download every asset
+   from both forges, compare their SHA-256 digests, and run `sha256sum -c SHA256SUMS` on each set.
+   Expect the Mate app, the two boot area binaries, the console HEX and UF2, `splash.gif` and
+   `SHA256SUMS`.
+5. Check that `dmctl update --rust --check` selects the new tag, install it with
+   `dmctl update --rust`, then install the published console with
+   `TARGET_DEVICEID="…" tools/xiao-console/run.sh --release <tag>`. Verify that both devices
+   report the release version.
+
 Include these installation instructions in the Rust release notes, using the release's tag
 in the filenames and SWD command:
 
