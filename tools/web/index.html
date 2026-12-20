@@ -975,7 +975,7 @@ $("chart").addEventListener("mouseleave", () => $("tip").style.display = "none")
 window.addEventListener("resize", () => { drawChart(); if (!hold && chartRolling) pollChart(); });
 
 /* ── UART log: live CDC console, clean text by default, raw ASCII / Hex on demand ── */
-let rawOn = false, rawText = "", uartFrames = 0, uartError = "";
+let rawOn = false, rawText = "", uartFrames = 0, uartError = "", uartSendError = "";
 function fmtTs(wall) {
   const d = new Date(wall);
   return d.toTimeString().slice(0, 8) + "." + String(d.getMilliseconds()).padStart(3, "0");
@@ -987,7 +987,8 @@ function followAfterUserScroll(scrollTop, scrollHeight, clientHeight) {
 function renderUartHint() {
   const el = $("uarthint");
   let msg = "";
-  if (uartError) msg = "UART monitor: " + uartError;
+  if (uartSendError) msg = "UART send: " + uartSendError;
+  else if (uartError) msg = "UART monitor: " + uartError;
   else if (rawOn) msg = "Raw shows every CDC byte including display frames: ASCII like the Mate scrollback, or a hex dump (8 bytes per line, last 8 KiB).";
   else if (uartFrames > 0) msg = `${uartFrames} display frames are hidden in text mode; turn on Show raw to see them (ASCII or hex).`;
   el.hidden = !msg; el.textContent = msg;
@@ -1084,9 +1085,15 @@ $("console").onsubmit = async ev => {
   $("cmd").value = "";
   $("follow").checked = true;
   try {
-    await fetch("/api/uart?eol=" + $("eol").value, {...POST, body: v});
-  } catch (err) {}
-  setTimeout(pollLog, 150); /* show the echo / answer quickly */
+    const r = await fetch("/api/uart?eol=" + $("eol").value, {...POST, body: v});
+    if (!r.ok) throw new Error((await r.text()).trim() || r.status);
+    uartSendError = "";
+    setTimeout(pollLog, 150); /* show the echo / answer quickly */
+  } catch (err) {
+    if (!$("cmd").value) $("cmd").value = v;
+    uartSendError = err.message;
+    renderUartHint();
+  }
 };
 $("cmd").addEventListener("keydown", ev => {
   if (ev.key !== "ArrowUp" && ev.key !== "ArrowDown") return;
@@ -1214,7 +1221,9 @@ $("bdv").addEventListener("keyup", e => {
   if (bdHeld.delete(u)) bdSend(u, false);
 });
 $("bdv").addEventListener("blur", bdReleaseAll);
-addEventListener("pagehide", () => { if (bdRun) navigator.sendBeacon("/api/display/stop"); }); /* the server releases held keys */
+addEventListener("pagehide", () => {
+  if (bdRun) fetch("/api/display/stop", {...POST, keepalive: true}).catch(() => {});
+});
 
 /* ── XIAO pinout SVG (Port tab), data from /api/pins like dmctl pins ── */
 const PIN_TOP = ["5V", "GND", "3V3", "D10", "D9", "D8", "D7"], PIN_BOT = ["D0", "D1", "D2", "D3", "D4", "D5", "D6"];

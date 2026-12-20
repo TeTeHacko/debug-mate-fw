@@ -506,10 +506,15 @@ class UartApi(unittest.TestCase):
     """/api/uart/log|raw|clear: the live CDC console, display frames hidden by default."""
 
     def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.lock_path = Path(tmp.name) / "mate.lock"
         self.ports: list[FakeSerial] = []
         self.opened: list[tuple[str, int]] = []
 
         def open_serial(port: str, baud: int) -> FakeSerial:
+            if any(not p.closed for p in self.ports):
+                raise OSError("the CDC port already has a reader")
             self.opened.append((port, baud))
             self.ports.append(FakeSerial())
             return self.ports[-1]
@@ -519,7 +524,9 @@ class UartApi(unittest.TestCase):
             lambda: self.mate,
             "127.0.0.1",
             0,
-            display=lambda link: dmctl.WebDisplay(link, open_serial),
+            display=lambda link: dmctl.WebDisplay(
+                link, open_serial, lambda: self.lock_path
+            ),
             uart=lambda link: dmctl.WebUart(link, open_serial),
         )
         self.base = f"http://127.0.0.1:{self.srv.server_address[1]}"
@@ -590,15 +597,47 @@ class UartApi(unittest.TestCase):
         self.assertEqual(json.loads(body)["lines"], [])
         self.assertEqual(self.get("/api/uart/raw?mode=ascii")[1], b"")
 
-    def test_display_start_pauses_the_uart_monitor(self) -> None:
-        # a single reader of the CDC port: starting the display closes the UART port
+    def test_display_and_console_share_the_cdc_reader(self) -> None:
         self.assertEqual(self.get("/api/uart/log")[0], 200)
-        port = self.ports[0]
-        self.assertFalse(port.closed)
+        monitor = self.ports[0]
         code, body = self.post("/api/display/start")
         self.assertEqual(code, 200, body)
-        self.assertTrue(port.closed, "the UART monitor released the port")
-        self.post("/api/display/stop")
+        self.assertTrue(monitor.closed, "the display took over the port")
+        port = self.ports[1]
+        self.assertEqual(self.get("/api/uart", b"start")[0], 200)
+        self.assertEqual(self.mate.uart_out, [b"start\n"])
+        frame = board_frame(1)
+        port.feed(b"started\r\n" + frame)
+        self.assertEqual(self.get("/api/display/frame?wait=2000")[0], 200)
+        st = self.wait_for(lambda r: r["frames"] == 1)
+        self.assertEqual([line["text"] for line in st["lines"]], ["started"])
+        self.assertEqual(st["error"], "")
+        self.assertEqual(
+            self.get("/api/uart/raw?mode=hex")[1].decode(),
+            dmctl.raw_hex(b"started\r\n" + frame, 0),
+        )
+        self.assertEqual(self.post("/api/display/key?usage=82&down=1")[0], 200)
+        port.feed(board_frame(2, color=8))
+        code, picture = self.get("/api/display/frame?after=1&wait=2000")
+        self.assertEqual(code, 200)
+        self.assertEqual(picture[-5], 8)
+        port.feed(b"finished\n")
+        self.wait_for(lambda r: len(r["lines"]) == 2)
+        self.assertEqual(len(self.ports), 2)
+        self.assertTrue(json.loads(self.get("/api/display/state")[1])["running"])
+
+        self.assertEqual(self.post("/api/display/stop")[0], 200)
+        self.assertTrue(port.closed)
+        self.assertIsNone(dmctl.lock_state(self.lock_path))
+        self.assertEqual(self.get("/api/uart/log")[0], 200)
+        self.assertEqual(len(self.ports), 3, "the monitor can read CDC again")
+
+    def test_console_respects_another_sessions_lease(self) -> None:
+        dmctl.lock_take(self.lock_path, "another session")
+        code, body = self.get("/api/uart", b"start")
+        self.assertEqual(code, 423)
+        self.assertIn(b"another session", body)
+        self.assertEqual(self.mate.uart_out, [])
 
 
 class DisplayLease(unittest.TestCase):

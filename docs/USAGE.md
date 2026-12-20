@@ -300,6 +300,8 @@ the lease and any key still held. Click the picture to focus it: the browser's k
 releases go to the board (arrows, letters, digits, Enter, Esc, Space, Tab, Backspace, Ctrl / Shift /
 Alt, F1–F12, `-` `=` `,` `.`), and every held key is released when the picture loses focus. Only one
 program can read the Mate's CDC port, so `dmctl display` and the panel exclude each other.
+The Web UI's UART console and raw view share the board display's CDC reader while the panel is
+running. You can send commands and read replies from the same UART target while the picture updates.
 
 ![Web UI board display](img/web-board-display.png)
 
