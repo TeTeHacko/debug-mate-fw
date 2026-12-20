@@ -3954,9 +3954,8 @@ class UartTextLog:
 
 
 class WebUart:
-    """The Web UI's live UART console: the Mate's CDC bytes (never written to) split into clean
-    text and display frames, plus an 8 KiB raw ring for the ASCII / Hex raw view. Opened on the
-    first request; the display panel pauses it while it owns the CDC port."""
+    """The Web UI's UART log and raw ring. Reads CDC on demand or receives the bytes
+    from the display reader while the panel owns the port."""
 
     RETRY_S = 2.0
 
@@ -4002,6 +4001,7 @@ class WebUart:
             ):
                 return
             self._last_try = now
+        self.close()
         try:
             serial = self.link.call(lambda d: d.serial_number or "")
             rate = self.link.call(status_baud)
@@ -4039,31 +4039,34 @@ class WebUart:
     def _read_loop(self, ser: Any, stop: threading.Event) -> None:
         fileno = getattr(ser, "fileno", None)
         while not stop.is_set():
-            if fileno is not None:
-                select.select([fileno()], [], [], 0.05)
             try:
+                if fileno is not None:
+                    select.select([fileno()], [], [], 0.05)
                 data = ser.read(max(1, getattr(ser, "in_waiting", 0)))
-            except (OSError, AttributeError) as e:
+            except (OSError, AttributeError, ValueError) as e:
                 if not stop.is_set():
                     with self.lock:
                         self.error = f"serial port: {e}"
                 break
-            with self.lock:
-                if data:
-                    self.raw += data
-                    self.raw_total += len(data)
-                    if len(self.raw) > UART_RAW_BYTES:
-                        del self.raw[: len(self.raw) - UART_RAW_BYTES]
-                    self.rx += len(data)
-                    txt = self._ensure_splitter().feed(data)
-                    if txt:
-                        self.textlog.append(txt, int(time.time() * 1000))
-                else:
-                    if fileno is None:
-                        time.sleep(0.01)
-                    txt = self._ensure_splitter().flush_text()
-                    if txt:
-                        self.textlog.append(txt, int(time.time() * 1000))
+            if not data and fileno is None:
+                stop.wait(0.01)
+            self.capture(data)
+
+    def capture(self, data: bytes) -> UartSplitter:
+        with self.lock:
+            splitter = self._ensure_splitter()
+            if data:
+                self.raw += data
+                self.raw_total += len(data)
+                if len(self.raw) > UART_RAW_BYTES:
+                    del self.raw[: len(self.raw) - UART_RAW_BYTES]
+                self.rx += len(data)
+                txt = splitter.feed(data)
+            else:
+                txt = splitter.flush_text()
+            if txt:
+                self.textlog.append(txt, int(time.time() * 1000))
+            return splitter
 
     def close(self) -> None:
         with self.lock:
@@ -4095,7 +4098,6 @@ class WebUart:
         }
 
     def log(self, after: int, max_n: int) -> dict[str, Any]:
-        self.ensure()
         with self.lock:
             return {
                 "lines": self.textlog.select(after, max_n),
@@ -4103,7 +4105,6 @@ class WebUart:
             }
 
     def raw_text(self, mode: str) -> str:
-        self.ensure()
         with self.lock:
             base = self.raw_total - len(self.raw)
             data = bytes(self.raw)
@@ -4135,6 +4136,8 @@ class WebDisplay:
         self.open_serial = open_serial
         self.lock_path_fn = lock_path_fn
         self.lease = lease  # the session's lease id (--lock / DMCTL_LOCK)
+        self.active_lease: tuple[Path, str] | None = None
+        self.uart = WebUart(link, open_serial)
         self.cond = threading.Condition()
         self.wlock = threading.Lock()  # one writer to the port at a time
         self.ser: Any = None
@@ -4162,7 +4165,7 @@ class WebDisplay:
     def start(self, target: str, baud: int | None) -> dict:
         if self.running:
             return self.state()
-        self.thread = None
+        self.stop()
         dm = dmdisplay_module()
         path = self.lock_path_fn() if self.lock_path_fn else None
         mine = (
@@ -4179,6 +4182,8 @@ class WebDisplay:
                 if not mine:  # taken for the panel only
                     self.leases.callback(lock_release, path, tok)
                 self.leases.enter_context(lock_heartbeat(path, tok, ttl))
+                self.active_lease = path, tok
+            self.uart.close()
             serial = ""
 
             def prepare(dev: Any) -> int:
@@ -4210,16 +4215,22 @@ class WebDisplay:
         with self.cond:
             self.error, self.seq, self.frame = "", 0, b""
             self.info = {"port": port, "baud": rate, "target": target, "w": 0, "h": 0}
+        with self.uart.lock:
+            self.uart.error = ""
+            splitter = self.uart._ensure_splitter()
+            splitter.clear()
+            splitter.screen = dm.Screen()
         self.stop_flag.clear()
         self.thread = threading.Thread(target=self.read_loop, args=(dm,), daemon=True)
         self.thread.start()
         return self.state()
 
     def read_loop(self, dm: Any) -> None:
-        dec, scr = dm.Decoder(), dm.Screen()
         ser = self.ser
         fileno = getattr(ser, "fileno", None)
+        frames = 0
         resync_seen, resync_at = 0, 0.0
+        initial_errors = self.uart._ensure_splitter().errors
         try:
             while not self.stop_flag.is_set():
                 # wait for bytes a little (not spin) without touching ser.timeout: pyserial would
@@ -4230,18 +4241,18 @@ class WebDisplay:
                 data = ser.read(max(1, getattr(ser, "in_waiting", 0)))
                 if not data and fileno is None:
                     time.sleep(0.01)
-                done = False
-                for kind, p in dec.feed(data):
-                    if kind is not None and scr.apply(kind, p):
-                        done = True
-                loss = dec.errors + scr.bad + scr.lost
+                splitter = self.uart.capture(data)
+                scr = splitter.screen
+                errors = splitter.errors - initial_errors + scr.bad
+                loss = errors + scr.lost
                 if loss != resync_seen and time.monotonic() - resync_at >= 1:
                     # only changed rows come: after a loss ask for a whole frame again
                     resync_seen, resync_at = loss, time.monotonic()
-                    with contextlib.suppress(OSError):
+                    with self.wlock, contextlib.suppress(OSError):
                         ser.write(dm.command("hello"))
-                if not done:
+                if scr.frames == frames:
                     continue
+                frames = scr.frames
                 pal = bytes(c for rgb in scr.shown_pal for c in rgb)
                 head = struct.pack(DISPLAY_HEAD, 0, scr.w, scr.h, *scr.aspect, scr.lost)
                 with self.cond:
@@ -4255,7 +4266,7 @@ class WebDisplay:
                         aspect=list(scr.aspect),
                         frames=scr.frames,
                         lost=scr.lost,
-                        errors=dec.errors + scr.bad,
+                        errors=errors,
                     )
                     self.cond.notify_all()
         except (OSError, ValueError, termios.error) as e:  # unplugged, reset, port gone
@@ -4283,14 +4294,21 @@ class WebDisplay:
             except (OSError, AttributeError) as e:
                 raise RuntimeError(f"serial port: {e}") from None
 
+    def guard(self) -> None:
+        if self.active_lease:
+            lock_guard(*self.active_lease)
+        elif self.lock_path_fn:
+            lock_guard(self.lock_path_fn(), self.lease)
+
     def close(self) -> None:
         """Releases the port and the lease (idempotent)."""
         ser, self.ser = self.ser, None
         if ser is not None:
             with contextlib.suppress(Exception):
                 ser.close()
-        self.leases.close()
-        self.leases = contextlib.ExitStack()
+        with contextlib.suppress(LockHeld):
+            self.leases.close()
+        self.active_lease = None
 
     def stop(self) -> dict:
         """Releases the keys still down on the board, closes the port."""
@@ -4309,8 +4327,7 @@ class WebDisplay:
 
 
 class WebServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
-    """A thread per request (the display's frame polls wait for the next frame); the USB device is
-    not shared between them: everything but /api/display/* runs under MateLink.lock."""
+    """A thread per request. Display frame and state polls bypass the USB and port lifecycle lock."""
 
     daemon_threads = True
     on_close: Callable[[], None] | None = None
@@ -4345,7 +4362,9 @@ def make_web_server(
     upd = WebUpdate(link)
     disp = display(link) if display else WebDisplay(link)
     smp = samples(link) if samples else WebSamples(link)
-    uartlog = uart(link) if uart else WebUart(link)
+    if uart:
+        disp.uart = uart(link)
+    uartlog = disp.uart
 
     class Handler(http.server.BaseHTTPRequestHandler):
         def log_message(self, fmt: str, *a: object) -> None:  # quiet
@@ -4363,11 +4382,10 @@ def make_web_server(
             url = urllib.parse.urlsplit(self.path)
             q = dict(urllib.parse.parse_qsl(url.query))
             try:
-                # an update runs in a thread between these requests; the display's own state
-                # (frames, keys) needs no USB, only its start does (through link.call)
+                # Frame polls can wait while other requests use USB or switch the CDC reader.
                 with (
                     contextlib.nullcontext()
-                    if url.path.startswith("/api/display/")
+                    if url.path in ("/api/display/frame", "/api/display/state")
                     else link.lock
                 ):
                     fn(url.path, q)
@@ -4475,6 +4493,10 @@ def make_web_server(
                 self.reply(json.dumps(smp.stats()).encode(), "application/json")
                 return
             dev = link.get()
+            if path in ("/api/uart/log", "/api/uart/raw") and not disp.running:
+                if disp.ser is not None:  # the display reader exited on a port error
+                    disp.stop()
+                uartlog.ensure()
             if path == "/api/uart/log":
                 self.reply(
                     json.dumps(
@@ -4534,14 +4556,13 @@ def make_web_server(
             if path == "/api/display/start":
                 target = choice(q, "target", ("xiao", "grove")) or "xiao"
                 baud = int_param(q, "baud", 0, 0, 5_000_000) if "baud" in q else 0
-                if not disp.running:
-                    uartlog.close()  # one reader of the CDC port at a time
                 st = disp.start(target, baud or None)
             elif path == "/api/display/stop":
                 st = disp.stop()
             elif path == "/api/display/key":
                 usage = int_param(q, "usage", 0, 1, 255)
                 choice(q, "down", ("0", "1"))
+                disp.guard()
                 disp.press(usage, q.get("down") == "1")
                 st = disp.state()
             else:
@@ -4639,7 +4660,9 @@ def make_web_server(
             dev = link.get()
             applied = None  # the backlight the Mate applied (steps of 5)
             if path == "/api/uart":
-                uart_send(dev, body + eol)
+                disp.guard()
+                with disp.wlock:
+                    uart_send(dev, body + eol)
             else:
                 if "target" in q:
                     dev.ctrl_transfer(
@@ -4728,7 +4751,9 @@ def make_web_server(
 
     def close_all() -> None:
         link.stop_heartbeat()
-        uartlog.close()
+        with link.lock:
+            disp.stop()
+            uartlog.close()
         smp.close()
 
     srv.on_close = close_all
