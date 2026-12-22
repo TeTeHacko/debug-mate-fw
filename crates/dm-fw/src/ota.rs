@@ -105,11 +105,11 @@ pub fn begin_target(target: Target, size: u32, cut: u8) -> bool {
     let cap = SLOT.lock(|s| *s.borrow());
     STATE.lock(|o| {
         let mut o = o.borrow_mut();
+        GEN.fetch_add(1, Ordering::SeqCst);
         let ok = o.begin_target(target, size, cap);
         o.touch(now_ms());
         if ok && o.state == State::Busy {
             CUT.store(cut, Ordering::SeqCst);
-            GEN.fetch_add(1, Ordering::SeqCst);
             CMD.signal(Cmd::Begin);
         }
         ok
@@ -127,6 +127,7 @@ fn alive(g: u32) -> bool {
 fn watchdog() {
     STATE.lock(|o| {
         if o.borrow_mut().expire(now_ms()) {
+            GEN.fetch_add(1, Ordering::SeqCst);
             CMD.reset(); // a command meant for the dropped update
         }
     });
@@ -161,6 +162,7 @@ pub fn finish() -> bool {
 pub fn abort() {
     STATE.lock(|o| {
         o.borrow_mut().abort();
+        GEN.fetch_add(1, Ordering::SeqCst);
         CMD.reset();
     });
 }
@@ -220,10 +222,6 @@ pub async fn health_task() -> ! {
         }
         Timer::after(Duration::from_millis(200)).await;
     }
-}
-
-fn fail(err: ota::Error) {
-    STATE.lock(|o| o.borrow_mut().fail(err, 0));
 }
 
 /// A failure of update `g` — unless it was aborted or replaced meanwhile (an abort stays IDLE).
@@ -617,8 +615,7 @@ pub async fn rx_task(mut ep: EpOut) -> ! {
     static CHUNK_BUF: ConstStaticCell<[u8; CHUNK as usize]> =
         ConstStaticCell::new([0; CHUNK as usize]);
     let chunk = CHUNK_BUF.take();
-    let mut fill = 0usize;
-    let mut seen = GEN.load(Ordering::SeqCst);
+    let mut rx = ota::RxChunk::default();
     loop {
         let (state, want) = STATE.lock(|o| {
             let o = o.borrow();
@@ -633,42 +630,35 @@ pub async fn rx_task(mut ep: EpOut) -> ! {
         let Ok(n) = ep.read(&mut pkt).await else {
             continue; // bus reset: the host starts over
         };
-        STATE.lock(|o| {
+        let g = GEN.load(Ordering::SeqCst);
+        let got_chunk = STATE.lock(|o| {
             let mut o = o.borrow_mut();
-            if o.state == State::Ready {
-                o.touch(now_ms()); // the host is still sending
+            if GEN.load(Ordering::SeqCst) != g || o.state != State::Ready {
+                return false;
+            }
+            // Keep the generation check, chunk copy and publication in the same critical
+            // section as begin/abort, so neither the bytes nor a receive error can cross updates.
+            let want = o.expect() as usize;
+            if want == 0 {
+                return false;
+            }
+            o.touch(now_ms());
+            match rx.push(g, want, &pkt[..n], chunk) {
+                Ok(Some(len)) => {
+                    let slot = ((o.received / CHUNK) % ota::BUFFERS) as usize;
+                    BUFS.lock(|b| b.borrow_mut()[slot][..len].copy_from_slice(&chunk[..len]));
+                    o.received(len as u32);
+                    true
+                }
+                Ok(None) => false,
+                Err(err) => {
+                    o.fail(err, 0);
+                    false
+                }
             }
         });
-        let g = GEN.load(Ordering::SeqCst);
-        if g != seen {
-            seen = g; // a new update: what was collected belongs to the old one
-            fill = 0;
+        if got_chunk {
+            GOT.signal(());
         }
-        // re-read: a begin / abort may have come while waiting for the packet
-        let (state, want, received) = STATE.lock(|o| {
-            let o = o.borrow();
-            (o.state, o.expect() as usize, o.received)
-        });
-        if state != State::Ready {
-            continue;
-        }
-        if fill + n > want {
-            fail(ota::Error::Data); // more than announced
-            fill = 0;
-            continue;
-        }
-        chunk[fill..fill + n].copy_from_slice(&pkt[..n]);
-        fill += n;
-        if fill < want {
-            continue;
-        }
-        let len = want as u32;
-        BUFS.lock(|b| {
-            b.borrow_mut()[((received / CHUNK) % ota::BUFFERS) as usize][..fill]
-                .copy_from_slice(&chunk[..fill]);
-        });
-        STATE.lock(|o| o.borrow_mut().received(len));
-        fill = 0;
-        GOT.signal(());
     }
 }

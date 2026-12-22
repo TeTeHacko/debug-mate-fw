@@ -676,7 +676,8 @@ impl Handler for Remote {
                 true
             }
             req::SET_TARGET => {
-                bridge::set_grove(r.value != 0);
+                let (_, mode, io, role) = port::get();
+                port::set(r.value != 0, mode, io, role);
                 true
             }
             req::SET_BAUD => match dm_core::remote::baud(r.value, r.index) {

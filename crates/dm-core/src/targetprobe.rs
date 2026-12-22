@@ -86,13 +86,14 @@ async fn scan<M: Memory>(
         if m.host_waiting() {
             return true;
         }
-        if !m.read_block(addr, &mut words) {
+        let n = ((end - addr) as usize / 4).min(words.len());
+        if n == 0 || !m.read_block(addr, &mut words[..n]) {
             break;
         }
-        for (b, w) in bytes.chunks_exact_mut(4).zip(words) {
+        for (b, w) in bytes[..4 * n].chunks_exact_mut(4).zip(words) {
             b.copy_from_slice(&w.to_le_bytes());
         }
-        vs.feed(&bytes);
+        vs.feed(&bytes[..4 * n]);
         addr = addr.saturating_add(bytes.len() as u32);
     }
     false
@@ -122,7 +123,7 @@ pub async fn identify<M: Memory>(m: &mut M, idcode: u32, mem_ok: bool) -> Probe 
     };
     r.chip = name;
     r.deviceid = deviceid;
-    let flash_bytes = flash_kb.saturating_mul(1024);
+    let flash_bytes = flash_kb * 1024;
 
     // The bootloader first (its region is small), then the firmware in the application flash;
     // each scan stops at the first version found or when the host wants the DAP.

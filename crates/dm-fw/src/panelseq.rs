@@ -4,8 +4,8 @@
 //! The sequence renders into a palette-indexed frame (PSRAM, taken once and kept), compares it
 //! with the one shown and only the changed rectangles go to the panel, in wire order, straight
 //! from the [`Frame`] (whose other rows are left alone: the UI sends its whole picture again when
-//! the sequence ends). The wheel's detents and the click are its input; a long press opens its
-//! pause overlay (Resume / Quit).
+//! the sequence ends). The wheel's detents and the click are its input; a long press goes back
+//! from the menu or opens the pause overlay (Resume / Quit) during playback.
 
 use dm_core::ui::Ev;
 use dm_panel_patterns::{Canvas, Input, PALETTE_ENTRIES, PIXELS, Panel, palette_rgb};
@@ -80,13 +80,13 @@ impl Seq {
         self.panel.finish();
     }
 
-    /// A wheel detent, the click, or the long press (the pause overlay).
+    /// A wheel detent, a click, or a long press.
     pub fn event(&mut self, ev: Ev) {
         match ev {
             Ev::Cw => self.panel.input(Input::WheelRight),
             Ev::Ccw => self.panel.input(Input::WheelLeft),
             Ev::Click => self.panel.input(Input::ShortPress),
-            Ev::Long => self.panel.pause(),
+            Ev::Long => self.panel.back(),
         }
     }
 

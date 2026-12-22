@@ -204,6 +204,15 @@ impl Panel {
         self.corner_radius = radius.max(0);
     }
 
+    /// Goes back from the menu or pauses the running sequence.
+    pub fn back(&mut self) {
+        if self.active.is_some() {
+            self.pause();
+        } else {
+            self.finish();
+        }
+    }
+
     /// Opens the pause overlay (the host's long press): time stops, the wheel picks Resume or
     /// Quit and a short press confirms; Quit finishes the sequence ([`Panel::done`]). A second
     /// call while paused resumes.
@@ -513,11 +522,18 @@ mod tests {
     }
 
     #[test]
+    fn back_exits_the_menu() {
+        let mut p = Panel::new(7);
+        p.back();
+        assert!(p.done());
+    }
+
+    #[test]
     fn pause_stops_time_and_offers_resume_or_quit() {
         let mut p = Panel::new(7);
         p.input(Input::ShortPress);
         assert_eq!(p.active(), Some(PatternId::Blocks));
-        p.pause();
+        p.back();
         assert!(p.paused());
         for _ in 0..100 {
             p.input(Input::Tick(500));

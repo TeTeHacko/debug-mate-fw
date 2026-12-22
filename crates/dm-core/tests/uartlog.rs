@@ -175,3 +175,18 @@ fn autobaud() {
         "out of range"
     );
 }
+
+#[test]
+fn target_scan_reads_the_newest_line_as_soon_as_it_closes() {
+    let mut slots = [Line::EMPTY; 3];
+    let mut sb = Scrollback::new(&mut slots);
+    sb.feed(b"FW-ID: test", 0);
+    assert!(sb.next_complete(-1, 2000).is_none());
+    sb.feed(b" v1\n", 1);
+    let (line, seq) = sb.next_complete(-1, 2000).unwrap();
+    assert_eq!((line.text(), seq), (&b"FW-ID: test v1"[..], 0));
+    sb.feed(b"one\ntwo\nthree\npartial", 2);
+    assert_eq!(sb.next_complete(0, 2000).unwrap().1, 2);
+    assert_eq!(sb.next_complete(0, 1).unwrap().1, 3);
+    assert!(sb.next_complete(3, 2000).is_none());
+}

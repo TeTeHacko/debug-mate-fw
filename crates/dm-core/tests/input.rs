@@ -1,5 +1,8 @@
 //! Port of `test_button()` / `test_encoder()` in `tests/native/test_ui.cpp`.
-use dm_core::input::{BTN_CAL, BtnAction, Button, Cadence, Encoder, map_steps};
+use dm_core::input::{
+    BTN_CAL, BTN_DEBOUNCE_MS, BTN_FOLLOW_MS, BTN_LONG_MS, BtnAction, Button, Cadence, Encoder,
+    HeldLong, map_steps,
+};
 
 /// Simulates holding the button, sampling every 5 ms.
 #[derive(Default)]
@@ -255,9 +258,45 @@ fn cadence_matches_at_any_speed() {
 }
 
 #[test]
+fn cadence_accepts_independent_timing_variation() {
+    let nominal = [720, 800, 720, 800, 200, 180, 200, 180, 200, 180, 200];
+    // Test both ends of each interval independently through the button debouncer.
+    for mask in 0..1 << nominal.len() {
+        let mut steps = [(false, 0); 12];
+        for (i, &ms) in nominal.iter().enumerate() {
+            let percent = if mask & (1 << i) == 0 { 70 } else { 130 };
+            steps[i] = (i % 2 == 0, ms * percent / 100);
+        }
+        steps[nominal.len()] = (false, BTN_DEBOUNCE_MS + 1);
+        assert_eq!(feed(&steps), 1, "timing variant {mask:#x}");
+    }
+}
+
+#[test]
+fn cadence_rejects_regular_presses_even_with_separated_groups() {
+    // Even the longest ordinary presses followed by the shortest ones in the same ±30% range
+    // must not match, including when navigation leaves gaps between groups.
+    let steps = [
+        (true, 260),
+        (false, 800),
+        (true, 260),
+        (false, 800),
+        (true, 140),
+        (false, 180),
+        (true, 140),
+        (false, 180),
+        (true, 140),
+        (false, 180),
+        (true, 140),
+        (false, 51),
+    ];
+    assert_eq!(feed(&steps), 0);
+}
+
+#[test]
 fn cadence_long_parts_may_be_long_presses() {
     // at 400 ms per short press the long ones (1200 ms) pass the long press threshold
-    assert!(u32::from(BTN_CAL[1]) > 3 * 400 && 3 * 400 > dm_core::input::BTN_LONG_MS);
+    assert!(u32::from(BTN_CAL[1]) > 3 * 400 && 3 * 400 > BTN_LONG_MS);
     assert!(u32::from(BTN_CAL[0]) <= dm_core::input::BTN_DEBOUNCE_MS);
     assert_eq!(feed(&rhythm(400, 10, 3)), 1);
 }
@@ -341,30 +380,68 @@ fn cadence_match_release_is_also_a_short_press() {
 }
 
 #[test]
+fn held_long_exits_while_still_pressed_after_the_timing_window() {
+    let mut button = Button::new();
+    let mut held_long = HeldLong::new();
+    let last = u32::from(BTN_CAL[1]);
+    // Include a clock wrap, and leave the button down after the event.
+    for elapsed in 0..last + 100 {
+        let now = (u32::MAX - 700).wrapping_add(elapsed);
+        let action = button.update(true, now);
+        assert_eq!(
+            held_long.filter(&button, action, now),
+            if elapsed == last + 1 {
+                BtnAction::Long
+            } else {
+                BtnAction::None
+            },
+            "elapsed {elapsed}"
+        );
+    }
+}
+
+#[test]
 fn held_long_waits_for_a_possible_next_press() {
-    use dm_core::input::{BTN_FOLLOW_MS, HeldLong};
-    let mut h = HeldLong::new();
-    assert!(!h.poll(false, 0, 10_000), "nothing held back");
-    // a long press, released, nothing follows: it counts once the wait is over, once
-    h.hold(5);
-    assert!(h.pending());
-    assert!(!h.poll(true, 5, 0), "not while held");
-    assert!(
-        !h.poll(false, 5, BTN_FOLLOW_MS - 1),
-        "not before the wait is over"
-    );
-    assert!(h.poll(false, 5, BTN_FOLLOW_MS));
-    assert!(
-        !h.pending() && !h.poll(false, 5, BTN_FOLLOW_MS + 100),
-        "only once"
-    );
-    // another press begins in time: the long press was part of a timing check, dropped
-    h.hold(7);
-    assert!(!h.poll(false, 7, 300));
-    assert!(!h.poll(true, 8, 0));
-    assert!(!h.pending() && !h.poll(false, 8, 10_000), "dropped");
-    // cleared explicitly (the timing matched)
-    h.hold(9);
-    h.clear();
-    assert!(!h.poll(false, 9, 10_000));
+    let last = u32::from(BTN_CAL[1]);
+    let deadline = last + BTN_DEBOUNCE_MS + BTN_FOLLOW_MS;
+    for next_press in [false, true] {
+        let mut button = Button::new();
+        let mut held_long = HeldLong::new();
+        for now in 0..deadline + 100 {
+            // Release at the last valid moment. A following press can still be debouncing
+            // just before the deadline.
+            let pressed = now < last || (next_press && now >= deadline - 1);
+            let action = button.update(pressed, now);
+            assert_eq!(
+                held_long.filter(&button, action, now),
+                if !next_press && now == deadline {
+                    BtnAction::Long
+                } else {
+                    BtnAction::None
+                },
+                "sample {now}, following press: {next_press}"
+            );
+        }
+    }
+}
+
+#[test]
+fn multistep_input_keeps_long_presses_in_the_timing_check() {
+    let mut button = Button::new();
+    let mut held_long = HeldLong::new();
+    let mut cadence = Cadence::new();
+    let mut now = 0;
+    let mut matches = 0;
+    for (pressed, ms) in rhythm(400, 0, 3) {
+        for _ in 0..ms {
+            let was_held = button.held();
+            let action = button.update(pressed, now);
+            assert_ne!(held_long.filter(&button, action, now), BtnAction::Long);
+            if button.held() != was_held && cadence.edge(button.held(), now, &BTN_CAL) {
+                matches += 1;
+            }
+            now += 1;
+        }
+    }
+    assert_eq!(matches, 1);
 }

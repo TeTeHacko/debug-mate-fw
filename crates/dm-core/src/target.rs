@@ -154,7 +154,7 @@ pub fn nrf52_name(
     ram_kb: u32,
     flash_kb: u32,
 ) -> Option<FixedStr<63>> {
-    if part >> 8 != 0x528 {
+    if part >> 8 != 0x528 || !matches!(flash_kb, 192 | 256 | 512 | 1024) {
         return None;
     }
     // VARIANT holds 4 ASCII characters, e.g. 0x41414430 = "AAD0"; the package code (QI, CK, …)

@@ -58,7 +58,6 @@ sources. It is a pre-release: `dmctl update` keeps installing C. The same `boota
    backups and take the Mate lease. Install the local Mate app (`target/dm-fw.bin`) over OTA
    and the local Rust console over SWD (`run.sh --hex <file>`). Save a passing smoke log
    with `identify,uart,uartrx,uartecho,fastbaud,stream,screen,display` in `bench_test.py --only`.
-   Check that the console's `panel` command opens the pattern menu on the Mate at 1 Mbaud.
 3. Run `tools/release.py <tag> -F notes.md --bench bench.log --dry-run` from the clean `rust`
    worktree. Repeat without `--dry-run` to push the tag and start `release-rust.yml`. If the
    tag run fails, record the run and fix the cause through review before retrying.
@@ -81,5 +80,4 @@ in the filenames and SWD command:
 - XIAO nRF52840 console: double-tap RESET and copy `xiao-console-rs-<tag>.uf2` to
   the UF2 drive (`XIAO-SENSE` or `XIAO-BOOT`), or run `tools/xiao-console/run.sh --release <tag>` over SWD with the target's
   `TARGET_DEVICEID` and a backup. Use `--hex` with a local copy of the HEX asset.
-- The console starts at 115200 after a reset. Use `help` to list the commands and `panel`
-  for the pattern menu. Set both ends to 1000000 Bd when switching the console to 1 Mbaud.
+- The console starts at 115200 after a reset. Use `help` to list the commands. Set both ends to 1000000 Bd when switching the console to 1 Mbaud.

@@ -419,8 +419,6 @@ struct Runner {
     seq_bufs: Option<crate::panelseq::Buffers>,
     /// When its next frame is due.
     seq_frame_at: Instant,
-    /// A long press held back while another press may follow.
-    held_long: dm_core::input::HeldLong,
 }
 
 /// The logic view's state between ticks (C `update_logic`'s statics).
@@ -446,8 +444,9 @@ const LA_AUTO_MS: u64 = 20;
 const LA_HOLD_MS: u64 = 1000;
 
 impl Runner {
-    /// Publishes the applied UI state for `GET_VIEW`.
+    /// Publishes the applied UI state for `GET_VIEW` and the input task.
     fn publish_view(&self) {
+        input::listen(self.cadence_screen());
         VIEW_INFO.lock(|c| c.set(self.ui.view_info()));
     }
 
@@ -526,7 +525,6 @@ impl Runner {
 
     /// Starts a panel sequence in place of the pages (its frames from PSRAM, once).
     fn start_seq(&mut self) {
-        self.held_long.clear();
         input::listen(false);
         input::clear_events();
         let Some(bufs) = self.seq_bufs.take().or_else(crate::panelseq::Buffers::take) else {
@@ -1162,7 +1160,6 @@ pub async fn task(
         seq: None,
         seq_bufs: None,
         seq_frame_at: Instant::from_ticks(0),
-        held_long: dm_core::input::HeldLong::new(),
         logic: Logic {
             armed_ms: None,
             shown_zoom: -1,
@@ -1203,7 +1200,6 @@ pub async fn task(
             r.run_seq().await;
             continue;
         }
-        input::listen(r.cadence_screen());
         let live = r.ui.page == Page::Port && r.ui.port_live;
         // the logic analyzer's live view polls its captures; the display view draws when a
         // frame comes (`dispview::NEW_FRAME`; one that came during the last draw wakes the next
@@ -1228,26 +1224,12 @@ pub async fn task(
         .await
         {
             r.model.splash = None;
-            if ev == Ev::Long && r.cadence_screen() {
-                // held back until it is clear no further press follows
-                r.held_long.hold(input::press_state().1);
-            } else if !r.calibration(ev) {
+            if !r.calibration(ev) {
                 let act = r.ui.handle(ev);
                 r.apply(act);
                 Runner::act_async(act).await;
             }
             r.publish_view();
-        }
-        if r.held_long.pending() {
-            let (held, presses, released) = input::press_state();
-            if !r.cadence_screen() {
-                r.held_long.clear();
-            } else if r.held_long.poll(held, presses, released) {
-                let act = r.ui.handle(Ev::Long);
-                r.apply(act);
-                Runner::act_async(act).await;
-                r.publish_view();
-            }
         }
         if input::take_match() && r.cadence_screen() {
             r.start_seq();

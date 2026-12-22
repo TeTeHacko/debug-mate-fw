@@ -445,6 +445,15 @@ pub fn log_line(back: u32, out: &mut [u8]) -> Option<usize> {
     })
 }
 
+/// The next complete line for target identification, copied under the scrollback lock.
+pub fn next_log_line(last: i64) -> Option<(Line, u32)> {
+    LOG.lock(|l| {
+        let l = l.borrow();
+        let (line, seq) = l.scrollback.as_ref()?.next_complete(last, 2000)?;
+        Some((*line, seq))
+    })
+}
+
 /// The pins and peripherals the bridge owns.
 pub struct Hw {
     /// UART1.

@@ -243,3 +243,13 @@ fn wire_values() {
         [0, 1, 2, 3, 4, 5, 6, 7]
     );
 }
+
+#[test]
+fn replacing_an_update_discards_its_partial_chunk() {
+    let mut rx = dm_core::ota::RxChunk::default();
+    let mut chunk = [0; CHUNK as usize];
+    assert_eq!(rx.push(1, 128, &[1; 64], &mut chunk), Ok(None));
+    assert_eq!(rx.push(2, 8, &[2; 8], &mut chunk), Ok(Some(8)));
+    assert_eq!(&chunk[..8], &[2; 8]);
+    assert_eq!(rx.push(2, 8, &[3; 9], &mut chunk), Err(Error::Data));
+}

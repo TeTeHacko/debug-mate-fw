@@ -235,29 +235,15 @@ fn state() -> State {
 
 /// New complete UART lines since the last call → [`uart_line`].
 fn scan_uart(last: &mut i64) {
-    let mut b = [0u8; 10 + dm_core::uartlog::LINE_MAX];
-    let seq_of = |b: &[u8]| i64::from(u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
-    // Every complete line since the last call, oldest first: a board's FW-ID can be followed
-    // within one tick by dozens of sniffed I2C lines (it scans its bus at boot), so taking only
-    // the newest few would skip it. Lines that arrive meanwhile shift `back`: seen next time.
-    let mut n = 0u32;
-    while n < 2000 && bridge::log_line(n + 1, &mut b).is_some() && seq_of(&b) > *last {
-        n += 1;
-    }
-    for back in (1..=n).rev() {
-        let Some(len) = bridge::log_line(back, &mut b) else {
-            continue;
+    for _ in 0..2000 {
+        let Some((line, seq)) = bridge::next_log_line(*last) else {
+            break;
         };
-        let seq = seq_of(&b);
-        if seq <= *last {
-            continue;
-        }
-        *last = seq;
-        let text = &b[10..len];
+        *last = i64::from(seq);
         STATE.lock(|s| {
             let mut s = s.borrow_mut();
             let mut u = s.info.uart;
-            if uart_line(text, &mut u) {
+            if uart_line(line.text(), &mut u) {
                 s.info.uart = u;
             }
         });

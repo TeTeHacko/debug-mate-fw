@@ -148,6 +148,22 @@ impl<'a> Scrollback<'a> {
         let idx = (self.newest + self.cap() - back) % self.cap();
         Some((&self.slots[idx as usize], self.seq.wrapping_sub(back)))
     }
+    /// Oldest complete line after the cursor, within the newest `limit` complete lines.
+    /// The cursor starts at -1, before sequence zero.
+    #[must_use]
+    pub fn next_complete(&self, last: i64, limit: u32) -> Option<(&Line, u32)> {
+        let open = u32::from(self.open);
+        let count = (self.count - open).min(limit);
+        if count == 0 {
+            return None;
+        }
+        let newest = i64::from(self.seq.wrapping_sub(open));
+        let next = (last + 1).max(newest - i64::from(count) + 1);
+        if next > newest {
+            return None;
+        }
+        self.get(open + (newest - next) as u32)
+    }
 }
 
 /// Fewest usable pulses [`autobaud_from_pulses`] accepts (`DM_AUTOBAUD_MIN_EDGES`).

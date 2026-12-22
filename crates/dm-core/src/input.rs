@@ -16,7 +16,7 @@ pub const BTN_LONG_MS: u32 = 1000;
 /// timing check); 2 / 3 the window of the long-to-short press ratio and 4 / 5 the gap classes
 /// (group separator, reset), both in sixteenths of the short press; 6 / 7 the reference timing
 /// code and its group mask.
-pub const BTN_CAL: [u16; 8] = [30, 2400, 32, 112, 40, 128, 0x70, 0x03];
+pub const BTN_CAL: [u16; 8] = [30, 2400, 30, 112, 32, 128, 0x70, 0x03];
 
 /// How long the button has to stay released after a held-back long press ([`HeldLong`]) before
 /// it counts, ms: the time another press could still follow.
@@ -93,11 +93,10 @@ impl Button {
     }
 }
 
-/// A long press held back while another press may follow: it is let through once the button stayed
-/// released for [`BTN_FOLLOW_MS`], and dropped when another press begins first.
+/// A long press held back while it can still be part of a timing check.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct HeldLong {
-    /// The press count when the long press came; `None` = nothing held back.
+    /// The start time of the press being held back.
     at: Option<u32>,
 }
 
@@ -108,37 +107,37 @@ impl HeldLong {
         Self { at: None }
     }
 
-    /// A long press came during press number `presses` (a counter of press starts).
-    pub fn hold(&mut self, presses: u32) {
-        self.at = Some(presses);
-    }
-
     /// Forgets a held-back long press.
     pub fn clear(&mut self) {
         self.at = None;
     }
 
-    /// Whether a long press is held back.
-    #[must_use]
-    pub const fn pending(&self) -> bool {
-        self.at.is_some()
-    }
-
-    /// Called periodically with the button state: `presses` counts press starts, `released_ms` is
-    /// how long the button has been released (0 while held). True once: the long press counts now.
-    pub fn poll(&mut self, held: bool, presses: u32, released_ms: u32) -> bool {
+    /// Filters the sampled button's action while timing is checked. A new press cancels the
+    /// pending action. A hold beyond the longest valid press or a quiet release lets it through.
+    pub fn filter(&mut self, button: &Button, action: BtnAction, now_ms: u32) -> BtnAction {
+        if action == BtnAction::Long {
+            self.at = Some(button.pressed_at);
+        }
         let Some(at) = self.at else {
-            return false;
+            return action;
         };
-        if presses != at {
-            self.at = None; // another press began: not a standalone long press
-            return false;
+        if button.pressed_at != at {
+            self.clear();
+            return action;
         }
-        if held || released_ms < BTN_FOLLOW_MS {
-            return false;
+        // Wait for a transition that's still debouncing, so a valid release or a following
+        // press near the deadline can reach the timing check.
+        if button.raw == button.stable
+            && if button.held() {
+                now_ms.wrapping_sub(at) > u32::from(BTN_CAL[1])
+            } else {
+                now_ms.wrapping_sub(button.raw_since) >= BTN_FOLLOW_MS + BTN_DEBOUNCE_MS
+            }
+        {
+            self.clear();
+            return BtnAction::Long;
         }
-        self.at = None;
-        true
+        BtnAction::None
     }
 }
 

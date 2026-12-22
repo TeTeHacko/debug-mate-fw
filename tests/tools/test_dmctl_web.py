@@ -6,6 +6,7 @@ Run with the script's own pinned dependencies:
 
 from __future__ import annotations
 
+import concurrent.futures
 import contextlib
 import io
 import json
@@ -23,7 +24,7 @@ import urllib.request
 from pathlib import Path
 
 import usb.core
-from test_dmctl import ROOT, FakeMate, dmctl
+from test_dmctl import ROOT, FakeMate, app_image, dmctl
 
 
 class LaMate(FakeMate):
@@ -59,7 +60,11 @@ class WebBase(unittest.TestCase):
             self.connects += 1
             return self.devices.pop(0) if self.devices else FakeMate()
 
-        self.srv = dmctl.make_web_server(connect, "127.0.0.1", 0)
+        def display(link: dmctl.MateLink) -> dmctl.WebDisplay:
+            self.disp = dmctl.WebDisplay(link)
+            return self.disp
+
+        self.srv = dmctl.make_web_server(connect, "127.0.0.1", 0, display)
         self.base = f"http://127.0.0.1:{self.srv.server_address[1]}"
         threading.Thread(target=self.srv.serve_forever, daemon=True).start()
 
@@ -724,6 +729,94 @@ class Link(unittest.TestCase):
 
 
 class WebUpdateApi(WebServer):
+    def test_mutating_requests_check_lease(self) -> None:
+        from unittest import mock
+
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            mock.patch.object(dmctl, "latest_release") as latest,
+        ):
+            path = Path(tmp) / "mate.lock"
+            token = dmctl.lock_take(path, "another session")
+            self.disp.lock_path_fn = lambda: path
+            mate = LaMate()
+            self.devices.append(mate)
+            paths = (
+                "/api/set?target=xiao",
+                "/api/update",
+                "/api/la?arm=edge",
+                "/api/measure?action=reset",
+            )
+            for endpoint in paths:
+                with self.subTest(endpoint=endpoint):
+                    code, body = self.get(endpoint, b"")
+                    self.assertEqual(code, 423, body)
+                    self.assertIn(b"another session", body)
+            latest.assert_not_called()
+            self.assertEqual(self.get("/api/status")[0], 200)
+            self.assertEqual(mate.out, [])
+            self.assertEqual(mate.armed, [])
+            self.disp.lease = token
+            for endpoint in (paths[0], paths[2], paths[3]):
+                with self.subTest(endpoint=endpoint):
+                    self.assertEqual(self.get(endpoint, b"")[0], 200)
+            self.assertIn((dmctl.SET_TARGET, 0, 0), mate.out)
+            self.assertIn((dmctl.RESET_STATS, 0, 0), mate.out)
+            self.assertEqual(len(mate.armed), 1)
+
+    def test_update_lookup_leaves_status_responsive(self) -> None:
+        from unittest import mock
+
+        entered = threading.Event()
+        finish = threading.Event()
+
+        def release() -> dict:
+            entered.set()
+            if not finish.wait(5):
+                raise OSError("test timed out waiting to finish lookup")
+            return {"tag": "v9.9.9", "url": "https://example/r"}
+
+        with (
+            mock.patch.object(dmctl, "latest_release", side_effect=release),
+            concurrent.futures.ThreadPoolExecutor() as pool,
+        ):
+            update = pool.submit(self.get, "/api/update?check=1")
+            try:
+                self.assertTrue(entered.wait(2))
+                status = pool.submit(self.get, "/api/status")
+                self.assertEqual(status.result(timeout=2)[0], 200)
+            finally:
+                finish.set()
+            code, body = update.result(timeout=2)
+            self.assertEqual(code, 200)
+            self.assertEqual(json.loads(body)["latest"], "v9.9.9")
+
+    def test_update_rechecks_lease_after_downloading_image(self) -> None:
+        from unittest import mock
+
+        link = dmctl.MateLink(FakeMate)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "mate.lock"
+            update = dmctl.WebUpdate(link, lambda: dmctl.lock_guard(path, None))
+
+            def download(rel: dict) -> bytes:
+                dmctl.lock_take(path, "another session")
+                return app_image()
+
+            with (
+                mock.patch.object(
+                    dmctl, "latest_release", return_value={"tag": "v9.9.9"}
+                ),
+                mock.patch.object(dmctl, "release_image", side_effect=download),
+                mock.patch.object(dmctl, "ota_send") as send,
+            ):
+                update.start()
+                assert update.thread is not None
+                update.thread.join(2)
+                self.assertEqual(update.job["state"], "error")
+                self.assertIn("another session", update.job["message"])
+                send.assert_not_called()
+
     def test_update_info(self) -> None:
         from unittest import mock
 

@@ -261,6 +261,52 @@ class Update(unittest.TestCase):
             with self.assertRaises(dmctl.UpdateError):
                 dmctl.image_info(bad)
 
+    def test_check_local_image_is_read_only(self) -> None:
+        import zipfile
+
+        mate = FakeMate()
+        mate.serial_number = "0A1B2C3D4E5F"
+        patch = unittest.mock.patch.object
+        with tempfile.TemporaryDirectory() as tmp:
+            binary = Path(tmp) / "app.bin"
+            binary.write_bytes(app_image())
+            archive = Path(tmp) / "release.zip"
+            with zipfile.ZipFile(archive, "w") as z:
+                z.writestr("release/debug-mate-fw.bin", app_image(version="9f5c966"))
+            for source, expected in ((binary, 10), (archive, 0)):
+                with (
+                    self.subTest(source=source.name),
+                    patch(sys, "argv", ["dmctl", "update", "--check", str(source)]),
+                    patch(dmctl, "find", return_value=mate),
+                    patch(dmctl, "lock_guard") as guard,
+                    patch(dmctl, "ota_send") as send,
+                ):
+                    self.assertEqual(dmctl.main(), expected)
+                    send.assert_not_called()
+                    guard.assert_not_called()
+
+    def test_rom_writer_failure_includes_retry_hint(self) -> None:
+        for code, message in (
+            (
+                1,
+                "the ROM write failed: the Mate stays in the ROM download mode, run it again",
+            ),
+            (2, "the ROM write was refused"),
+        ):
+            with (
+                self.subTest(code=code),
+                unittest.mock.patch.object(
+                    subprocess,
+                    "run",
+                    return_value=subprocess.CompletedProcess([], code),
+                ),
+                self.assertRaises(dmctl.UpdateError) as raised,
+            ):
+                dmctl.run_rom_writer(
+                    Path("/dev/serial/by-id/fake"), None, None, False, False, None
+                )
+            self.assertEqual(str(raised.exception), message)
+
     def test_release_image_checks_sha256(self) -> None:
         import hashlib
         import io as iolib

@@ -95,6 +95,45 @@ impl Target {
     }
 }
 
+/// Partial USB chunk, scoped to a single update generation.
+#[derive(Default)]
+pub struct RxChunk {
+    generation: u32,
+    fill: usize,
+}
+
+impl RxChunk {
+    /// Append to the scratch chunk. Returns its length once ready to publish.
+    ///
+    /// # Errors
+    /// Returns `Error::Data` if the packet would exceed the expected chunk length.
+    pub fn push(
+        &mut self,
+        generation: u32,
+        want: usize,
+        packet: &[u8],
+        chunk: &mut [u8; CHUNK as usize],
+    ) -> Result<Option<usize>, Error> {
+        if self.generation != generation {
+            self.generation = generation;
+            self.fill = 0;
+        }
+        let end = self.fill + packet.len();
+        if end > want || end > chunk.len() {
+            self.fill = 0;
+            return Err(Error::Data);
+        }
+        chunk[self.fill..end].copy_from_slice(packet);
+        self.fill = end;
+        if end == want {
+            self.fill = 0;
+            Ok(Some(end))
+        } else {
+            Ok(None)
+        }
+    }
+}
+
 /// The update state (`dm_ota_t`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub struct Ota {

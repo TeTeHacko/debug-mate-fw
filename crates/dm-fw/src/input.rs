@@ -4,7 +4,7 @@
 
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
-use dm_core::input::{BTN_CAL, BtnAction, Button, Cadence, Encoder};
+use dm_core::input::{BTN_CAL, BtnAction, Button, Cadence, Encoder, HeldLong};
 use dm_core::ui::Ev;
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::channel::Channel;
@@ -80,22 +80,6 @@ pub fn listen(on: bool) {
     LISTEN.store(on, Ordering::Relaxed);
 }
 
-/// Press starts since boot (wrapping) and the time of the last release (ms, wrapping).
-static PRESSES: AtomicU32 = AtomicU32::new(0);
-static RELEASED_AT: AtomicU32 = AtomicU32::new(0);
-static HELD: AtomicBool = AtomicBool::new(false);
-
-/// The button now: held, press starts since boot, ms since the last release (0 while held).
-pub fn press_state() -> (bool, u32, u32) {
-    let held = HELD.load(Ordering::Relaxed);
-    let since = if held {
-        0
-    } else {
-        (Instant::now().as_millis() as u32).wrapping_sub(RELEASED_AT.load(Ordering::Relaxed))
-    };
-    (held, PRESSES.load(Ordering::Relaxed), since)
-}
-
 /// Whether the press timing matched since the last call.
 pub fn take_match() -> bool {
     MATCHED.swap(false, Ordering::Relaxed)
@@ -118,7 +102,8 @@ pub async fn task(hw: Hw) -> ! {
     let mut btn = Button::new();
     let mut enc = Encoder::new();
     let mut cadence = Cadence::new();
-    let mut held = false;
+    let mut held_long = HeldLong::new();
+    let mut was_listening = false;
     loop {
         let pins = u8::from(hw.a.is_high()) | (u8::from(hw.b.is_high()) << 1);
         let raw = enc.feed(pins);
@@ -142,37 +127,33 @@ pub async fn task(hw: Hw) -> ! {
             REMOTE_HELD.store(false, Ordering::Relaxed);
             remote = false;
         }
-        let action = btn.update(hw.button.is_low() || remote, now_ms);
-        let mut matched = false;
-        if btn.held() != held {
-            held = btn.held();
-            if held {
-                PRESSES.fetch_add(1, Ordering::Relaxed);
-            } else {
-                RELEASED_AT.store(now_ms, Ordering::Relaxed);
-            }
-            HELD.store(held, Ordering::Relaxed);
-            if LISTEN.load(Ordering::Relaxed) {
-                if cadence.edge(held, now_ms, &BTN_CAL) {
-                    MATCHED.store(true, Ordering::Relaxed);
-                    matched = true;
-                    crate::ui::wake();
-                }
-            } else {
-                cadence.reset();
-            }
+        let listening = LISTEN.load(Ordering::Relaxed);
+        let was_held = btn.held();
+        let mut action = btn.update(hw.button.is_low() || remote, now_ms);
+        if action == BtnAction::Long && crate::ui::local_input() {
+            action = BtnAction::None;
         }
+        if listening {
+            action = held_long.filter(&btn, action, now_ms);
+            if btn.held() != was_held && cadence.edge(btn.held(), now_ms, &BTN_CAL) {
+                held_long.clear();
+                MATCHED.store(true, Ordering::Relaxed);
+                crate::ui::wake();
+                action = BtnAction::None;
+            }
+        } else if was_listening {
+            cadence.reset();
+            held_long.clear();
+        }
+        was_listening = listening;
         match action {
             BtnAction::Short => {
-                // the release that completed the check is not a click of its own
-                if !matched && !crate::ui::local_input() {
+                if !crate::ui::local_input() {
                     let _ = EVENTS.try_send(Ev::Click);
                 }
             }
             BtnAction::Long => {
-                if !crate::ui::local_input() {
-                    let _ = EVENTS.try_send(Ev::Long);
-                }
+                let _ = EVENTS.try_send(Ev::Long);
             }
             BtnAction::None => {}
         }

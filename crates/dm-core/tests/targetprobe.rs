@@ -212,3 +212,24 @@ fn pins_text_has_the_age_line() {
     assert_eq!(&out[head..n], &want[..m]);
     assert_eq!(n, head + m);
 }
+
+#[test]
+fn invalid_flash_size_skips_the_flash_scan() {
+    for size in [0, 1025, u32::MAX] {
+        let mut m = Fake::nrf52840();
+        m.words.insert(0x1000_0110, size);
+        let p = block_on(identify(&mut m, 1, true));
+        assert_eq!(p.chip, "Cortex-M4");
+        assert!(m.block_calls.is_empty());
+    }
+}
+
+#[test]
+fn final_block_stays_inside_flash() {
+    let mut m = Fake::nrf52840();
+    m.words.insert(0x0, 0x2004_0000); // skip the application
+    block_on(identify(&mut m, 1, true));
+    let (addr, words) = m.block_calls.last().copied().unwrap();
+    assert_eq!(addr + 4 * words as u32, 0x10_0000);
+    assert!(words < 15);
+}
