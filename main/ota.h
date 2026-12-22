@@ -24,3 +24,6 @@ bool ota_begin_target(dm_ota_target_t target, uint32_t size, uint32_t cut_at);
 void ota_rx(const uint8_t *d, uint32_t n); /* a packet from the stream interface's bulk OUT endpoint */
 bool ota_finish(void);
 void ota_abort(void);
+
+/* Reserve a ROM reset before queuing it, mutually exclusive with boot area commit. */
+bool ota_claim_rom_reboot(void);

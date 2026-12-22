@@ -230,8 +230,36 @@ static void test_sensors()
           "hints");
 }
 
+static uint8_t bmp_id_d0, bmp_id_00, bmp_first_cal_byte;
+
+static bool bmp_read(uint8_t, uint8_t reg, uint8_t *out, size_t n)
+{
+    memset(out, 0, n);
+    *out = reg == 0xD0 ? bmp_id_d0 : reg == 0x00 ? bmp_id_00 : bmp_first_cal_byte;
+    return true;
+}
+
+static void test_bmp_identify()
+{
+    uint8_t nvm[24];
+    bool has_cal;
+    bmp_id_d0 = 0;
+    bmp_id_00 = 0x60;
+    bmp_first_cal_byte = 0x50;
+    CHECK(dm_bmp_identify(bmp_read, 0x77, nvm, &has_cal) == DM_BMP390 && has_cal && nvm[0] == 0x50,
+          "BMP390 identification survives calibration read");
+    bmp_id_00 = 0x50;
+    bmp_first_cal_byte = 0x60;
+    CHECK(dm_bmp_identify(bmp_read, 0x77, nvm, &has_cal) == DM_BMP388 && has_cal,
+          "BMP388 identification survives calibration read");
+    bmp_id_d0 = 0x58;
+    CHECK(dm_bmp_identify(bmp_read, 0x77, nvm, &has_cal) == DM_BMP280 && has_cal,
+          "BMP280 identified by its own ID register");
+}
+
 int main()
 {
+    test_bmp_identify();
     test_bus();
     test_sensors();
     return check_summary();

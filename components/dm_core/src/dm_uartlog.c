@@ -72,6 +72,25 @@ const dm_sb_line_t *dm_sb_get(const dm_sb_t *sb, uint32_t back, uint32_t *seq)
     return &sb->slots[(sb->newest + sb->cap - back) % sb->cap];
 }
 
+const dm_sb_line_t *dm_sb_next_complete(const dm_sb_t *sb, int64_t last, uint32_t limit, uint32_t *seq)
+{
+    uint32_t open = sb->open;
+    uint32_t count = sb->count - open;
+    if (count > limit) {
+        count = limit;
+    }
+    if (!count) {
+        return NULL;
+    }
+    int64_t newest = (uint32_t)(sb->seq - open);
+    int64_t oldest = newest - count + 1;
+    if (last >= newest) {
+        return NULL;
+    }
+    int64_t next = last + 1 < oldest ? oldest : last + 1;
+    return dm_sb_get(sb, open + (uint32_t)(newest - next), seq);
+}
+
 /* Pulses within [u, 1.3 u): a real bit time shows up repeatedly, a glitch does not. */
 static size_t count_near(const uint32_t *t, size_t n, uint32_t u)
 {

@@ -24,7 +24,8 @@ static dm_disp_rx_t *s_rx;
 static dm_disp_screen_t s_scr;
 static SemaphoreHandle_t s_lock; /* `shown` / `shown_pal`: the UI scales them, the bridge copies into them */
 static atomic_bool s_active;
-static volatile bool s_new, s_reset;
+static bool s_new; /* under s_lock */
+static volatile bool s_reset;
 static StaticSemaphore_t s_key_lock_mem;
 static SemaphoreHandle_t s_key_lock;
 static StreamBufferHandle_t s_q; /* the bridge task only copies into it: reading the UART never waits */
@@ -106,9 +107,19 @@ static void decode(const uint8_t *data, size_t n)
 {
     bool may = xSemaphoreTake(s_lock, 0) == pdTRUE; /* the UI may be scaling `shown`: copy later */
     for (size_t i = 0; i < n; i++) {
-        if (dm_disp_rx_byte(s_rx, data[i]) == DM_DISP_RX_PACKET &&
-            dm_disp_screen_apply(&s_scr, s_rx->type, s_rx->payload, s_rx->payload_len, may) && may) {
+        if (dm_disp_rx_byte(s_rx, data[i]) != DM_DISP_RX_PACKET) {
+            continue;
+        }
+        /* HELLO changes the dimensions and can invalidate the displayed frame. */
+        bool hello_lock = !may && s_rx->type == DM_DISP_HELLO;
+        if (hello_lock) {
+            xSemaphoreTake(s_lock, portMAX_DELAY);
+        }
+        if (dm_disp_screen_apply(&s_scr, s_rx->type, s_rx->payload, s_rx->payload_len, may) && may) {
             s_new = true;
+        }
+        if (hello_lock) {
+            xSemaphoreGive(s_lock);
         }
     }
     if (may) {
@@ -166,10 +177,14 @@ static void decode_task(void *arg)
 
 bool dispview_render(uint16_t *dst, int dst_w, int dst_h, int corner_r)
 {
-    if (!s_new || !s_rx) {
+    if (!s_rx) {
         return false;
     }
     xSemaphoreTake(s_lock, portMAX_DELAY);
+    if (!s_new || !s_scr.have) {
+        xSemaphoreGive(s_lock);
+        return false;
+    }
     s_new = false;
     int ow, oh;
     dm_disp_fit_rounded(s_scr.w, s_scr.h, s_scr.aspect_w, s_scr.aspect_h, dst_w, dst_h, corner_r, &ow, &oh);

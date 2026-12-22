@@ -75,6 +75,10 @@ typedef struct {
 
 #define DM_OTA_BUFFERS 2 /* chunks received but not written yet, at most */
 
+/* Boot-area commit and host-requested ROM reset are mutually exclusive. The caller serializes claims. */
+typedef enum { DM_OTA_BOOT_IDLE, DM_OTA_BOOT_COMMIT, DM_OTA_BOOT_ROM } dm_ota_boot_t;
+bool dm_ota_boot_claim(dm_ota_boot_t *gate, dm_ota_boot_t operation);
+
 void dm_ota_init(dm_ota_t *o);
 
 /* A new update of `size` bytes into a slot of `cap` bytes. Always accepted: an update in progress

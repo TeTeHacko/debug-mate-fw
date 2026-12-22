@@ -71,6 +71,9 @@ enum {
     DM_REQ_CLIENT = 0x32,      /* OUT, no data: client hello / heartbeat; wValue = dm_client_kind_t (0 = clear), wIndex low byte = the client's hello version (DM_CLIENT_VERSION), high byte = flags (0). Shown on the menu's PC status line until DM_CLIENT_TIMEOUT_MS without a heartbeat (dm_client.h). An older firmware STALLs 0x32: the client ignores it and stops sending */
 };
 
+/* USB vendor request direction for the operation (OTA has IN and OUT subcommands). */
+bool dm_remote_direction_ok(uint8_t request, uint16_t value, bool in);
+
 /* DM_REQ_CLIENT's wValue: who talks to the Mate. Informational only (any host can claim any kind). A
  * kind the firmware does not know is shown as no client. */
 typedef enum {

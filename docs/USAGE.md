@@ -476,9 +476,7 @@ TARGET_DEVICEID="<word0> <word1>" tools/xiao-console/run.sh --release v0.6.0-rus
 The script downloads and checks the HEX against the release's `SHA256SUMS`. For a local copy
 of that asset, use `run.sh --hex /path/to/xiao-console-rs-v0.6.0-rust.5.hex` with the same
 DEVICEID. With the console running, select `dmctl target xiao` and `dmctl baud 115200`.
-Send `help` for the console commands. On v0.6.0-rust.5, you can also enter `panel` directly.
-It opens the pattern menu in the Mate's
-Display view (`dmctl view display`). To switch to 1 Mbaud, issue `baud 1000000` on the XIAO
+Send `help` for the console commands. To switch to 1 Mbaud, issue `baud 1000000` on the XIAO
 console, set `dmctl baud 1000000` on the Mate, then press Enter in the console.
 The XIAO starts at 115200 after its reset. Set the Mate back to `dmctl baud 115200`
 to reconnect if it was still at 1 Mbaud.

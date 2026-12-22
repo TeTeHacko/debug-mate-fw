@@ -49,6 +49,14 @@ static void test_crc()
 {
     const char *s = "123456789";
     CHECK(dm_disp_crc16((const uint8_t *)s, 9, 0xFFFF) == 0x29B1, "check value");
+    for (unsigned i = 0; i < 256; ++i) {
+        uint8_t input = (uint8_t)i;
+        uint16_t bitwise = (uint16_t)(i << 8);
+        for (int bit = 0; bit < 8; ++bit) {
+            bitwise = (uint16_t)((bitwise << 1) ^ ((bitwise & 0x8000) ? 0x1021 : 0));
+        }
+        CHECK(dm_disp_crc16(&input, 1, 0) == bitwise, "CRC table entry %u", i);
+    }
 }
 
 static void test_vectors()

@@ -2,6 +2,15 @@
 
 #include <string.h>
 
+bool dm_ota_boot_claim(dm_ota_boot_t *gate, dm_ota_boot_t operation)
+{
+    if (*gate != DM_OTA_BOOT_IDLE) {
+        return false;
+    }
+    *gate = operation;
+    return true;
+}
+
 void dm_ota_init(dm_ota_t *o)
 {
     memset(o, 0, sizeof *o);

@@ -261,12 +261,14 @@ RESET_REASONS = {  # esp_reset_reason_t
     6: "task watchdog",
     7: "other watchdog",
     9: "brownout",
-    12: "USB",
+    11: "USB",
+    12: "USB",  # keep the historical display label for this code
     100: "USB stall",  # DM_RESET_USB_STALL: the firmware's USB stall watch, not an esp_reset_reason_t
 }
 RESET_WHY = {  # what each reason means on the Mate
     1: "plugged in",
     3: "restarted on purpose: an update, the ROM bootloader (1200 Bd touch) or a crash test",
+    11: "reset through USB",
     12: "reset through USB",
     100: "the Mate restarted itself: a host gave a control transfer up halfway, which leaves the USB "
     "deaf until a replug",
@@ -1682,6 +1684,9 @@ def update(dev: usb.core.Device, args: argparse.Namespace) -> int:
         project, version = image_info(img)
         if project != PROJECT:
             raise UpdateError(f"{label}: an image of {project!r}, not {PROJECT}")
+        if args.check:  # an explicitly supplied image
+            print(f"Mate: {current}  {label}: {version}")
+            return 10 if is_newer(version, current) else 0
         print(f"updating {current} → {version} ({len(img) // 1024} KB) …")
         t0 = time.monotonic()
 
@@ -1948,17 +1953,12 @@ def run_rom_writer(
         if backup:
             cmd += ["--backup", str(backup)]
         r = subprocess.run(cmd, check=False)
-    if r.returncode:
+    if r.returncode == 1:
         raise UpdateError(
-            "the ROM write failed"
-            if r.returncode == 1
-            else "the ROM write was refused"
-            + (
-                ": the Mate stays in the ROM download mode, run it again"
-                if r.returncode == 1
-                else ""
-            )
+            "the ROM write failed: the Mate stays in the ROM download mode, run it again"
         )
+    if r.returncode:
+        raise UpdateError("the ROM write was refused")
 
 
 def boot_backup_path(serial: str) -> Path:
@@ -3678,25 +3678,28 @@ class WebUpdate:
     """The Web UI's firmware update: the latest release (asked at most once an hour) and an
     update running in a thread, its chunks going through the link between the page's requests."""
 
-    def __init__(self, link: MateLink) -> None:
+    def __init__(self, link: MateLink, guard: Callable[[], None]) -> None:
         self.link = link
+        self.guard = guard
+        self.release_lock = threading.Lock()
         self.rel: dict | None = None
         self.rel_error = ""
         self.rel_t = -1e9
         self.job = {"state": "idle", "done": 0, "total": 0, "message": ""}
         self.thread: threading.Thread | None = None
 
-    def release(self, check: bool = False) -> dict | None:
-        if check or time.monotonic() - self.rel_t > 3600:
-            self.rel_t = time.monotonic()
-            try:
-                self.rel, self.rel_error = latest_release(), ""
-            except (OSError, ValueError, KeyError, UpdateError) as e:
-                self.rel_error = f"cannot get the latest release: {e}"
-        return self.rel
+    def release(self, check: bool = False) -> tuple[dict | None, str]:
+        with self.release_lock:
+            if check or time.monotonic() - self.rel_t > 3600:
+                try:
+                    self.rel, self.rel_error = latest_release(), ""
+                except (OSError, ValueError, KeyError, UpdateError) as e:
+                    self.rel_error = f"cannot get the latest release: {e}"
+                self.rel_t = time.monotonic()
+            return self.rel, self.rel_error
 
     def info(self, check: bool = False) -> dict:
-        rel = self.release(check)
+        rel, error = self.release(check)
         current = ""
         if self.job["state"] != "running":
             with contextlib.suppress(*LINK_ERRORS):
@@ -3710,19 +3713,28 @@ class WebUpdate:
             "latest": rel["tag"] if rel else "",
             "newer": bool(rel and current and is_newer(rel["tag"], current)),
             "url": rel["url"] if rel else "",
-            "error": self.rel_error,
+            "error": error,
             "job": dict(self.job),
         }
 
     def start(self) -> None:
-        if self.thread and self.thread.is_alive():
-            raise RuntimeError("an update is already running")
-        rel = self.release()
-        if not rel:
-            raise RuntimeError(self.rel_error or "no release")
-        self.job = {"state": "running", "done": 0, "total": 0, "message": "downloading"}
-        self.thread = threading.Thread(target=self.run, args=(rel,), daemon=True)
-        self.thread.start()
+        with self.link.lock:
+            self.guard()
+        rel, error = self.release()
+        with self.link.lock:
+            self.guard()
+            if self.thread and self.thread.is_alive():
+                raise RuntimeError("an update is already running")
+            if not rel:
+                raise RuntimeError(error or "no release")
+            self.job = {
+                "state": "running",
+                "done": 0,
+                "total": 0,
+                "message": "downloading",
+            }
+            self.thread = threading.Thread(target=self.run, args=(rel,), daemon=True)
+            self.thread.start()
 
     def run(self, rel: dict) -> None:
         job = self.job
@@ -3731,7 +3743,9 @@ class WebUpdate:
             project, version = image_info(img)
             if project != PROJECT:
                 raise UpdateError(f"the release has an image of {project!r}")
-            serial = self.link.call(lambda d: d.serial_number or "")
+            with self.link.lock:
+                self.guard()  # another session may have taken the lease during the download
+                serial = self.link.call(lambda d: d.serial_number or "")
             job["message"] = f"writing {version}"
 
             def progress(done: int, total: int) -> None:
@@ -3751,6 +3765,8 @@ class WebUpdate:
                     f"{verdict}: the Mate runs {now}, not a confirmed {version}"
                 )
             job.update(state="done", message=f"updated to {now} (confirmed)")
+        except LockHeld as e:
+            job.update(state="error", message=lock_held_message(e.args[0]))
         except Exception as e:  # noqa: BLE001 — reported to the page
             job.update(state="error", message=str(e))
 
@@ -4359,8 +4375,8 @@ def make_web_server(
     (/api/status|chart|log|screen, POST /api/set|uart) for the page's own origin only (Host and Origin checked) mapped to USB vendor requests."""
     page = Path(__file__).resolve().parent / "web/index.html"
     link = MateLink(connect, client)
-    upd = WebUpdate(link)
     disp = display(link) if display else WebDisplay(link)
+    upd = WebUpdate(link, disp.guard)
     smp = samples(link) if samples else WebSamples(link)
     if uart:
         disp.uart = uart(link)
@@ -4382,10 +4398,11 @@ def make_web_server(
             url = urllib.parse.urlsplit(self.path)
             q = dict(urllib.parse.parse_qsl(url.query))
             try:
-                # Frame polls can wait while other requests use USB or switch the CDC reader.
+                # Frame polls and release lookups can wait while other requests use USB.
                 with (
                     contextlib.nullcontext()
-                    if url.path in ("/api/display/frame", "/api/display/state")
+                    if url.path
+                    in ("/api/display/frame", "/api/display/state", "/api/update")
                     else link.lock
                 ):
                     fn(url.path, q)
@@ -4594,6 +4611,7 @@ def make_web_server(
                 arm = choice(q, "arm", LA_TRIGGERS)
                 if arm is None:
                     raise ValueError("arm is required")
+                disp.guard()
                 st = la_status(link.get(), arm, int_param(q, "ms", 0, 0, 1000))
                 self.reply(json.dumps(st).encode(), "application/json")
                 return
@@ -4602,6 +4620,7 @@ def make_web_server(
                 if action is None:
                     raise ValueError("action is required")
                 if action == "reset":
+                    disp.guard()
                     # firmware session statistics (existing RESET_STATS) + the host window
                     dev = link.get()
                     try:
@@ -4657,10 +4676,10 @@ def make_web_server(
             backlight = (
                 int_param(q, "backlight", 100, 5, 100) if "backlight" in q else None
             )
+            disp.guard()
             dev = link.get()
             applied = None  # the backlight the Mate applied (steps of 5)
             if path == "/api/uart":
-                disp.guard()
                 with disp.wlock:
                     uart_send(dev, body + eol)
             else:

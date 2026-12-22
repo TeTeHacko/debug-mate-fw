@@ -31,7 +31,8 @@ const char *dm_target_core_name(uint32_t cpuid)
 bool dm_target_nrf52_name(uint32_t part, uint32_t variant, uint32_t package, uint32_t ram_kb, uint32_t flash_kb,
                           char *out, size_t cap)
 {
-    if ((part >> 8) != 0x528 || cap == 0) {
+    if ((part >> 8) != 0x528 || cap == 0 ||
+        (flash_kb != 192 && flash_kb != 256 && flash_kb != 512 && flash_kb != 1024)) {
         return false;
     }
     /* VARIANT holds 4 ASCII characters, e.g. 0x41414430 = "AAD0"; the package code (QI, CK, …)

@@ -101,14 +101,17 @@ dm_client_kind_t remote_client(void)
 /* TinyUSB calls this for all vendor requests (weak symbol in usbd.c). */
 bool tud_vendor_control_xfer_cb(uint8_t rhport, uint8_t stage, tusb_control_request_t const *req)
 {
+    if (req->bmRequestType_bit.recipient != TUSB_REQ_RCPT_DEVICE ||
+        !dm_remote_direction_ok(req->bRequest, req->wValue, req->bmRequestType_bit.direction == TUSB_DIR_IN)) {
+        return false;
+    }
     if (stage == CONTROL_STAGE_SETUP) {
         dm_pcact_note(&s_pcact, dm_pcact_classify(req->bRequest, req->wValue),
                       (uint32_t)(esp_timer_get_time() / 1000));
     }
     if (stage == CONTROL_STAGE_DATA && req->bRequest == DM_REQ_UART_TX &&
         req->bmRequestType_bit.direction == TUSB_DIR_OUT) {
-        bridge_write(s_buf, req->wLength); /* the OUT data received into s_buf in the SETUP stage */
-        return true;
+        return bridge_write(s_buf, req->wLength);
     }
     if (stage == CONTROL_STAGE_DATA && req->bRequest == DM_REQ_EMU && req->bmRequestType_bit.direction == TUSB_DIR_OUT) {
         uint32_t t;
@@ -138,9 +141,6 @@ bool tud_vendor_control_xfer_cb(uint8_t rhport, uint8_t stage, tusb_control_requ
     }
     if (stage != CONTROL_STAGE_SETUP) {
         return true; /* DATA/ACK stage: nothing more to do */
-    }
-    if (req->bmRequestType_bit.recipient != TUSB_REQ_RCPT_DEVICE) {
-        return false;
     }
     switch (req->bRequest) {
     case DM_REQ_GET_STATUS: {
@@ -456,9 +456,6 @@ bool tud_vendor_control_xfer_cb(uint8_t rhport, uint8_t stage, tusb_control_requ
         return reply(rhport, req, v, sizeof v);
     }
     case DM_REQ_CLIENT:
-        if (req->bmRequestType_bit.direction != TUSB_DIR_OUT) {
-            return false; /* STALL */
-        }
         dm_client_hello(&s_client, req->wValue, req->wIndex, (uint32_t)(esp_timer_get_time() / 1000));
         return tud_control_status(rhport, req);
     case DM_REQ_GET_VERSION: {

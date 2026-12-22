@@ -46,7 +46,7 @@ static bool s_boot_active;
 static uint32_t s_cut_at; /* the test hook of the boot area commit (DM_REQ_OTA wValue 4, wIndex 0xC0DE) */
 /* The boot area commit runs for seconds (erasing a partition, the table): the inactivity timeout and the health
  * restart must not fire in the middle of it. */
-static volatile bool s_committing;
+static dm_ota_boot_t s_boot_gate; /* under s_mux */
 /* The commands. They are set together with the update's state in one critical section (a begin / finish
  * the task has not taken yet) and carry the update's generation: an abort or a new begin in between makes
  * them stale, and the task drops them. The task notification only wakes it up. */
@@ -105,13 +105,17 @@ static void fail(uint32_t gen, dm_ota_err_t err, esp_err_t e)
 /* Confirms the new image when it is healthy, restarts into the previous one when it is not (60 s). */
 static void check_health(bool *pending)
 {
-    if (!*pending || s_committing) {
+    if (!*pending) {
         return;
     }
     if (tud_mounted()) {
         ota_health(DM_HEALTH_USB);
     }
     taskENTER_CRITICAL(&s_mux);
+    if (s_boot_gate != DM_OTA_BOOT_IDLE) {
+        taskEXIT_CRITICAL(&s_mux);
+        return;
+    }
     dm_health_act_t act = dm_health_step(&s_h, now_ms());
     uint8_t missing = dm_health_missing(&s_h);
     if (act == DM_HEALTH_CONFIRM) {
@@ -152,7 +156,7 @@ static void ota_task(void *arg)
         /* Take what is pending, drop what an abort / new begin made stale; BEGIN and FINISH are decided
          * in one critical section with the state, so a command is never missed. */
         taskENTER_CRITICAL(&s_mux);
-        bool expired = !s_committing && dm_ota_expire(&s_o, now_ms()); /* logged below: no logging inside a critical section */
+        bool expired = s_boot_gate != DM_OTA_BOOT_COMMIT && dm_ota_expire(&s_o, now_ms()); /* logged below: no logging inside a critical section */
         uint32_t gen = s_o.gen;
         bool live = s_o.state == DM_OTA_BUSY || s_o.state == DM_OTA_READY;
         bool begin = s_begin_pending && s_begin_gen == gen && s_o.state == DM_OTA_BUSY;
@@ -233,29 +237,18 @@ static void ota_task(void *arg)
         if (finish && s_boot_active) {
             s_boot_active = false;
             uint32_t detail = 0;
-            s_committing = true;
             dm_ota_err_t r = bootarea_commit(target, size, (int)cut_at, &detail);
-            s_committing = false;
             if (r == DM_OTA_OK) {
                 ESP_LOGI(TAG, "boot area updated, rebooting");
             } else if (r == DM_OTA_E_SAME) {
                 ESP_LOGI(TAG, "boot area already up to date");
             }
-            if (r == DM_OTA_E_SAME) {
-                taskENTER_CRITICAL(&s_mux);
-                if (s_o.gen == gen) {
-                    dm_ota_fail(&s_o, DM_OTA_E_SAME, 0);
-                }
-                taskEXIT_CRITICAL(&s_mux);
-                continue;
-            }
             if (r != DM_OTA_OK) {
                 taskENTER_CRITICAL(&s_mux);
-                if (s_o.gen == gen) {
-                    dm_ota_fail(&s_o, r, detail);
-                }
+                dm_ota_fail(&s_o, r, detail);
+                s_boot_gate = DM_OTA_BOOT_IDLE;
                 taskEXIT_CRITICAL(&s_mux);
-                continue; /* E_COMMIT: stay up, the 1200 bps touch still works */
+                continue; /* ROM download remains available to recover from a failed commit. */
             }
             taskENTER_CRITICAL(&s_mux);
             dm_ota_done(&s_o);
@@ -334,8 +327,12 @@ bool ota_begin(uint32_t size)
 bool ota_begin_target(dm_ota_target_t target, uint32_t size, uint32_t cut_at)
 {
     uint32_t cap = slot_size();
-    s_fill = 0;
     taskENTER_CRITICAL(&s_mux);
+    if (s_boot_gate != DM_OTA_BOOT_IDLE) {
+        taskEXIT_CRITICAL(&s_mux);
+        return false;
+    }
+    s_fill = 0;
     bool ok = dm_ota_begin_target(&s_o, target, size, cap); /* always: a stale update is replaced */
     s_cut_at = cut_at;
     dm_ota_touch(&s_o, now_ms());
@@ -379,7 +376,10 @@ void ota_rx(const uint8_t *d, uint32_t n)
 bool ota_finish(void)
 {
     taskENTER_CRITICAL(&s_mux);
-    bool ok = dm_ota_finish_ok(&s_o);
+    bool ok = s_boot_gate == DM_OTA_BOOT_IDLE && dm_ota_finish_ok(&s_o);
+    if (ok && s_o.target != DM_OTA_T_APP) {
+        ok = dm_ota_boot_claim(&s_boot_gate, DM_OTA_BOOT_COMMIT);
+    }
     if (ok) {
         dm_ota_finishing(&s_o); /* BUSY while it verifies; the command is set in the same section */
         dm_ota_touch(&s_o, now_ms());
@@ -396,6 +396,17 @@ bool ota_finish(void)
 void ota_abort(void)
 {
     taskENTER_CRITICAL(&s_mux);
-    dm_ota_abort(&s_o);
+    if (s_boot_gate != DM_OTA_BOOT_COMMIT) {
+        dm_ota_abort(&s_o);
+    }
     taskEXIT_CRITICAL(&s_mux);
+}
+
+
+bool ota_claim_rom_reboot(void)
+{
+    taskENTER_CRITICAL(&s_mux);
+    bool ok = dm_ota_boot_claim(&s_boot_gate, DM_OTA_BOOT_ROM);
+    taskEXIT_CRITICAL(&s_mux);
+    return ok;
 }

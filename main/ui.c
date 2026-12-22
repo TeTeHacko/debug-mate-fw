@@ -162,8 +162,6 @@ static int s_corner_r = DISP_CORNER_R;
 static lv_obj_t *s_corner_mask, *s_pattern;
 static int s_pat_r, s_pat_inset; /* active calibration pattern (s_pattern != NULL) */
 static bool s_edit_pat; /* the pattern belongs to the Settings' Corner radius row: only the frame, over the page */
-#define CORNER_STEP 2
-#define CORNER_MAX 120
 static volatile int s_req_pattern_r = -1, s_req_pattern_inset, s_req_corner_r = -1;
 static volatile int s_req_view = -1, s_req_tb;
 static volatile bool s_req_shot;
@@ -242,7 +240,7 @@ void ui_request_pattern(int radius, int inset)
 
 void ui_request_corner(int radius)
 {
-    s_req_corner_r = radius;
+    s_req_corner_r = dm_ui_clamp_corner(radius);
 }
 
 int ui_get_corner_radius(void)
@@ -1510,6 +1508,7 @@ static void build_corner_mask(void)
  */
 static void show_pattern(int r, int inset)
 {
+    dm_ui_clamp_pattern(&r, &inset);
     if (s_pattern) {
         lv_obj_delete(s_pattern);
         s_pattern = NULL;
@@ -1948,10 +1947,10 @@ static bool handle_calibration(dm_ev_t ev)
     lvgl_port_lock(0);
     switch (ev) {
     case DM_EV_CW:
-        show_pattern(s_pat_r + CORNER_STEP > CORNER_MAX ? CORNER_MAX : s_pat_r + CORNER_STEP, s_pat_inset);
+        show_pattern(s_pat_r + DM_CORNER_STEP, s_pat_inset);
         break;
     case DM_EV_CCW:
-        show_pattern(s_pat_r - CORNER_STEP < CORNER_STEP ? CORNER_STEP : s_pat_r - CORNER_STEP, s_pat_inset);
+        show_pattern(s_pat_r > DM_CORNER_STEP ? s_pat_r - DM_CORNER_STEP : DM_CORNER_MIN, s_pat_inset);
         break;
     case DM_EV_CLICK:
         s_corner_r = s_ui.corner_r = (uint8_t)s_pat_r;
@@ -2266,7 +2265,7 @@ void ui_start(QueueHandle_t events)
     s_events = events;
     dm_ui_init(&s_ui);
     publish_view();
-    s_corner_r = settings_get_i32("corner_r", DISP_CORNER_R);
+    s_corner_r = dm_ui_clamp_corner(settings_get_i32("corner_r", DISP_CORNER_R));
 
     dm_settings_t st;
     settings_load(&st);

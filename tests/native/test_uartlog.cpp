@@ -143,8 +143,30 @@ static void test_autobaud()
     CHECK(dm_autobaud_snap(0) == 0 && dm_autobaud_snap(10000000) == 0, "out of range");
 }
 
+static void test_complete_cursor()
+{
+    dm_sb_line_t slots[3];
+    dm_sb_t sb;
+    dm_sb_init(&sb, slots, 3);
+    const uint8_t partial[] = "FW-ID: test";
+    dm_sb_feed(&sb, partial, sizeof partial - 1, 0);
+    uint32_t seq;
+    CHECK(!dm_sb_next_complete(&sb, -1, 2000, &seq), "open line is not scanned");
+    const uint8_t tail[] = " v1\n";
+    dm_sb_feed(&sb, tail, sizeof tail - 1, 1);
+    const auto *line = dm_sb_next_complete(&sb, -1, 2000, &seq);
+    CHECK(line && seq == 0 && std::string(line->text, line->len) == "FW-ID: test v1",
+          "completion is visible immediately");
+    const uint8_t burst[] = "one\ntwo\nthree\npartial";
+    dm_sb_feed(&sb, burst, sizeof burst - 1, 2);
+    CHECK(dm_sb_next_complete(&sb, 0, 2000, &seq) && seq == 2, "resume from oldest available");
+    CHECK(dm_sb_next_complete(&sb, 0, 1, &seq) && seq == 3, "limit counts complete lines");
+    CHECK(!dm_sb_next_complete(&sb, 3, 2000, &seq), "no repeated line");
+}
+
 int main()
 {
+    test_complete_cursor();
     test_lines();
     test_wrap_and_ring();
     test_autobaud();

@@ -9,6 +9,7 @@
 
 #include "DAP.h"
 #include "DAP_config.h"
+#include "dap_packet.h"
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
@@ -74,14 +75,14 @@ void tud_vendor_rx_cb(uint8_t idx, const uint8_t *buffer, uint32_t bufsize)
         ota_rx(buffer, bufsize); /* the stream interface's OUT endpoint carries firmware updates */
         return;
     }
-    if (idx != USB_VENDOR_DAP || bufsize == 0 || buffer == NULL) {
+    if (idx != USB_VENDOR_DAP || bufsize == 0 || bufsize > DAP_PACKET_SIZE || buffer == NULL) {
         return;
     }
     if (buffer[0] == ID_DAP_TransferAbort) {
         DAP_TransferAbort = 1U;
         return;
     }
-    dap_pkt_t p = {.len = (uint16_t)(bufsize > DAP_PACKET_SIZE ? DAP_PACKET_SIZE : bufsize)};
+    dap_pkt_t p = {.len = (uint16_t)bufsize};
     memcpy(p.data, buffer, p.len);
     if (xQueueSend(s_rx, &p, 0) != pdTRUE) {
         ESP_LOGW(TAG, "DAP queue full, packet dropped");
@@ -122,7 +123,7 @@ static void dap_task(void *arg)
             continue;
         }
         s_last_host_us = esp_timer_get_time();
-        uint32_t n = DAP_ExecuteCommand(req.data, resp) & 0xFFFFU;
+        uint32_t n = dm_dap_packet(req.data, req.len, resp);
         s_bytes += req.len + n;
         /* Previous response still on the wire → wait for its completion (tud_vendor_tx_cb wakes us).
          * Asked from the stack's own busy flag: a flag of our own stayed set when the host

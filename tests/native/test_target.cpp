@@ -225,8 +225,20 @@ static void test_pins_unreadable()
     CHECK(!dm_target_pins_unreadable(true, true, false, ""), "pins read: never");
 }
 
+static void test_flash_sizes()
+{
+    char out[64];
+    for (uint32_t kb : {192u, 256u, 512u, 1024u}) {
+        CHECK(dm_target_nrf52_name(0x52840, 0, 0, 256, kb, out, sizeof out), "valid capacity %u", kb);
+    }
+    for (uint32_t kb : {0u, 1025u, 0xFFFFFFFFu}) {
+        CHECK(!dm_target_nrf52_name(0x52840, 0, 0, 256, kb, out, sizeof out), "invalid capacity %u", kb);
+    }
+}
+
 int main()
 {
+    test_flash_sizes();
     test_pins_unreadable();
     test_rows();
     test_short();

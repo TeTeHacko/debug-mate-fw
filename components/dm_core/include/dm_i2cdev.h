@@ -20,6 +20,14 @@
 extern "C" {
 #endif
 
+typedef enum {
+    DM_BMP_UNKNOWN, DM_BMP180, DM_BMP280, DM_BME280, DM_BMP388, DM_BMP390
+} dm_bmp_model_t;
+typedef bool (*dm_i2c_reg_read_t)(uint8_t addr, uint8_t reg, uint8_t *out, size_t n);
+
+/* Identify by chip ID and read the appropriate calibration block when available. */
+dm_bmp_model_t dm_bmp_identify(dm_i2c_reg_read_t read, uint8_t addr, uint8_t nvm[24], bool *has_cal);
+
 /* Usual devices at an address ("SHT3x/SHT4x", "OLED SSD1306", …); "" when unknown. */
 const char *dm_i2c_hint(uint8_t addr);
 

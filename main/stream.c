@@ -29,9 +29,10 @@ uint8_t stream_enable(bool on)
 {
     if (on) {
         s_session++; /* the sampler restarts its packer when it sees a new session */
-        xQueueReset(s_q);
     }
     s_enabled = on;
+    xQueueReset(s_q);
+    xSemaphoreGive(s_tx_done);
     ESP_LOGI(TAG, "%s (session %u)", on ? "on" : "off", s_session);
     return s_session;
 }
@@ -41,7 +42,7 @@ uint8_t stream_session(void) { return s_session; }
 
 void stream_submit(const uint8_t frame[DM_STREAM_FRAME_SIZE])
 {
-    if (xQueueSend(s_q, frame, 0) != pdTRUE) {
+    if (s_enabled && xQueueSend(s_q, frame, 0) != pdTRUE) {
         s_dropped++;
     }
 }
@@ -62,10 +63,14 @@ static void stream_task(void *arg)
         xQueueReceive(s_q, frame, portMAX_DELAY);
         /* Previous transfer still pending (host not reading yet) → wait; checked via the stack's
          * own busy flag, so a bus reset in between cannot leave us waiting forever. */
-        while (s_enabled && tud_vendor_n_mounted(USB_VENDOR_STREAM) && tud_vendor_n_write_available(USB_VENDOR_STREAM) == 0) {
+        while (s_enabled && frame[DM_STREAM_SESSION_OFFSET] == s_session &&
+               tud_vendor_n_mounted(USB_VENDOR_STREAM) && tud_vendor_n_write_available(USB_VENDOR_STREAM) == 0) {
             xSemaphoreTake(s_tx_done, pdMS_TO_TICKS(50));
         }
-        if (!s_enabled || !tud_vendor_n_mounted(USB_VENDOR_STREAM)) {
+        if (!s_enabled || frame[DM_STREAM_SESSION_OFFSET] != s_session) {
+            continue;
+        }
+        if (!tud_vendor_n_mounted(USB_VENDOR_STREAM)) {
             s_dropped++;
             continue;
         }

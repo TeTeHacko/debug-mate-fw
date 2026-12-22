@@ -139,6 +139,27 @@ bool dm_aht20_decode(const uint8_t d[7], double *t_c, double *rh)
     return true;
 }
 
+dm_bmp_model_t dm_bmp_identify(dm_i2c_reg_read_t read, uint8_t addr, uint8_t nvm[24], bool *has_cal)
+{
+    uint8_t id;
+    *has_cal = false;
+    /* Check the BMP180/BMP280/BME280 ID register before 0x00, which they do not use for ID. */
+    if (read(addr, 0xD0, &id, 1)) {
+        if (id == 0x55) {
+            return DM_BMP180;
+        }
+        if (id == 0x58 || id == 0x60) {
+            *has_cal = read(addr, 0x88, nvm, 24);
+            return id == 0x58 ? DM_BMP280 : DM_BME280;
+        }
+    }
+    if (read(addr, 0x00, &id, 1) && (id == 0x50 || id == 0x60)) {
+        *has_cal = read(addr, 0x31, nvm, 21);
+        return id == 0x50 ? DM_BMP388 : DM_BMP390;
+    }
+    return DM_BMP_UNKNOWN;
+}
+
 void dm_bmp3_calib(const uint8_t d[21], dm_bmp3_calib_t *c)
 {
     uint16_t t1 = (uint16_t)(d[1] << 8 | d[0]), t2 = (uint16_t)(d[3] << 8 | d[2]);

@@ -1060,8 +1060,22 @@ static void test_view_state()
     CHECK(v.page == DM_VIEW_PAGE_BOARD && v.subview == DM_BOARD_VIEW_PINS && v.flags == 0, "board pins");
 }
 
+static void test_corner_limits()
+{
+    CHECK(dm_ui_clamp_corner(-20) == 0 && dm_ui_clamp_corner(80) == 80, "negative and normal corner radii");
+    CHECK(dm_ui_clamp_corner(65535) == DM_CORNER_MAX, "oversized corner");
+    int radius = 65535, inset = 65535;
+    dm_ui_clamp_pattern(&radius, &inset);
+    CHECK(inset == DM_CORNER_MAX - 1 && radius == 1, "frame retains a positive inner area");
+    radius = 0;
+    inset = -1;
+    dm_ui_clamp_pattern(&radius, &inset);
+    CHECK(radius == 0 && inset == 0, "keep hide operation");
+}
+
 int main()
 {
+    test_corner_limits();
     test_pins_supply();
     test_pins_supply_text();
     test_pullups();

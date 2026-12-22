@@ -223,18 +223,21 @@ static void identify(i2c_found_t *d)
             snprintf(d->name, sizeof d->name, "AHT20 / DHT20");
         }
     } else if (d->addr == 0x76 || d->addr == 0x77) {
-        if (reg_read(d->addr, 0x00, b, 1) && (b[0] == 0x50 || b[0] == 0x60) && reg_read(d->addr, 0x31, b, 21)) {
+        static const char *const names[] = {
+            [DM_BMP180] = "BMP180", [DM_BMP280] = "BMP280", [DM_BME280] = "BME280",
+            [DM_BMP388] = "BMP388", [DM_BMP390] = "BMP390",
+        };
+        bool has_cal;
+        dm_bmp_model_t model = dm_bmp_identify(reg_read, d->addr, b, &has_cal);
+        if (model != DM_BMP_UNKNOWN) {
+            snprintf(d->name, sizeof d->name, "%s", names[model]);
+        }
+        if (has_cal && (model == DM_BMP388 || model == DM_BMP390)) {
             d->kind = DEV_BMP3;
             dm_bmp3_calib(b, &d->c3);
-            snprintf(d->name, sizeof d->name, "%s", b[0] == 0x60 ? "BMP390" : "BMP388");
-        } else if (reg_read(d->addr, 0xD0, b, 1)) {
-            uint8_t id = b[0];
-            if ((id == 0x58 || id == 0x60) && reg_read(d->addr, 0x88, b, 24)) {
-                d->kind = DEV_BMP280;
-                dm_bmp280_calib(b, &d->c2);
-            }
-            snprintf(d->name, sizeof d->name, "%s",
-                     id == 0x58 ? "BMP280" : id == 0x60 ? "BME280" : id == 0x55 ? "BMP180" : dm_i2c_hint(d->addr));
+        } else if (has_cal) {
+            d->kind = DEV_BMP280;
+            dm_bmp280_calib(b, &d->c2);
         }
     } else if (d->addr >= 0x40 && d->addr <= 0x4F) {
         /* INA226: manufacturer "TI" (0xFE) and die id 0x226x (0xFF) — read-only registers */
@@ -331,13 +334,20 @@ static void measure(i2c_found_t *d)
 
 static void run_raw(void)
 {
+    xSemaphoreTake(s_lock, portMAX_DELAY);
     if (!s_raw.pending) {
+        xSemaphoreGive(s_lock);
         return;
     }
-    uint8_t r[PORT_I2C_MAX];
-    dm_i2c_status_t st = xfer(s_raw.addr, s_raw.w, s_raw.wn, r, s_raw.rn);
+    uint8_t addr = s_raw.addr, wn = s_raw.wn, rn = s_raw.rn;
+    uint8_t w[PORT_I2C_MAX];
+    memcpy(w, s_raw.w, wn);
+    xSemaphoreGive(s_lock);
+
+    uint8_t r[PORT_I2C_MAX] = {0};
+    dm_i2c_status_t st = xfer(addr, w, wn, r, rn);
     xSemaphoreTake(s_lock, portMAX_DELAY);
-    memcpy(s_raw.r, r, s_raw.rn);
+    memcpy(s_raw.r, r, rn);
     s_raw.status = (uint8_t)st;
     s_raw.seq++;
     s_raw.pending = false;

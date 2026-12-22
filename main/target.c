@@ -240,20 +240,23 @@ static void probe_job(void *arg)
                 bool interrupted = false;
                 dm_verscan_t vs;
                 dm_verscan_init(&vs);
-                for (uint32_t addr = BL_FROM; addr < flash * 1024u && !vs.bootloader[0]; addr += sizeof buf) {
+                uint32_t flash_bytes = flash * 1024u;
+                for (uint32_t addr = BL_FROM; addr < flash_bytes && !vs.bootloader[0]; addr += sizeof buf) {
                     if (dap_host_waiting()) {
                         interrupted = true;
                         break;
                     }
                     probe_breathe();
-                    if (!mem_block(addr, buf, sizeof buf / 4)) {
+                    uint32_t left = (flash_bytes - addr) / 4;
+                    uint32_t words = left < sizeof buf / 4 ? left : sizeof buf / 4;
+                    if (!mem_block(addr, buf, words)) {
                         break;
                     }
-                    dm_verscan_feed(&vs, buf, sizeof buf);
+                    dm_verscan_feed(&vs, buf, words * 4);
                 }
                 memcpy(r->bootloader, vs.bootloader, sizeof r->bootloader);
                 dm_verscan_init(&vs);
-                uint32_t end = SCAN_TO < flash * 1024u ? SCAN_TO : flash * 1024u;
+                uint32_t end = SCAN_TO < flash_bytes ? SCAN_TO : flash_bytes;
                 /* Only the application the MBR starts: without the MBR the image at 0x0 runs and an
                  * older firmware it did not erase may still lie above it (not running). */
                 uint32_t w0 = 0, magic = 0, sd = 0;
@@ -269,10 +272,12 @@ static void probe_job(void *arg)
                         break;
                     }
                     probe_breathe();
-                    if (!mem_block(addr, buf, sizeof buf / 4)) {
+                    uint32_t left = (end - addr) / 4;
+                    uint32_t words = left < sizeof buf / 4 ? left : sizeof buf / 4;
+                    if (!words || !mem_block(addr, buf, words)) {
                         break;
                     }
-                    dm_verscan_feed(&vs, buf, sizeof buf);
+                    dm_verscan_feed(&vs, buf, words * 4);
                 }
                 dm_verscan_result(&vs, r->firmware, sizeof r->firmware);
                 if (from == 0) {
@@ -414,20 +419,10 @@ static void reset_identity(bool present)
 /* New complete UART lines since the last call → dm_target_uart_line. */
 static void scan_uart(void)
 {
-    static long long last_seq = -1;
+    static int64_t last_seq = -1;
     dm_sb_line_t l;
     uint32_t seq_no;
-    /* Every complete line since the last call, oldest first: a board's FW-ID can be followed within
-     * one tick by dozens of sniffed I2C lines (it scans its bus at boot) — taking only the newest
-     * few skipped it. Lines that arrive meanwhile shift `back`: those are seen next time. */
-    uint32_t n = 0;
-    while (n < 2000 && bridge_log_line(n + 1, &l, &seq_no) && (long long)seq_no > last_seq) {
-        n++;
-    }
-    for (uint32_t back = n; back >= 1; back--) {
-        if (!bridge_log_line(back, &l, &seq_no) || (long long)seq_no <= last_seq) {
-            continue;
-        }
+    for (unsigned i = 0; i < 2000 && bridge_next_log_line(last_seq, &l, &seq_no); i++) {
         last_seq = seq_no;
         dm_target_uart_t u;
         xSemaphoreTake(s_lock, portMAX_DELAY);

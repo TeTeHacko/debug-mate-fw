@@ -1,6 +1,6 @@
 # CMSIS-DAP core from ARM (Apache-2.0, vendor/) + port for ESP32-S3 (port/).
 idf_component_register(
-    SRCS "vendor/Source/DAP.c" "vendor/Source/SW_DP.c" "vendor/Source/DAP_vendor.c"
+    SRCS "vendor/Source/DAP.c" "vendor/Source/SW_DP.c" "vendor/Source/DAP_vendor.c" "port/dap_packet.c"
     INCLUDE_DIRS "vendor/Include" "port"
     REQUIRES esp_driver_gpio esp_hw_support soc
 )

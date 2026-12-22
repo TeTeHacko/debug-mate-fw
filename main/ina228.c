@@ -153,6 +153,24 @@ void ina228_range_cal(dm_range_t range, uint16_t *shunt_cal, float *current_lsb)
     *current_lsb = dm_ina228_current_lsb(k_range[range].max_A);
 }
 
+/* Keep the IDF driver's register accesses serialized with the raw polling reader. */
+static esp_err_t configure(uint32_t i2c_hz, uint16_t adc_config, bool cnvr_alert)
+{
+    uint16_t mfg = 0, dvc = 0;
+    ESP_RETURN_ON_ERROR(read16(REG_MFG_UID, &mfg), TAG, "INA228 does not respond at 0x43");
+    ESP_RETURN_ON_ERROR(read16(REG_DVC_UID, &dvc), TAG, "DEVICE_ID");
+    ESP_RETURN_ON_FALSE(mfg == 0x5449 && (dvc >> 4) == 0x228, ESP_ERR_NOT_FOUND, TAG,
+                        "unexpected ID mfg=0x%04X dev=0x%04X", mfg, dvc);
+
+    ESP_RETURN_ON_ERROR(write16(REG_CONFIG, 0x8000), TAG, "reset");
+    vTaskDelay(pdMS_TO_TICKS(2));
+    ESP_RETURN_ON_ERROR(write16(INA228_REG_DIAG_ALRT, cnvr_alert ? DIAG_ALRT_CNVR : 0), TAG, "DIAG_ALRT");
+    ESP_RETURN_ON_ERROR(write16(REG_ADC_CONFIG, adc_config), TAG, "ADC_CONFIG");
+    ESP_LOGI(TAG, "INA228 rev %u, I2C %lu kHz, ADC_CONFIG 0x%04X, CNVR alert %s", dvc & 0xF,
+             (unsigned long)(i2c_hz / 1000), adc_config, cnvr_alert ? "on" : "off");
+    return ESP_OK;
+}
+
 esp_err_t ina228_init(uint32_t i2c_hz, uint16_t adc_config, bool cnvr_alert)
 {
     if (s_bus == NULL) {
@@ -167,6 +185,7 @@ esp_err_t ina228_init(uint32_t i2c_hz, uint16_t adc_config, bool cnvr_alert)
     }
     if (s_dev_lock == NULL) {
         s_dev_lock = xSemaphoreCreateMutex();
+        ESP_RETURN_ON_FALSE(s_dev_lock, ESP_ERR_NO_MEM, TAG, "I2C1 mutex");
     }
     i2c_device_config_t dev_cfg = {
         .dev_addr_length = I2C_ADDR_BIT_LEN_7,
@@ -179,20 +198,13 @@ esp_err_t ina228_init(uint32_t i2c_hz, uint16_t adc_config, bool cnvr_alert)
         s_dev = NULL;
     }
     esp_err_t add = i2c_master_bus_add_device(s_bus, &dev_cfg, &s_dev);
+    esp_err_t err = add;
+    if (add == ESP_OK) {
+        err = configure(i2c_hz, adc_config, cnvr_alert);
+    }
     xSemaphoreGive(s_dev_lock);
-    ESP_RETURN_ON_ERROR(add, TAG, "add 0x43");
-
-    uint16_t mfg = 0, dvc = 0;
-    ESP_RETURN_ON_ERROR(read16(REG_MFG_UID, &mfg), TAG, "INA228 does not respond at 0x43");
-    ESP_RETURN_ON_ERROR(read16(REG_DVC_UID, &dvc), TAG, "DEVICE_ID");
-    ESP_RETURN_ON_FALSE(mfg == 0x5449 && (dvc >> 4) == 0x228, ESP_ERR_NOT_FOUND, TAG,
-                        "unexpected ID mfg=0x%04X dev=0x%04X", mfg, dvc);
-
-    ESP_RETURN_ON_ERROR(write16(REG_CONFIG, 0x8000), TAG, "reset");
-    vTaskDelay(pdMS_TO_TICKS(2));
-    ESP_RETURN_ON_ERROR(write16(INA228_REG_DIAG_ALRT, cnvr_alert ? DIAG_ALRT_CNVR : 0), TAG, "DIAG_ALRT");
-    ESP_RETURN_ON_ERROR(write16(REG_ADC_CONFIG, adc_config), TAG, "ADC_CONFIG");
-    ESP_LOGI(TAG, "INA228 rev %u, I2C %lu kHz, ADC_CONFIG 0x%04X, CNVR alert %s", dvc & 0xF,
-             (unsigned long)(i2c_hz / 1000), adc_config, cnvr_alert ? "on" : "off");
-    return ESP_OK;
+    if (add != ESP_OK) {
+        ESP_LOGE(TAG, "add 0x43: %s", esp_err_to_name(add));
+    }
+    return err;
 }

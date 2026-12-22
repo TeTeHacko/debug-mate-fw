@@ -45,6 +45,8 @@ void dm_sb_feed(dm_sb_t *sb, const uint8_t *data, size_t n, uint32_t now_ms);
 /* Line `back` positions before the newest (0 = newest); NULL when out of range.
  * *seq (optional) receives its sequence number. */
 const dm_sb_line_t *dm_sb_get(const dm_sb_t *sb, uint32_t back, uint32_t *seq);
+/* Oldest complete line after the cursor (-1 before sequence zero), among the newest limit lines. */
+const dm_sb_line_t *dm_sb_next_complete(const dm_sb_t *sb, int64_t last, uint32_t limit, uint32_t *seq);
 
 /*
  * Baud estimate from measured RX pulse durations (both levels, in ticks of res_hz; e.g. RMT RX).

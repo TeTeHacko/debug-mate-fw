@@ -203,8 +203,19 @@ static void pending_flag()
     CHECK(s[2] == 1, "a begin / abort does not confirm");
 }
 
+static void test_boot_gate()
+{
+    dm_ota_boot_t gate = DM_OTA_BOOT_IDLE;
+    CHECK(dm_ota_boot_claim(&gate, DM_OTA_BOOT_COMMIT), "first commit");
+    CHECK(!dm_ota_boot_claim(&gate, DM_OTA_BOOT_ROM) && gate == DM_OTA_BOOT_COMMIT, "ROM waits on commit");
+    gate = DM_OTA_BOOT_IDLE; // a commit failure allows a recovery reset
+    CHECK(dm_ota_boot_claim(&gate, DM_OTA_BOOT_ROM), "ROM reset after commit");
+    CHECK(!dm_ota_boot_claim(&gate, DM_OTA_BOOT_COMMIT) && gate == DM_OTA_BOOT_ROM, "commit waits on ROM");
+}
+
 int main()
 {
+    test_boot_gate();
     pending_flag();
     full_update();
     errors();

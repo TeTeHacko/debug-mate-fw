@@ -8,6 +8,7 @@
 
 #include "DAP_config.h"
 #include "DAP.h"
+#include "dap_packet.h"
 #include "check.h"
 
 extern "C" {
@@ -88,8 +89,30 @@ static void test_swj_pins_wait_masks_value()
     CHECK(pins & nreset, "pins 0x%02x", pins);
 }
 
+static void test_usb_packet_lengths()
+{
+    uint8_t reply[DAP_PACKET_SIZE] = {};
+    const uint8_t info[] = {ID_DAP_Info, DAP_ID_PACKET_SIZE};
+    CHECK(dm_dap_packet(info, sizeof info, reply) == 4 && reply[2] == DAP_PACKET_SIZE, "packet size info");
+    CHECK(dm_dap_packet(info, 1, reply) == 1 && reply[0] == ID_DAP_Invalid, "truncated info");
+    const uint8_t batch[] = {ID_DAP_ExecuteCommands, 2, ID_DAP_Info, DAP_ID_PACKET_COUNT, ID_DAP_Disconnect};
+    CHECK(dm_dap_packet(batch, sizeof batch, reply) == 7 && reply[1] == 2, "complete batch");
+    CHECK(dm_dap_packet(batch, sizeof batch - 1, reply) == 1 && reply[0] == ID_DAP_Invalid, "truncated batch");
+    uint8_t swd[DAP_PACKET_SIZE] = {ID_DAP_SWD_Sequence, 8};
+    for (unsigned i = 0; i < 7; ++i) {
+        swd[2 + i] = SWD_SEQUENCE_DIN; // 8 bytes of capture per sequence
+    }
+    swd[9] = SWD_SEQUENCE_DIN | 48;
+    DAP_Data.clock_delay = 1; // keep the host's mocked clock loop finite
+    cpu_alarm(250000);
+    size_t n = dm_dap_packet(swd, sizeof swd, reply);
+    cpu_alarm(0);
+    CHECK(n == sizeof reply && reply[1] == DAP_OK, "full-sized reply");
+}
+
 int main()
 {
+    test_usb_packet_lengths();
     std::signal(SIGVTALRM, on_alarm);
     DAP_Setup();
     test_delay_zero();

@@ -12,6 +12,24 @@
  * it, a click acts or goes one level deeper, a long press goes one level up.
  */
 
+int dm_ui_clamp_corner(int radius)
+{
+    return radius < 0 ? 0 : radius > DM_CORNER_MAX ? DM_CORNER_MAX : radius;
+}
+
+void dm_ui_clamp_pattern(int *radius, int *inset)
+{
+    *inset = dm_ui_clamp_corner(*inset);
+    if (*inset == DM_CORNER_MAX) {
+        --*inset;
+    }
+    *radius = dm_ui_clamp_corner(*radius);
+    int max_radius = DM_CORNER_MAX - *inset;
+    if (*radius > max_radius) {
+        *radius = max_radius;
+    }
+}
+
 void dm_ui_init(dm_ui_t *ui)
 {
     *ui = (dm_ui_t){

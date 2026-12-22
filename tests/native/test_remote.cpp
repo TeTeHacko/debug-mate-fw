@@ -114,8 +114,23 @@ static void test_autobaud_layout()
     CHECK(b[DM_AUTOBAUD_SIZE] == 0xAA, "no overflow");
 }
 
+static void test_directions()
+{
+    CHECK(dm_remote_direction_ok(DM_REQ_GET_STATUS, 0, true), "status is IN");
+    CHECK(!dm_remote_direction_ok(DM_REQ_GET_STATUS, 0, false), "reject OUT status");
+    CHECK(dm_remote_direction_ok(DM_REQ_UART_TX, 0, false), "UART payload is OUT");
+    CHECK(!dm_remote_direction_ok(DM_REQ_UART_TX, 0, true), "reject IN UART payload");
+    CHECK(!dm_remote_direction_ok(DM_REQ_BOOTLOADER, 0, true), "ROM reset is OUT");
+    CHECK(dm_remote_direction_ok(DM_REQ_OTA, 4, false) && !dm_remote_direction_ok(DM_REQ_OTA, 4, true),
+          "boot area begin is OUT");
+    CHECK(dm_remote_direction_ok(DM_REQ_OTA, 2, true) && !dm_remote_direction_ok(DM_REQ_OTA, 2, false),
+          "finish replies IN");
+    CHECK(!dm_remote_direction_ok(DM_REQ_OTA, 6, true), "unknown OTA operation");
+}
+
 int main()
 {
+    test_directions();
     test_sampler_layout();
     test_status_layout();
     test_baud();

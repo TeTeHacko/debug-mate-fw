@@ -99,6 +99,10 @@ typedef enum {
 #define DM_CORNER_MIN 2
 #define DM_CORNER_MAX 120
 #define DM_CORNER_STEP 2
+/* Zero radius disables the mask or hides the pattern. Inset leaves a positive frame area. */
+int dm_ui_clamp_corner(int radius);
+void dm_ui_clamp_pattern(int *radius, int *inset);
+
 /* dm_settings_t.boot_screen: what is shown after a start; last_page: the page the Mate was on */
 typedef enum { DM_BOOT_MENU, DM_BOOT_POWER, DM_BOOT_PORT, DM_BOOT_LAST, DM_BOOT_CHOICES } dm_boot_t;
 typedef enum { DM_LAST_MENU, DM_LAST_POWER, DM_LAST_PORT, DM_LAST_BOARD, DM_LAST_PAGES } dm_last_page_t;

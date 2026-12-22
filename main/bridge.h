@@ -14,7 +14,7 @@ void bridge_start(uint32_t baud, bool grove); /* after usb_init(): UART driver +
 void bridge_set_baud(uint32_t baud); /* from the UI */
 void bridge_set_grove(bool grove);
 bool bridge_get_grove(void);
-void bridge_reboot_to_rom(void);     /* reboot into ROM download mode (touch and remote command) */
+bool bridge_reboot_to_rom(void);     /* reboot into ROM download mode (touch and remote command) */
 uint32_t bridge_get_baud(void);      /* current (the host can change it too via line coding) */
 
 typedef struct {
@@ -24,11 +24,12 @@ typedef struct {
 } bridge_stats_t;
 
 void bridge_get_stats(bridge_stats_t *out);
-void bridge_write(const uint8_t *data, size_t n); /* PC → target without the CDC port (dmctl send / Web UI) */
+bool bridge_write(const uint8_t *data, size_t n); /* PC → target without the CDC port (dmctl send / Web UI) */
 size_t bridge_monitor_tail(char *out, size_t out_len);
 
 /* Scrollback: line `back` before the newest (0 = newest), copied out; false = out of range. */
 bool bridge_log_line(uint32_t back, dm_sb_line_t *out, uint32_t *seq);
+bool bridge_next_log_line(int64_t last, dm_sb_line_t *out, uint32_t *seq);
 uint32_t bridge_log_count(void);
 bool bridge_log_open(void); /* the newest line is still being received (no newline yet) */
 void bridge_log_text(const char *line); /* a whole line into the scrollback (the I2C sniffer) */

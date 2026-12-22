@@ -51,7 +51,7 @@ static void emit(dm_stream_packer_t *p, uint8_t out[DM_STREAM_FRAME_SIZE])
     put16(f, DM_STREAM_MAGIC);
     f[2] = DM_STREAM_VERSION;
     f[3] = p->count;
-    f[4] = p->session;
+    f[DM_STREAM_SESSION_OFFSET] = p->session;
     f[5] = f[6] = f[7] = 0;
     put32(f + 8, p->seq++);
     /* t0 was stored at bytes 12..19 when the first sample was added */
@@ -112,7 +112,7 @@ bool dm_stream_unpack(const uint8_t frame[DM_STREAM_FRAME_SIZE], dm_stream_heade
     }
     h->version = frame[2];
     h->count = frame[3];
-    h->session = frame[4];
+    h->session = frame[DM_STREAM_SESSION_OFFSET];
     h->seq = get32(frame + 8);
     h->t0_us = get64(frame + 12);
     uint64_t t = h->t0_us;

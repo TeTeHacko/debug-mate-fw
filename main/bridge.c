@@ -1,7 +1,7 @@
 /*
  * UART bridge: TinyUSB CDC-ACM (1 CDC = 2 IN EPs, see the USB limit in AGENTS.md) ↔ UART1.
  *
- * - PC → target: CDC RX callback → uart_write_bytes.
+ * - PC → target: the CDC RX callback wakes the UART TX task.
  * - target → PC: a task reads the UART and sends to CDC (only while a host is connected), and also feeds the monitor.
  * - Line coding from the host changes the UART baudrate (the UI shows it); the UI can change the baudrate too.
  * - 1200 bps touch (open 1200 + close) → reboot into ROM download mode (flash without BOOT).
@@ -16,10 +16,12 @@
  */
 #include "bridge.h"
 #include "dispview.h"
+#include "stream.h"
 #include "ui.h"
 
 #include <stdio.h>
 #include <string.h>
+#include <stdatomic.h>
 
 #include "board.h"
 #include "dm_bridge.h"
@@ -37,7 +39,7 @@
 #include "esp_log.h"
 #include "esp_system.h"
 #include "freertos/FreeRTOS.h"
-#include "freertos/queue.h"
+#include "freertos/ringbuf.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
 #include "soc/rtc_cntl_reg.h"
@@ -46,6 +48,7 @@
 #include "tinyusb_default_config.h"
 #include "tusb.h"
 #include "usb.h"
+#include "ota.h"
 
 static const char *TAG = "bridge";
 
@@ -73,7 +76,8 @@ static volatile bool s_ab_same;      /* an automatic auto-baud found no other ra
 static volatile uint32_t s_ab_baud, s_ab_raw[3]; /* low, high, edges of the last run */
 static dm_touch_t s_touch;
 static dm_hostbaud_t s_hostbaud;
-static volatile uint32_t s_baud, s_rx, s_tx;
+static volatile uint32_t s_baud, s_rx;
+static _Atomic uint32_t s_tx;
 static volatile uint32_t s_measured; /* bridge_measured_baud() */
 static volatile bool s_connected, s_grove;
 static volatile bool s_ready; /* UART driver installed (bridge_start): until then nothing touches it */
@@ -116,30 +120,61 @@ static void reboot_task_create(void)
                                       configMAX_PRIORITIES - 1, stack, &tcb);
 }
 
-void bridge_reboot_to_rom(void)
+bool bridge_reboot_to_rom(void)
 {
-    if (s_reboot_task) {
-        xTaskNotifyGive(s_reboot_task);
+    if (!s_reboot_task || !ota_claim_rom_reboot()) {
+        return false;
     }
+    xTaskNotifyGive(s_reboot_task);
+    return true;
 }
 
-void bridge_write(const uint8_t *data, size_t n)
+static RingbufHandle_t s_tx_queue;
+static TaskHandle_t s_tx_task;
+
+bool bridge_write(const uint8_t *data, size_t n)
 {
-    if (!s_ready) {
-        return;
+    if (!s_ready || xRingbufferSend(s_tx_queue, data, n, 0) != pdTRUE) {
+        return false;
     }
-    uart_write_bytes(BRIDGE_UART, data, n);
-    s_tx += n;
+    xTaskNotifyGive(s_tx_task);
+    return true;
 }
 
 static void cdc_rx_cb(int itf, cdcacm_event_t *event)
 {
+    (void)itf;
     (void)event;
-    uint8_t buf[CONFIG_TINYUSB_CDC_RX_BUFSIZE];
-    size_t n = 0;
-    if (tinyusb_cdcacm_read(itf, buf, sizeof buf, &n) == ESP_OK && n > 0) {
-        uart_write_bytes(BRIDGE_UART, buf, n);
-        s_tx += n;
+    xTaskNotifyGive(s_tx_task);
+}
+
+/* This is the only task that can wait for UART TX space. Leaving unread CDC bytes in TinyUSB
+ * also keeps its USB flow control intact when the host sends faster than the target baud. */
+static void usb_to_uart_task(void *arg)
+{
+    (void)arg;
+    uint8_t buf[CHUNK];
+    for (;;) {
+        ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+        size_t n;
+        uint8_t *queued;
+        do {
+            queued = xRingbufferReceiveUpTo(s_tx_queue, &n, 0, sizeof buf);
+            if (queued) {
+                int sent = uart_write_bytes(BRIDGE_UART, queued, n);
+                if (sent > 0) {
+                    s_tx += (uint32_t)sent;
+                }
+                vRingbufferReturnItem(s_tx_queue, queued);
+            }
+            n = tud_cdc_n_read(TINYUSB_CDC_ACM_0, buf, sizeof buf);
+            if (n) {
+                int sent = uart_write_bytes(BRIDGE_UART, buf, n);
+                if (sent > 0) {
+                    s_tx += (uint32_t)sent;
+                }
+            }
+        } while (queued || n);
     }
 }
 
@@ -147,6 +182,9 @@ static void cdc_line_state_cb(int itf, cdcacm_event_t *event)
 {
     (void)itf;
     bool dtr = event->line_state_changed_data.dtr;
+    if (s_connected && !dtr) {
+        stream_enable(false);
+    }
     s_connected = dtr;
     if (dm_touch_line_state(&s_touch, dtr)) {
         bridge_reboot_to_rom();
@@ -225,14 +263,9 @@ static void uart_to_usb_task(void *arg)
             xSemaphoreGive(s_lock);
         }
         if (s_connected) {
-            size_t off = 0;
-            while (off < (size_t)n) {
-                off += tinyusb_cdcacm_write_queue(TINYUSB_CDC_ACM_0, buf + off, (size_t)n - off);
-                tinyusb_cdcacm_write_flush(TINYUSB_CDC_ACM_0, pdMS_TO_TICKS(20));
-                if (!s_connected) {
-                    break; /* host closed the port — do not get stuck */
-                }
-            }
+            /* Keep draining the UART and processing the local log even when CDC is backpressured. */
+            tinyusb_cdcacm_write_queue(TINYUSB_CDC_ACM_0, buf, (size_t)n);
+            tinyusb_cdcacm_write_flush(TINYUSB_CDC_ACM_0, 0);
         }
     }
 }
@@ -292,6 +325,17 @@ bool bridge_log_line(uint32_t back, dm_sb_line_t *out, uint32_t *seq)
     }
     xSemaphoreGive(s_lock);
     return l != NULL;
+}
+
+bool bridge_next_log_line(int64_t last, dm_sb_line_t *out, uint32_t *seq)
+{
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    const dm_sb_line_t *line = dm_sb_next_complete(&s_sb, last, 2000, seq);
+    if (line) {
+        *out = *line;
+    }
+    xSemaphoreGive(s_lock);
+    return line != NULL;
 }
 
 void bridge_log_text(const char *line)
@@ -537,6 +581,11 @@ void bridge_start(uint32_t baud, bool grove)
      * tools/display-sender); 64 leaves ~130 µs at 5 Mbaud. */
     ESP_ERROR_CHECK(uart_set_rx_full_threshold(BRIDGE_UART, 64));
     s_baud = baud;
+
+    s_tx_queue = xRingbufferCreate(UART_BUF, RINGBUF_TYPE_BYTEBUF);
+    ESP_ERROR_CHECK(s_tx_queue ? ESP_OK : ESP_ERR_NO_MEM);
+    ESP_ERROR_CHECK(xTaskCreate(usb_to_uart_task, "usb2uart", 3072, NULL, 7, &s_tx_task) == pdPASS
+                        ? ESP_OK : ESP_ERR_NO_MEM);
 
     /* TinyUSB is installed by usb_init() (CDC + CMSIS-DAP composite). */
     const tinyusb_config_cdcacm_t acm = {

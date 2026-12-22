@@ -76,10 +76,13 @@ vectors: $(BUILD)/gen_vectors
 DAP       := ../../components/cmsis_dap
 DAP_INC   := -Icmsis_dap_host -I$(DAP)/vendor/Include -I$(DAP)/port
 DAP_SRCS  := DAP.c SW_DP.c DAP_vendor.c
-DAP_OBJS  := $(patsubst %.c,$(BUILD)/dap_%.o,$(DAP_SRCS))
+DAP_OBJS  := $(patsubst %.c,$(BUILD)/dap_%.o,$(DAP_SRCS)) $(BUILD)/dap_packet.o
 
 $(BUILD)/dap_%.o: $(DAP)/vendor/Source/%.c $(DAP)/vendor/Include/DAP.h cmsis_dap_host/DAP_config.h | $(BUILD)
 	$(CC) -std=c11 -O0 -w -D__CC_ARM $(DAP_INC) -c $< -o $@
+
+$(BUILD)/dap_packet.o: $(DAP)/port/dap_packet.c $(DAP)/port/dap_packet.h $(DAP)/vendor/Include/DAP.h cmsis_dap_host/DAP_config.h | $(BUILD)
+	$(CC) $(CFLAGS) -D__CC_ARM $(DAP_INC) -c $< -o $@
 
 $(BUILD)/test_cmsis_dap: test_cmsis_dap.cpp check.h cmsis_dap_host/DAP_config.h $(DAP_OBJS) | $(BUILD)
 	$(CXX) $(CXXFLAGS) -D__CC_ARM $(DAP_INC) $< $(DAP_OBJS) -o $@
